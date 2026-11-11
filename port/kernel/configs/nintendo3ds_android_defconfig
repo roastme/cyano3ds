@@ -297,3 +297,4 @@ CONFIG_STRICT_DEVMEM=y
 # Compressed RAM swap: the old 3DS has 128 MB and /data is a tmpfs
 CONFIG_ZRAM=y
 CONFIG_ZRAM_DEF_COMP_LZ4=y
+CONFIG_CTR_PICA=y

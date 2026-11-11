@@ -102,6 +102,7 @@ scripts/config --enable  ANDROID_ASHMEM       \
 	       --disable ANDROID_BINDERFS    \
 	       --set-str ANDROID_BINDER_DEVICES binder \
 	       --enable  CTR_LCD_FB          \
+	       --enable  CTR_PICA            \
 	       --enable  CTR_CPUFREQ         \
 	       --enable  CTR_EXTRAPAD        \
 	       --enable  CTR_SND             \
