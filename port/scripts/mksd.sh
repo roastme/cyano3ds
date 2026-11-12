@@ -122,7 +122,7 @@ What you should see
   * the TOP screen counts the packages as system_server scans them;
   * finally the Android launcher (Launcher2/ADW) appears on the BOTTOM screen.
 
-  A boot with `ctr_lcd_fb.debug=1` on the kernel command line paints the
+  A boot with \`ctr_lcd_fb.debug=1\` on the kernel command line paints the
   display self-test card on the bottom screen instead of leaving it black.
 
 FIRST BOOT
