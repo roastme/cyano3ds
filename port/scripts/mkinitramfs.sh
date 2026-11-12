@@ -2879,8 +2879,10 @@ GBCXML
 		# Misc device names are kernel-side identifiers: binder, ashmem and
 		# log_main/log_events/log_radio (the 2009 ABI).  The old driver used
 		# "log/main", which no Android init special-case matches, so init
-		# created /dev/main instead of /dev/log/main.
-		for m in binder ashmem alarm ctr_cam log_main log_events log_radio; do
+		# created /dev/main instead of /dev/log/main.  pica is the PICA200
+		# GPU (CONFIG_CTR_PICA); the GLES vendor library opens it, so it
+		# must exist and be world-writable for app uids.
+		for m in binder ashmem alarm ctr_cam log_main log_events log_radio pica; do
 			case "$m" in
 				log_*) dev="/dev/log/${m#log_}" ;;
 				*)     dev="/dev/$m" ;;
@@ -2888,6 +2890,7 @@ GBCXML
 			mm=$(awk -v n="$m" '$2 == n { print $1; exit }' /proc/misc 2>/dev/null)
 			[ -n "$mm" ] || continue
 			[ -c "$dev" ] || mknod "$dev" c 10 "$mm" 2>/dev/null
+			[ "$dev" = "/dev/pica" ] && chmod 0666 "$dev" 2>/dev/null
 		done
 		# The Android kernel interfaces must be world-accessible: zygote opens
 		# /dev/ashmem as root for the heap, then the GC (possibly after a
@@ -3179,7 +3182,7 @@ GBCXML
 		ln -sf /dev/fb0 /dev/graphics/fb1 2>/dev/null
 		say "  /dev now has $(ls /dev | wc -l) entries"
 		say "  graphics/fb0: $([ -e /dev/graphics/fb0 ] && echo ok || echo MISSING)"
-		for m in binder ashmem log/main log/events log/radio null zero kmsg console; do
+		for m in binder ashmem log/main log/events log/radio null zero kmsg console pica; do
 			[ -e "/dev/$m" ] && say "  /dev/$m present" \
 					   || say "  /dev/$m STILL MISSING"
 		done
