@@ -2692,7 +2692,11 @@ SD
 		   [ "$(cat "$CARD_SIG_NEW")" != "$(cat "$CARD_SIG_FILE" 2>/dev/null)" ]; then
 			n=0
 			while read -r bn _rest; do
-				rm -f "/data/dalvik-cache/system@app@$bn@classes.dex" 2>/dev/null
+				# normalize like install_card_apps: the dalvik-cache key uses
+				# the installed name (extension forced to lower-case .apk),
+				# not the card's original case (GLTEST.APK -> GLTEST.apk)
+				obn=${bn}; obn=${obn%.*}.apk
+				rm -f "/data/dalvik-cache/system@app@$obn@classes.dex" 2>/dev/null
 				n=$((n+1))
 			done < "$CARD_SIG_NEW"
 			cp -f "$CARD_SIG_NEW" "$CARD_SIG_FILE" 2>/dev/null
@@ -3080,6 +3084,20 @@ GBCXML
 				# Dalvik VM starting on the single core at the same time just
 				# makes the boot slower.
 				sleep 20
+				# wait until servicemanager is registered AND "window" is
+				# published before the first getService: one early call gets
+				# BR_DEAD_REPLY and libbinder permanently poisons this VM's
+				# servicemanager BpBinder (mAlive=0), so PortHelper would
+				# otherwise spin in :wait_window on DeadObjectException forever.
+				# `service check` runs in its own app_process, so an early
+				# failure there cannot poison PortHelper's proxy.
+				i=0
+				while [ $i -lt 60 ]; do
+					/system/bin/service check window 2>/dev/null | grep -q found && break
+					i=$((i+1))
+					sleep 5
+				done
+				sleep 1
 				while true; do
 					PATH=/system/bin:$PATH BOOTCLASSPATH="$BCP" \
 						CLASSPATH=/bin/porthelper.jar \
