@@ -4,10 +4,10 @@
 #
 # The bring-up init runs it a few minutes after Android starts and copies the
 # result to SD:/CYANO3DS/selftest.txt, so a real-hardware boot reports on lid
-# sleep, Wi-Fi, audio, cameras, external storage, /data persistence and the
-# console log without anyone typing a command.  It only reads state, except
-# for a one-second microphone recording (pcmtest), which it skips while
-# something else holds the capture stream.
+# sleep, Wi-Fi, audio, cameras, motion sensors, external storage, /data
+# persistence and the console log without anyone typing a command.  It only
+# reads state, except for a one-second microphone recording (pcmtest), which it
+# skips while something else holds the capture stream.
 #
 # Usage: selftest            (exit status = number of FAILs)
 
@@ -153,6 +153,51 @@ if [ -f /system/lib/libcameraservice.so ] && grep -q CameraHardwareN3ds /system/
 	pass "camera HAL in /system/lib/libcameraservice.so"
 else
 	fail "camera HAL in /system/lib/libcameraservice.so (stub camera; is CYANO3DS/libcameraservice.so on the card?)"
+fi
+
+echo "--- motion sensors (MCU accelerometer + ITG-1010 gyroscope) ---"
+ACC=""
+GYRO=""
+for d in /sys/bus/iio/devices/iio:device*; do
+	[ -e "$d/in_accel_x_raw" ] && ACC=$d
+	[ -e "$d/in_anglvel_x_raw" ] && GYRO=$d
+done
+if [ -n "$ACC" ]; then
+	pass "accelerometer IIO device ($ACC)"
+	info "accel scale $(cat "$ACC/in_accel_scale" 2>/dev/null), raw $(cat "$ACC/in_accel_x_raw" 2>/dev/null) $(cat "$ACC/in_accel_y_raw" 2>/dev/null) $(cat "$ACC/in_accel_z_raw" 2>/dev/null)"
+else
+	fail "accelerometer IIO device (no in_accel_* channel)"
+fi
+if [ -n "$GYRO" ]; then
+	pass "gyroscope IIO device ($GYRO)"
+	info "gyro scale $(cat "$GYRO/in_anglvel_scale" 2>/dev/null) rad/s/LSB, raw $(cat "$GYRO/in_anglvel_x_raw" 2>/dev/null) $(cat "$GYRO/in_anglvel_y_raw" 2>/dev/null) $(cat "$GYRO/in_anglvel_z_raw" 2>/dev/null) (EBUSY until an app enables it)"
+else
+	fail "gyroscope IIO device (no in_anglvel_* channel)"
+fi
+info "gyro driver: $(kmsg '3ds-gyro' | tail -n 2 | strip | tr '\n' ' ')"
+if [ -f /system/lib/hw/sensors.nintendo3ds.so ]; then
+	pass "sensors HAL /system/lib/hw/sensors.nintendo3ds.so"
+else
+	fail "sensors HAL missing (the device product did not ship sensors.nintendo3ds)"
+fi
+for f in accelerometer gyroscope; do
+	check "feature file android.hardware.sensor.$f.xml" \
+		test -f "/system/etc/permissions/android.hardware.sensor.$f.xml"
+done
+# Both IMUs share I2C bus 2 (0x10148000) with the IR chip and ZL/ZR.  The
+# ZL/ZR chip at 0x2a is the known-good reference; the ITG-1010 answers at
+# 0x69 or 0x68 depending on its AD0 strap (the driver probes both), and 0x6b
+# is the other HID id in Nintendo's table.  i2cget reports a NAK as an error
+# because ctr_i2c.c now checks the ACK of the address byte.
+BUS=$(ls -d /sys/bus/i2c/devices/*-002a 2>/dev/null | sed 's#.*/##; s/-002a$//' | head -n 1)
+if [ -n "$BUS" ] && [ -x /bin/busybox ]; then
+	info "I2C bus $BUS ($(cat /sys/bus/i2c/devices/$BUS-002a/name 2>/dev/null) at 0x2a)"
+	for a in 68 69 6b; do
+		info "  i2c-$BUS 0x$a: reg 0x75 = $(/bin/busybox i2cget -y "$BUS" "0x$a" 0x75 2>&1 | tail -n 1), reg 0x00 = $(/bin/busybox i2cget -y "$BUS" "0x$a" 0x00 2>&1 | tail -n 1)"
+	done
+	info "i2c-$BUS map: $(/bin/busybox i2cdetect -y -r "$BUS" 2>&1 | sed -n '2,9p' | tr -s ' ' | tr '\n' '|')"
+else
+	info "I2C scan skipped (no *-002a client or no busybox)"
 fi
 
 echo "--- external storage (fakevold) ---"

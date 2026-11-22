@@ -65,6 +65,10 @@ elif [ ! -f "arch/arm/configs/$DEF" ]; then
 	scripts/config --enable  COMMON_CLK
 	scripts/config --enable  CTR_CPUFREQ
 
+	# New 3DS gyroscope (ITG-1010, IIO) and the MCU accelerometer
+	scripts/config --enable  IIO
+	scripts/config --enable  CTR_GYRO
+
 	make olddefconfig >/dev/null
 	make savedefconfig >/dev/null
 	cp defconfig "arch/arm/configs/$DEF"
@@ -104,6 +108,8 @@ scripts/config --enable  ANDROID_ASHMEM       \
 	       --enable  CTR_LCD_FB          \
 	       --enable  CTR_CPUFREQ         \
 	       --enable  CTR_EXTRAPAD        \
+	       --enable  IIO                 \
+	       --enable  CTR_GYRO            \
 	       --enable  CTR_SND             \
 	       --enable  CTR_LID             \
 	       --enable  CTR_CAM             \
@@ -254,6 +260,7 @@ grep -c "CONFIG_ANDROID_ASHMEM=y" .config | sed 's/^/  CONFIG_ANDROID_ASHMEM=y :
 grep -c "CONFIG_ANDROID_BINDER_IPC=y" .config | sed 's/^/  CONFIG_ANDROID_BINDER_IPC=y : /'
 grep -c "CONFIG_CTR_LCD_FB=y" .config | sed 's/^/  CONFIG_CTR_LCD_FB=y : /'
 grep -c "CONFIG_CTR_EXTRAPAD=y" .config | sed 's/^/  CONFIG_CTR_EXTRAPAD=y : /'
+grep -c "CONFIG_CTR_GYRO=y" .config | sed 's/^/  CONFIG_CTR_GYRO=y : /'
 grep -c "CONFIG_CTR_SND=y" .config | sed 's/^/  CONFIG_CTR_SND=y : /'
 grep -c "CONFIG_CTR_LID=y" .config | sed 's/^/  CONFIG_CTR_LID=y : /'
 grep -c "CONFIG_CTR_CAM=y" .config | sed 's/^/  CONFIG_CTR_CAM=y : /'

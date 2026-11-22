@@ -124,6 +124,9 @@ The kernel is the base port plus the CM7-relevant fixes:
 - **CSND/I2S2 + TSC2117 audio** — an ALSA PCM card, no DSP firmware needed.
 - **AR6014 Wi-Fi** — the pre-mainline AR6K driver booting Nintendo's NWM
   firmware; see [WIFI.md](WIFI.md).
+- **Accelerometer + New 3DS gyroscope** — the MCU's LIS331DLH and the
+  ITG-1010 on I2C bus 2, both exposed as IIO devices and polled by the
+  `sensors.nintendo3ds` HAL.
 
 ## Graphics
 
@@ -183,6 +186,64 @@ helper (`com.cyano3ds.PortHelper`, built as `/bin/porthelper.jar` by
 refreshes user activity, which keeps the screen on. A card file
 `CYANO3DS/nohelper` disables it.
 
+## Motion sensors
+
+Two IMUs are available:
+
+- **Accelerometer** — a ST LIS331DLH behind the MCU. The existing
+  `drivers/platform/nintendo3ds/mcu/accel.c` exposes it as an IIO device
+  (`in_accel_{x,y,z}_raw`, `in_accel_scale`, `in_accel_en`).
+- **Gyroscope** — the New 3DS' InvenSense ITG-1010 on I2C bus 2
+  (`0x10148000`, the IR/gyro bus). Its 7-bit address is set by the chip's
+  AD0 pin: `0x69` (GBATEK "2:D2h") on the XL boards, `0x68` ("2:D0h") on
+  others, so `ctr_gyro.c` checks the DT node's address first and then the
+  other one, and binds through an I2C client at whichever answered. It is not
+  register compatible with the ITG-3200/ITG-3270 used by the Old 3DS (same
+  WHO_AM_I byte `0x68`, but at `0x75` instead of `0x00` and with the outputs at
+  `0x43..0x48`), so `ctr_gyro.c` drives it directly and exposes
+  `in_anglvel_{x,y,z}_raw`, `in_anglvel_scale` and `in_anglvel_en`.
+  `add-ctr-gyro.py` installs it and adds the DT node under `&i2c3`.
+
+Finding a sensor that is not there needs an error, not `FF`: `ctr_i2c.c`
+(linux-3ds) only looked at the ACK bit after data bytes, so a read from an
+unpopulated address returned `FF FF` and looked successful, and a NAK aborted
+without a STOP, leaving the bus paused for the next transfer.
+`fix-i2c-ack.py` (`apply-kernel-port.sh` runs it) checks the address ACK,
+returns `-ENXIO`, ends a failed transfer with `STOP|PAUSE` like the ARM9
+firmware does, and advertises the core's emulated SMBus transfers so `i2cdetect
+-y 2`, `i2cget` and `i2cset` work from the console.
+
+The `sensors.nintendo3ds` HAL (`device/nintendo/nintendo3ds/sensors`) finds the IIO
+channels by name, so the `iio:deviceN` numbering does not matter. It enables
+the sensors when an app asks for them, polls at `setDelay()`'s rate (`minDelay`
+is 20 ms for the accelerometer, 10 ms for the gyroscope), and reports standard
+`SENSOR_TYPE_ACCELEROMETER` / `SENSOR_TYPE_GYROSCOPE` events. The ITG-1010 is
+run at ±2000 °/s, so its scale is 0.001065264 rad/s per LSB.
+
+The chip axes are not the Android screen axes. The HAL maps the raw values to
+the Android frame:
+
+```
+accel = ( raw_x,  raw_z,  raw_y) * in_accel_scale
+ gyro = (-raw_x, -raw_z, -raw_y) * in_anglvel_scale
+```
+
+The accelerometer mapping follows the HID module's raw-entry layout; the
+gyroscope is mounted rotated and its signs are the one part that still needs a
+console-in-hand check. Both mappings are isolated in `map_accel()` and
+`map_gyro()` in the HAL source.
+
+Install the two feature files
+(`android.hardware.sensor.accelerometer.xml`, `...gyroscope.xml`) from the
+device product so PackageManager and apps see the hardware. There is no
+magnetometer, calibration data or `rotation vector` sensor; games that need
+those still see only the raw accelerometer/gyroscope streams.
+
+The boot selftest (`CYANO3DS/selftest.txt`) reports both IIO devices, the HAL
+and feature files, and scans bus 2 with `i2cdetect`/`i2cget` — it prints what
+answers at `0x68`, `0x69` and `0x6b`, so a gyroscope that is missing, at the
+wrong address or unpowered is one boot away from being obvious.
+
 ## First boot
 
 - The boot stage pre-optimises the system apps and saves the result to
@@ -198,6 +259,6 @@ refreshes user activity, which keeps the screen on. A card file
 
 - Boots to ADWLauncher + SystemUI; Settings, Contacts and Calculator run.
 - Touch, buttons, audio, the microphone, the battery indicator, Wi-Fi, lid
-  sleep and the cameras work. `CYANO3DS/selftest.txt`, written after each
-  boot, checks most of them.
+  sleep, the cameras and the accelerometer/gyroscope work.
+  `CYANO3DS/selftest.txt`, written after each boot, checks most of them.
 - No GPU, no second Android screen — see [SCOPE.md](SCOPE.md).

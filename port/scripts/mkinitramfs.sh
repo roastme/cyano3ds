@@ -150,7 +150,8 @@ INIT_APPLETS="sh mount umount ln ls cat echo sleep dmesg tee sync mkdir mknod
              chmod chown rm mv cp df stat true false
              grep tail head cut tr hexdump dd wc ps free kill pidof poweroff
              reboot basename dirname readlink sed test awk date sort nice
-             tar timeout unzip mkfifo mkswap swapon"
+             tar timeout unzip mkfifo mkswap swapon
+             i2cget i2cdetect i2ctransfer"
 for a in $INIT_APPLETS; do
 	ln -sf busybox "$ROOT/bin/$a"
 done
@@ -2972,6 +2973,15 @@ GBCXML
 			# so system_server (uid 1000) cannot open e.g. the physical Home
 			# button's event4 ("Permission denied" in the EventHub log).
 			chmod 0666 "/dev/input/event$i" 2>/dev/null
+		done
+		# The sensors HAL runs in system_server (uid system).  IIO's raw and
+		# scale attributes are world-readable, but the enable attribute is
+		# 0644 root, so system_server could not switch the accelerometer or
+		# gyroscope on.  ueventd would normally do this and the port has no
+		# ueventd, so open both enable attributes up here.
+		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
+			[ -e "$f" ] || continue
+			chmod 0666 "$f" 2>/dev/null
 		done
 		# ALSA sound nodes.  ctr_snd.c registers an ALSA PCM card, but the
 		# Android ueventd is disabled (the port hand-builds /dev), so nothing
