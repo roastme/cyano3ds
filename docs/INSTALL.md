@@ -52,6 +52,49 @@ SD root/
     └── initramfs.cpio.gz
 ```
 
+### Optional: a real ext4 partition for `/data`
+
+By default `/system` and `/data` are ext4 **image files** on FAT, and `/data`
+is a tmpfs whose contents are saved as a tar.  You can instead give Android a
+real ext4 partition on the card.  The FAT32 partition stays first, so the 3DS,
+Luma3DS/fastboot3DS and your games keep seeing the same card; the ext4
+partition is only used by Linux.
+
+Build the installer after the normal build:
+
+```bash
+bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+# -> out/installer/, out/Cyano3DS-Install.firm
+```
+
+Copy the `installer/` directory and `Cyano3DS-Install.firm` to the root of the
+SD card's FAT32 partition, next to `Cyano3DS.firm` and `linux/`.  Then boot
+`Cyano3DS-Install.firm` **once** (fastboot3DS: *Boot from file…*).  It:
+
+1. shrinks the FAT32 partition in place and adds a 2 GiB ext4 partition after
+   it (no file is moved; it refuses if a file would be cut off);
+2. writes the ext4 filesystem and copies `android/system.img` into `/system`;
+3. creates `/data`, then installs the normal initramfs as
+   `linux/initramfs.cpio.gz`;
+4. powers off.
+
+After that, boot the normal `Cyano3DS.firm`.  `/data` is now persistent: a
+power cut or a yanked card loses only unflushed writes, not the last minute of
+settings.  The FAT partition is still Android's external storage
+(`/mnt/sdcard`), so the Camera, Gallery and Music apps behave as before.
+
+The installer is re-runnable.  It keeps an existing `/data` and refreshes
+`/system`; it never moves FAT file data.  It needs roughly 2.6 GiB of free
+card space and leaves at least 512 MiB free in FAT.  If it cannot satisfy
+that, it changes nothing and writes the reason to `CYANO3DS/install.log`.
+If it stops after writing the partition table but before creating
+`/dev/vda2`, reboot and run it again: the second run skips the partitioning
+step.
+
+**APKs are still installed the same way** (drop them in `CYANO3DS/` and
+reboot).  The ext4 partition is internal `/data`, not external storage, so it
+does not make Android's file-manager "install APK" path work by itself.
+
 ## 3. Boot it
 
 1. Power off, insert the card, then power on **while holding HOME** to enter
@@ -77,9 +120,10 @@ hold **START** at power-on to use Luma3DS' chainloader.
    console and shows the boot log as it happens. The **bottom screen** stays
    on the display self-test only on diagnostic boots (a file named `diag`
    in `CYANO3DS/` on the card), which also page the boot log there.
-2. The boot stage installs any APKs in `CYANO3DS/`, mounts `/system` from
-   the image, seeds `/data`, pre-optimises the system apps and starts Android's
-   `init` as a child (not PID 1, so a crash cannot panic the kernel).
+2. The boot stage installs any APKs in `CYANO3DS/`, mounts `/system` (from the
+   image, or from the ext4 partition if the installer was used), seeds
+   `/data`, pre-optimises the system apps and starts Android's `init` as a
+   child (not PID 1, so a crash cannot panic the kernel).
 3. The **bottom screen** becomes the Android UI: ADWLauncher, the status bar
    and the notification shade.
 
@@ -122,12 +166,14 @@ not run on the ARM11.
 
 Apps are installed, not auto-launched: open them from the launcher.
 
-**`/data` is saved to the card.** `/data` runs in RAM, and the boot stage
-saves it as `android/data-cm7.tar` (settings, accounts, Wi-Fi networks, app
-data) and `android/data-cm7-apps.tar` (apps installed from inside Android).
-It saves every 60 s when something changed, before the console sleeps on lid
-close, and on a power-button shutdown, and restores both at boot. Holding the
-power button to force the console off loses at most the last minute.
+**`/data` persistence.** Without the optional ext4 installer, `/data` runs in
+RAM and the boot stage saves it as `android/data-cm7.tar` (settings, accounts,
+Wi-Fi networks, app data) and `android/data-cm7-apps.tar` (apps installed from
+inside Android). It saves every 60 s when something changed, before the
+console sleeps on lid close, and on a power-button shutdown, and restores both
+at boot. Holding the power button to force the console off loses at most the
+last minute. With the ext4 installer, `/data` is a normal ext4 directory and
+needs no tar snapshot.
 
 The card is also Android's external storage (`/mnt/sdcard`): the Camera saves
 to `DCIM/Camera`, and the Gallery and Music apps find files there.

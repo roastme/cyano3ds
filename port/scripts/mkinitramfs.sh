@@ -1736,12 +1736,33 @@ done
 # files and the APKs that live in CYANO3DS/.
 ln -sfn /mnt/sd /sdcard 2>/dev/null
 
+# Optional ext4 partition created by the SD installer (installer/).  The FAT
+# partition stays first and keeps the 3DS-visible files; the ext4 partition is
+# Android's persistent /data and the installed /system tree.  A card without
+# it boots exactly as before.
+EXT4=0
+EXT4DEV=""
+mkdir -p /mnt/ext4 2>/dev/null
+for d in $PARTDEVS; do
+	[ "$d" = "$SDDEV" ] && continue
+	[ -b "$d" ] || continue
+	if mount -t ext4 -o noatime,nodiratime "$d" /mnt/ext4 2>/dev/null; then
+		if [ -x /mnt/ext4/system/bin/app_process ] && [ -d /mnt/ext4/data ]; then
+			EXT4=1
+			EXT4DEV="$d"
+			break
+		fi
+		umount /mnt/ext4 2>/dev/null
+	fi
+done
+
 say ""
 say "========================================================="
 say " @@ANDROID_NAME@@ on Nintendo 3DS - bring-up initramfs"
 say "========================================================="
 say "candidate block devices:$PARTDEVS$WHOLEDEVS"
 say "SD device: ${SDDEV:-none}"
+say "ext4 partition: $( [ "$EXT4" = 1 ] && echo "$EXT4DEV -> /mnt/ext4" || echo 'none (FAT-only boot)')"
 
 if [ -n "$SDDEV" ]; then
 	mkdir -p "$LOGDIR" 2>/dev/null
@@ -2048,7 +2069,16 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 
 	mkdir -p /system /data /cache /mnt/system-img 2>/dev/null
 	ANDROID=0
-	if [ -f /mnt/sd/android/system.img ]; then
+	if [ "$EXT4" = 1 ]; then
+		# The installer put a directory tree (not a loop image) on ext4.
+		if mount -o bind /mnt/ext4/system /system 2>/dev/null; then
+			say "ext4 $EXT4DEV /system -> /system (bind)  ok"
+			[ -x /system/bin/app_process ] && ANDROID=1
+			[ "$ANDROID" = 1 ] || say "  but /system/bin/app_process is missing"
+		else
+			say "ext4 /system bind mount FAILED"
+		fi
+	elif [ -f /mnt/sd/android/system.img ]; then
 		# @@ANDROID_NAME@@: loop-mount /system read-only from the SD card.
 		#
 		# Unlike the archived prebuilt flavors, /system is NOT copied into a tmpfs.
@@ -2327,6 +2357,18 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# This turns the per-boot PackageManager scan / media-database upgrade
 		# into a one-time cost.  The dalvik-cache is deliberately NOT in the
 		# tar (it is ~16 MiB and is seeded read-only from data.img).
+		if [ "$EXT4" = 1 ]; then
+			# /data is a real ext4 directory on the card.  The journal is
+			# replayed on the next mount after a power cut, so there is no
+			# tar snapshot to maintain.
+			if mount -o bind /mnt/ext4/data /data 2>/dev/null; then
+				say "/data on ext4 ($EXT4DEV, persistent)"
+			else
+				say "ext4 /data bind mount FAILED; falling back to RAM"
+				EXT4=0
+			fi
+		fi
+		if [ "$EXT4" != 1 ]; then
 		mount -t tmpfs none /data 2>/dev/null \
 			&& say "/data on tmpfs (RAM)" \
 			|| say "tmpfs /data mount FAILED"
@@ -2352,6 +2394,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 			else
 				say "  ${APPS_TAR##*/} restore FAILED"
 			fi
+		fi
 		fi
 		# Screen timeout.  The keep-awake PortHelper is not in this
 		# initramfs (it needs java + smali at build time) and "stay on while
@@ -2473,6 +2516,14 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# sleep_hook runs /bin/lid-sleep-hook) and on a clean shutdown.
 		# tmp+rename, so a power cut or a yanked card mid-write keeps the
 		# previous archive.  flock keeps two savers from interleaving.
+		if [ "$EXT4" = 1 ]; then
+			cat > /bin/dataflush <<'DF'
+#!/bin/sh
+# /data is a persistent ext4 filesystem; there is no tar snapshot to write.
+sync
+exit 0
+DF
+		else
 		cat > /bin/dataflush <<'DF'
 #!/bin/sh
 BB=/bin/busybox
@@ -2536,6 +2587,7 @@ fi
 $BB sync
 exit $rc
 DF
+		fi
 		chmod 755 /bin/dataflush
 		# /bin/lid-sleep-hook: run by the kernel (ctr_lid "sleep_hook") before
 		# the console sleeps on lid close.  The kernel waits for it, so it

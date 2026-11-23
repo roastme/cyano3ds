@@ -228,6 +228,20 @@ bash port/scripts/mksd.sh --with-android     # -> out/sd/
 copy its contents to the root of the SD card. See
 [docs/INSTALL.md](INSTALL.md).
 
+### Optional: one-shot ext4 installer
+
+```bash
+bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
+# -> out/installer/, out/Cyano3DS-Install.firm
+```
+
+This builds a separate FIRM payload plus a small initramfs that partitions the
+card on the 3DS itself: FAT32 stays first, a 2 GiB ext4 partition is appended,
+`android/system.img` is copied into its `/system`, and `/data` becomes
+persistent.  The normal `Cyano3DS.firm` and `linux/initramfs.cpio.gz` are not
+needed to boot the installer; it loads `installer/initramfs.cpio.gz`.  See
+[INSTALL.md](INSTALL.md#optional-a-real-ext4-partition-for-data).
+
 ## 7. Firmware (optional — Wi-Fi only)
 
 Cyano3DS ships no Nintendo firmware. A Wi-Fi-capable build needs four blobs
