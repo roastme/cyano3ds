@@ -195,19 +195,25 @@ if mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
 fi
 
 if [ "$NEED_IMAGE" = 1 ]; then
-	say "checking ext4 image"
-	gzip -t "$IMG" || die "$IMG is corrupt"
+	# Decompress straight into the partition: one pass over the 2 GiB image
+	# instead of `gzip -t` followed by `gunzip` (each pass is minutes of
+	# CPU on the 3DS).  A corrupt archive is caught by the flag file and by
+	# the mount below; a re-run always rewrites the image.
 	say "writing ext4 image (about 2 GiB, this takes a while)"
-	gunzip -c "$IMG" | dd of="$PART2" bs=1048576 2>/tmp/dd.log
+	rm -f /tmp/ext4-img.bad
+	( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \
+		dd of="$PART2" bs=1048576 2>/tmp/dd.log
 	RC=$?
-	if [ "$RC" -ne 0 ]; then
+	if [ "$RC" -ne 0 ] || [ -f /tmp/ext4-img.bad ]; then
 		cat /tmp/dd.log
-		die "writing the ext4 image failed (rc=$RC)"
+		die "writing the ext4 image failed (dd rc=$RC); run the installer again"
 	fi
 	sync
 fi
 
-mount -t ext4 -o noatime "$PART2" /mnt/ext4 || die "cannot mount ext4 on $PART2"
+if ! mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
+	die "cannot mount the new ext4 filesystem on $PART2 (corrupt image or write error); run the installer again"
+fi
 say "ext4 mounted on /mnt/ext4"
 
 # --------------------------------------------------------------------------
@@ -266,10 +272,10 @@ say "  FAT:  $SDDEV (first, still visible to the 3DS)"
 say "  ext4: $PART2 -> /system and /data"
 say "  next boot: Cyano3DS.firm (not Cyano3DS-Install.firm)"
 
+say "powering off"
 sync
 umount /mnt/ext4 2>/dev/null
 unmount_sd
 sync
-say "powering off"
 poweroff -f 2>/dev/null
 while :; do sleep 3600; done

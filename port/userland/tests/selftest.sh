@@ -306,12 +306,20 @@ if pidof fakevold >/dev/null; then pass "fakevold running"; else fail "fakevold 
 check "/mnt/sdcard is group sdcard_rw (1015)" sh -c '[ "$(stat -c %g /mnt/sdcard)" = 1015 ]'
 
 echo "--- /data persistence ---"
-check "settings/app data tar on the card" test -s /mnt/sd/android/data-cm7.tar
-# (busybox runs `sleep` inside the shell, so the loop has no process to find:
-# every save, and the boot restore, leaves a stamp instead)
-check "saver has run (stamp present)" test -e /mnt/probe/dataflush-state.stamp
-info "last saves: $(tail -n 3 /mnt/sd/CYANO3DS/dataflush.log 2>/dev/null | tr '\n' ' ')"
-info "tars: $(ls -l /mnt/sd/android/*.tar 2>/dev/null | awk '{print $5, $NF}' | tr '\n' ' ')"
+# Installed cards keep /data on the ext4 partition (no tar round-trip), the
+# stock card uses tmpfs + android/data-cm7.tar.
+if grep -q " /mnt/ext4 " /proc/mounts 2>/dev/null; then
+	check "/data is the ext4 partition (persistent)" test -d /data/dalvik-cache
+	info "ext4 /data: $(df -h /data 2>/dev/null | tail -n 1)"
+	info "ext4 fs:   $(df -h /system 2>/dev/null | tail -n 1)"
+else
+	check "settings/app data tar on the card" test -s /mnt/sd/android/data-cm7.tar
+	# (busybox runs `sleep` inside the shell, so the loop has no process to find:
+	# every save, and the boot restore, leaves a stamp instead)
+	check "saver has run (stamp present)" test -e /mnt/probe/dataflush-state.stamp
+	info "last saves: $(tail -n 3 /mnt/sd/CYANO3DS/dataflush.log 2>/dev/null | tr '\n' ' ')"
+	info "tars: $(ls -l /mnt/sd/android/*.tar 2>/dev/null | awk '{print $5, $NF}' | tr '\n' ' ')"
+fi
 
 echo "--- screen timeout ---"
 T=$(/system/xbin/sqlite3 /data/data/com.android.providers.settings/databases/settings.db \

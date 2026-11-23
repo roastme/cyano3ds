@@ -2683,6 +2683,13 @@ poweroff -f
 SD
 		chmod 755 /bin/shutdown
 		say "clean shutdown helper installed (/bin/shutdown)"
+		if [ "$EXT4" = 1 ]; then
+			# /data is a directory on the ext4 partition, so there is no
+			# tar snapshot to write; /bin/dataflush is the sync-only
+			# version (installed above).  Do not arm a 60 s timer that
+			# would just stat the whole tree.
+			say "/data is ext4: no tar saver (lid close and shutdown sync)"
+		else
 		# periodic save: cheap when nothing changed (one find), so a hard
 		# power-off loses at most about a minute of state
 		(
@@ -2692,6 +2699,7 @@ SD
 			done
 		) >> "$LOGDIR/dataflush.log" 2>&1 &
 		say "data saver armed (/data -> android/@@DATATAR@@ + apps tar, every 60 s when changed, on lid close and on shutdown)"
+		fi
 		mount -t tmpfs none /cache 2>/dev/null
 		# Keep /data/dalvik-cache on /data (persistent): dexopt then only runs
 		# once and survives reboots.  Also lift the system limits dalvik can
@@ -2726,7 +2734,8 @@ SD
 			say "android/system.img changed since dalvik.tar was saved: dropping the stale tar"
 			rm -f "$DALVIK_TAR" "$DALVIK_TAR.sig"
 		fi
-		if [ ! -s /data/dalvik-cache/system@framework@core.jar@classes.dex ] && \
+		if [ "$EXT4" != 1 ] && \
+		   [ ! -s /data/dalvik-cache/system@framework@core.jar@classes.dex ] && \
 		   [ -f "$DALVIK_TAR" ]; then
 			if tar xf "$DALVIK_TAR" -C /data 2>/dev/null; then
 				DALVIK_RESTORED=1
@@ -2843,7 +2852,11 @@ GBCXML
 			) >/dev/null 2>&1 &
 			say "GBCoid: engine libs will be linked into /data/data/com.androidemu.gbc/lib"
 		fi
-		say "data/dalvik-cache seeded into /data (tmpfs)"
+		if [ "$EXT4" = 1 ]; then
+			say "/data/dalvik-cache is on ext4 (persistent, no seeding)"
+		else
+			say "data/dalvik-cache seeded into /data (tmpfs)"
+		fi
 		for kv in "fs/file-max 200000" "fs/nr_open 200000" \
 			  "vm/max_map_count 1048576" "vm/overcommit_memory 1"; do
 			f=/proc/sys/${kv% *}
@@ -3173,9 +3186,15 @@ GBCXML
 				# otherwise spin in :wait_window on DeadObjectException forever.
 				# `service check` runs in its own app_process, so an early
 				# failure there cannot poison PortHelper's proxy.
+				# 'service check' prints "Service window: found" or
+				# "Service window: not found", so match ': found' and not
+				# plain 'found' (the latter matched "not found" too, which
+				# started PortHelper before the service existed and left it
+				# spinning with DeadObjectException).
 				i=0
 				while [ $i -lt 60 ]; do
-					/system/bin/service check window 2>/dev/null | grep -q found && break
+					/system/bin/service check window 2>/dev/null | \
+						grep -q ': found' && break
 					i=$((i+1))
 					sleep 5
 				done
@@ -3221,7 +3240,9 @@ GBCXML
 				done
 				i=0
 				while [ $i -lt 90 ]; do
-					/system/bin/service check power 2>/dev/null | grep -q found && break
+					# ': found', not 'found': "not found" contains 'found'
+					/system/bin/service check power 2>/dev/null | \
+						grep -q ': found' && break
 					i=$((i+1))
 					sleep 5
 				done
@@ -3344,11 +3365,15 @@ GBCXML
 			say "  --- output ---"
 			cat "$LOGDIR/servicemanager.log" 2>/dev/null | tee -a "$LOGF"
 		fi
-		# /data lives in an ext4 image on the FAT SD (loop device).  Write a
-		# file, flush, drop the caches and read it back from the medium, to
-		# check the SD write path really persists what the kernel wrote.
+		# Write a file to /data, flush, drop the caches and read it back, to
+		# check the card's write path really persists what the kernel wrote
+		# (loop image on the FAT card, or the ext4 partition when installed).
 		say ""
-		say "=== /data write/verify test (loop image on the SD card) ==="
+		if [ "$EXT4" = 1 ]; then
+			say "=== /data write/verify test ($EXT4DEV ext4 partition) ==="
+		else
+			say "=== /data write/verify test (tmpfs /data, loop image on the SD card) ==="
+		fi
 		: > /data/wtest
 		dd if=/dev/zero of=/data/wtest bs=4096 count=8 2>/dev/null
 		printf 'HEADER!!' | dd of=/data/wtest bs=1 seek=0 conv=notrunc 2>/dev/null
@@ -3356,6 +3381,7 @@ GBCXML
 		echo 3 > /proc/sys/vm/drop_caches 2>/dev/null
 		say "  first 16 bytes read back from the device:"
 		hexdump -C -n 16 /data/wtest 2>/dev/null | tee -a "$LOGF"
+		rm -f /data/wtest 2>/dev/null       # do not litter (ext4) /data
 		# --- late diagnostics ------------------------------------------------
 		# The system freezes hard right when the app processes start doing heavy
 		# SD I/O (loop-mounted /system reads + log writes).  Probe output goes
@@ -3467,7 +3493,11 @@ GBCXML
 			# Save this known-good cache for the next boot.  Also re-save when a
 			# card APK changed and we deliberately dropped its stale odex above
 			# (otherwise the next boot would restore the stale cache again).
-			if { [ "$DALVIK_RESTORED" = 0 ] || [ "$DALVIK_DIRTY" = 1 ]; } && \
+			# On ext4 /data/dalvik-cache survives by itself; writing a 16 MiB
+			# tar to the FAT card for every changed cache would only slow the
+			# boot down.
+			if [ "$EXT4" != 1 ] && \
+			   { [ "$DALVIK_RESTORED" = 0 ] || [ "$DALVIK_DIRTY" = 1 ]; } && \
 			   [ -n "$(ls -A /data/dalvik-cache 2>/dev/null)" ]; then
 				tar cf "$DALVIK_TAR.tmp" -C /data dalvik-cache 2>/dev/null \
 					&& mv -f "$DALVIK_TAR.tmp" "$DALVIK_TAR" \

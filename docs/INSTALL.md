@@ -83,6 +83,13 @@ power cut or a yanked card loses only unflushed writes, not the last minute of
 settings.  The FAT partition is still Android's external storage
 (`/mnt/sdcard`), so the Camera, Gallery and Music apps behave as before.
 
+Timing: the installer decompresses its 2 GiB image straight onto the new
+partition, which is the slow part (tens of minutes; the top screen shows
+`writing ext4 image`).  The *first* Android boot afterwards re-optimises the
+system apps into the empty `/data/dalvik-cache` and is slow as well; from the
+second boot on the odex cache and all settings are read from the card, so the
+boot is much shorter and nothing is re-run.
+
 The installer is re-runnable.  It keeps an existing `/data` and refreshes
 `/system`; it never moves FAT file data.  It needs roughly 2.6 GiB of free
 card space and leaves at least 512 MiB free in FAT.  If it cannot satisfy
