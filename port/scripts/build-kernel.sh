@@ -7,6 +7,7 @@
 # Produces (in dist/):
 #   zImage                    - Linux kernel, loaded by firm_linux_loader
 #   nintendo3ds_ktr.dtb       - device tree for New 3DS / New 3DS XL / New 2DS XL
+#   nintendo3ds_ctr.dtb       - device tree for the Old 3DS / Old 3DS XL / 2DS
 #
 # Requires: arm-linux-gnueabi-gcc (armel, matches linux-3ds' own CI toolchain)
 
@@ -248,6 +249,8 @@ make -j"$(nproc)" zImage dtbs
 mkdir -p "$OUT"
 cp arch/arm/boot/zImage "$OUT/zImage"
 cp arch/arm/boot/dts/nintendo3ds_ktr.dtb "$OUT/" 2>/dev/null || true
+# Both trees are built; the Old 3DS (CM6) card needs the CTR one.
+cp arch/arm/boot/dts/nintendo3ds_ctr.dtb "$OUT/" 2>/dev/null || true
 cp ctr_lcd_fb_stamp 2>/dev/null || true
 
 echo
