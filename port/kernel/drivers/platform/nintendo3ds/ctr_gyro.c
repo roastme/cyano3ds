@@ -26,7 +26,15 @@
  *
  *   /sys/bus/iio/devices/iio:deviceN/in_anglvel_{x,y,z}_raw
  *   /sys/bus/iio/devices/iio:deviceN/in_anglvel_scale      (rad/s per LSB)
+ *   /sys/bus/iio/devices/iio:deviceN/in_anglvel_{x,y,z}_calibbias
  *   /sys/bus/iio/devices/iio:deviceN/in_anglvel_en          (1 = powered)
+ *
+ * Both parts have a zero-rate offset: a console sitting still reads a few
+ * LSB on each axis, and at 70 mdps/LSB that is a couple of degrees per
+ * second of drift that Android would integrate forever.  in_anglvel_*_calibbias
+ * holds the offset in LSB and is subtracted from every raw read, so the
+ * calibration lives in the kernel and every reader (the Android HAL, the
+ * boot self-test) sees corrected values.  /bin/gyrocal measures it at boot.
  *
  * The userspace sensors HAL finds the device by its in_anglvel_* attributes,
  * so the IIO device number is irrelevant.
@@ -200,6 +208,7 @@ struct ctr_gyro {
 	struct mutex lock;		/* register access + enabled state */
 	bool enabled;
 	bool resume_enabled;		/* was enabled before system suspend */
+	s16 calib[3];			/* zero-rate offset per axis, in LSB */
 };
 
 static int ctr_gyro_read_addr(struct i2c_adapter *adap, u16 addr, u16 flags,
@@ -404,7 +413,13 @@ static int ctr_gyro_read_raw(struct iio_dev *indio_dev,
 		mutex_unlock(&gyro->lock);
 		if (ret)
 			return ret;
-		*val = data[chan->address];
+		/* Subtract the zero-rate offset measured by /bin/gyrocal. */
+		*val = (int)data[chan->address] -
+		       (int)gyro->calib[chan->address];
+		return IIO_VAL_INT;
+
+	case IIO_CHAN_INFO_CALIBBIAS:
+		*val = gyro->calib[chan->address];
 		return IIO_VAL_INT;
 
 	case IIO_CHAN_INFO_SCALE:
@@ -429,6 +444,13 @@ static int ctr_gyro_write_raw(struct iio_dev *indio_dev,
 {
 	struct ctr_gyro *gyro = iio_priv(indio_dev);
 	int ret;
+
+	if (mask == IIO_CHAN_INFO_CALIBBIAS) {
+		mutex_lock(&gyro->lock);
+		gyro->calib[chan->address] = (s16)clamp(val, -32768, 32767);
+		mutex_unlock(&gyro->lock);
+		return 0;
+	}
 
 	if (mask != IIO_CHAN_INFO_ENABLE)
 		return -EINVAL;
@@ -455,7 +477,8 @@ static int ctr_gyro_write_raw(struct iio_dev *indio_dev,
 			.storagebits = 16,				\
 			.endianness = IIO_BE,				\
 		},							\
-		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),		\
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |		\
+				      BIT(IIO_CHAN_INFO_CALIBBIAS),	\
 		.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE) |	\
 					    BIT(IIO_CHAN_INFO_ENABLE),	\
 	}

@@ -96,9 +96,14 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$REPO/out/android/system.img" ]; then
 	ls -lh "$OUT/android" | sed 's/^/  /'
 fi
 
+# The build this card came from, so a bug report can name it.
+VERSION="$(git -C "$REPO" describe --tags --always --dirty 2>/dev/null || echo unknown)"
+
 cat > "$OUT/ANDROID-3DS-README.txt" <<TXT
 $ANDROID_NAME on the Nintendo 3DS - SD card contents
 =========================================================
+
+Build: Cyano3DS $VERSION
 
 Files here are loaded by firm_linux_loader (Cyano3DS.firm) from this card.
 

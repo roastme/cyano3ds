@@ -207,8 +207,28 @@ Two IMUs are available:
   little-endian and only auto-increments the register address when bit 7 of
   the sub-address is set (without it a burst read repeats one register).
   `ctr_gyro.c` drives both directly and exposes `in_anglvel_{x,y,z}_raw`,
-  `in_anglvel_scale` and `in_anglvel_en`. `add-ctr-gyro.py` installs it and
-  adds the DT node under `&i2c3`.
+  `in_anglvel_scale`, `in_anglvel_{x,y,z}_calibbias` and `in_anglvel_en`.
+  `add-ctr-gyro.py` installs it and adds the DT node under `&i2c3`.
+
+A gyroscope does not read zero while sitting still. The L3GD20H in the KTR
+this was brought up on reports about `(-29, +10, -31)` LSB, and at 70 mdps/LSB
+that is 2 deg/s that Android integrates forever — a game's aim walks across the
+screen with the console on the table. `/bin/gyrocal` (built from
+`port/userland/tests/gyrocal.c`, run by the init once the IIO nodes exist)
+restores the offset saved on the card, then powers the part, discards five
+samples while the filter settles, averages 64 more and writes the mean to
+`in_anglvel_*_calibbias` — but only if the spread over those samples proves the
+console was not being handled (40 LSB on any axis means it was, and then the
+previous calibration is kept rather than replaced with garbage). The driver
+subtracts `calibbias` from every raw read, so the offset lives in the kernel and
+both the Android HAL and the boot self-test see corrected values. The values
+are saved to `CYANO3DS/gyro-calib`; delete that file to make the next boot
+relearn them.  Because the offset also moves as the part warms up (the
+datasheet allows 0.03-0.05 dps per degree, a few LSB over the first minutes),
+the self-test runs `/bin/gyrocal` a second time once the console has been on
+for a few minutes.  That run measures the leftover on top of the calibration
+already in force and adds to it, so it refines rather than replaces, and the
+same stillness gate means a console being played is left alone.
 
 Finding a sensor that is not there needs an error, not `FF`: `ctr_i2c.c`
 (linux-3ds) only looked at the ACK bit after data bytes, so a read from an
@@ -285,7 +305,9 @@ reason given.
 The boot selftest (`CYANO3DS/selftest.txt`) reports both IIO devices, the HAL
 and feature files, and scans bus 2 with `i2cdetect`/`i2cget` — it prints what
 answers at `0x68`, `0x69` and `0x6b`, so a gyroscope that is missing, at the
-wrong address or unpowered is one boot away from being obvious.
+wrong address or unpowered is one boot away from being obvious. It also checks
+that the gyroscope reads within 10 LSB of zero at rest, which fails if the
+zero-rate calibration was not applied.
 
 ## First boot
 

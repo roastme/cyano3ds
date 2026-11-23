@@ -26,6 +26,11 @@
 set -euo pipefail
 
 OUT="${1:-$HOME/p3ds/dist}"
+# Absolute, because the verification at the end extracts the artefact from a
+# scratch directory; a relative out-dir would make it gzip the wrong path and
+# report a missing file after a successful build.
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 MINIMAL_DIAGNOSTICS="${MINIMAL_DIAGNOSTICS:-0}"
 # ---------------------------------------------------------------------------
 # Android flavor.  The kernel and the bring-up machinery are shared; only the
@@ -745,6 +750,10 @@ arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/logwrap" "$PORT/userland/tests/logwrap.c"
 arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/rt" "$PORT/userland/tests/rt.c"
+# gyrocal: measures the gyroscope's zero-rate offset at boot and writes it to
+# the driver's calibbias, so a console on the table reports no rotation
+arm-linux-gnueabi-gcc -static -O2 -Wall \
+	-o "$ROOT/bin/gyrocal" "$PORT/userland/tests/gyrocal.c"
 # selftest: on-device subsystem checks, run by the init after boot
 install -m 755 "$PORT/userland/tests/selftest.sh" "$ROOT/bin/selftest"
 # fakevold: answers MountService in place of vold (the card is ours)
@@ -2983,6 +2992,17 @@ GBCXML
 			[ -e "$f" ] || continue
 			chmod 0666 "$f" 2>/dev/null
 		done
+		# The gyroscope does not read zero while sitting still (this unit
+		# shows about (-29, +10, -31) LSB, i.e. 2 deg/s), and Android would
+		# integrate that offset forever: a game's aim walks across the screen
+		# with the console on the table.  /bin/gyrocal averages a still
+		# period, writes the offset into in_anglvel_*_calibbias - which the
+		# driver subtracts from every read - and keeps it on the card, so a
+		# boot where the console is being handled still starts from the last
+		# known-good offset instead of none.
+		if [ -x /bin/gyrocal ]; then
+			/bin/gyrocal 2>&1 | while IFS= read -r line; do say "$line"; done
+		fi
 		# ALSA sound nodes.  ctr_snd.c registers an ALSA PCM card, but the
 		# Android ueventd is disabled (the port hand-builds /dev), so nothing
 		# would otherwise create /dev/snd/*.  Enumerate the sound class:

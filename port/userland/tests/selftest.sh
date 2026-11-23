@@ -156,6 +156,14 @@ else
 fi
 
 echo "--- motion sensors (MCU accelerometer + ITG-1010/L3GD20H gyroscope) ---"
+# The zero-rate level moves as the part warms up (the datasheet allows
+# 0.03-0.05 dps per degree, a few LSB over the first minutes), so measure it
+# again now that the console has been on for a while.  gyrocal adds to the
+# calibration in force instead of replacing it, and its stillness gate keeps
+# the previous one if the console is being moved.
+if [ -x /bin/gyrocal ]; then
+	/bin/gyrocal 2>&1 | while IFS= read -r line; do info "$line"; done
+fi
 ACC=""
 GYRO=""
 for d in /sys/bus/iio/devices/iio:device*; do
@@ -237,6 +245,31 @@ if [ -n "$GYRO" ]; then
 		sleep 1
 	done
 	jitter "$GYRO" in_anglvel w
+	# ctr_gyro.c subtracts in_anglvel_*_calibbias from every read; /bin/gyrocal
+	# measures it at boot.  Without it a console lying still reads a couple of
+	# deg/s, which Android integrates into a drifting pointer.
+	cal=""
+	for a in x y z; do
+		v=$(cat "$GYRO/in_anglvel_${a}_calibbias" 2>/dev/null)
+		cal="$cal ${v:-?}"
+	done
+	cal=${cal# }
+	info "gyro calibbias ${cal:-none} LSB (measured at boot by /bin/gyrocal)"
+	# What matters is the bias, not one noisy sample: average 20 reads.
+	w=$({ i=0
+	       while [ $i -lt 20 ]; do
+		       raw_xyz "$GYRO" in_anglvel
+		       i=$((i + 1))
+		       sleep 0.02
+	       done; } | awk '
+		{ n++; for (j = 1; j <= 3; j++) s[j] += $j }
+		END { for (j = 1; j <= 3; j++) { m = s[j] / n; if (m < 0) m = -m; if (m > w) w = m }
+		      printf "%.0f", w + 0 }')
+	if [ "${w:-99}" -le 10 ]; then
+		pass "gyro at rest averages $w LSB (zero-rate offset removed)"
+	else
+		fail "gyro at rest averages $w LSB (zero-rate offset not removed: is /bin/gyrocal running?)"
+	fi
 	[ "$GEN" = "1" ] || echo 0 > "$GYRO/in_anglvel_en" 2>/dev/null
 else
 	fail "gyroscope IIO device (no in_anglvel_* channel)"
