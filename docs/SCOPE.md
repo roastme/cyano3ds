@@ -38,7 +38,8 @@ only have the experimental CyanogenMod 6 build; see [CM6.md](CM6.md).
 ## Motion sensors
 
 The accelerometer (ST LIS331DLH behind the MCU) and the New 3DS gyroscope
-(InvenSense ITG-1010 on I2C bus 2) are exposed to Android by
+(InvenSense ITG-1010 on the XL, ST L3GD20H on the small New 3DS; I2C bus 2)
+are exposed to Android by
 `sensors.nintendo3ds.so`, which polls their IIO sysfs attributes. There is no
 magnetometer, so there is no compass or absolute-orientation sensor. The Old
 3DS gyroscope (ITG-3270) is not supported by the CM7 build.

@@ -3515,6 +3515,32 @@ GBCXML
 		export ANDROID_CACHE=/data
 		export ANDROID_DATA=/data
 		say "dalvik-cache: /data (dexopt-data-only=1); ANDROID_CACHE=/data"
+		# Hardware dump while Android was still not running: after a change
+		# to the i2c controller, a sensor driver or a DT address, one boot
+		# says which addresses answer on which bus and which IIO devices
+		# exist, without waiting for the five-minute self-test.  Written
+		# once to a small file, so a wedged card cannot hang the boot.
+		if [ -x /bin/i2cdetect ]; then
+			(
+				echo "== i2c buses =="
+				for d in /dev/i2c-*; do
+					[ -e "$d" ] || continue
+					echo
+					echo "-- ${d##*/} --"
+					/bin/i2cdetect -y -r "${d##*i2c-}" 2>&1
+				done
+				echo
+				echo "== iio devices =="
+				for f in /sys/bus/iio/devices/iio:device*/name; do
+					[ -e "$f" ] && echo "${f%*/name}: $(cat "$f")"
+				done
+				echo
+				echo "== dmesg (i2c, sensors, ir) =="
+				dmesg | grep -iE "i2c|gyro|accel|itg|sc16|3ds-" | tail -50
+			) > "$LOGDIR/i2c-boot.txt" 2>&1
+			sync
+			say "i2c/IIO dump: CYANO3DS/i2c-boot.txt"
+		fi
 		# Run Android's init as a CHILD instead of exec'ing it.  As PID 1 a
 		# segfault in it panics the kernel ("Attempted to kill init!
 		# exitcode=0x0000000b" - exactly what the first Android attempt did).
@@ -3532,17 +3558,20 @@ GBCXML
 		# and stops the init dead (it is the parent of every service).  The
 		# late-diag flusher mirrors the file to the SD every few seconds.
 		# On-device self-test (port/userland/tests/selftest.sh): once Android
-		# has had five minutes, check lid sleep, Wi-Fi, audio, cameras,
+		# has had two minutes, check lid sleep, Wi-Fi, audio, cameras,
 		# storage, /data saving and the console log, and leave the report in
 		# CYANO3DS/selftest.txt.  CYANO3DS/noselftest turns it off.
+		# The report is written straight to the card, section by section, so
+		# pulling the card mid-run keeps what has already been checked
+		# instead of losing the whole run (it is a background subshell: if
+		# the card wedges, only this waits, never the init).
 		if [ -x /bin/selftest ] && [ ! -e "$LOGDIR/noselftest" ]; then
 			(
-				sleep 300
-				/bin/selftest > /mnt/probe/selftest.txt 2>&1
-				cp /mnt/probe/selftest.txt "$LOGDIR/selftest.txt" 2>/dev/null
+				sleep 120
+				/bin/selftest > "$LOGDIR/selftest.txt" 2>&1
 				sync
 			) &
-			say "self-test armed (CYANO3DS/selftest.txt about 5 min after Android starts)"
+			say "self-test armed (CYANO3DS/selftest.txt about 2 min after Android starts)"
 		fi
 		# External storage: Android's EXTERNAL_STORAGE is /mnt/sdcard.  Bind
 		# the card there; /bin/fakevold (in place of vold, see init.rc) then

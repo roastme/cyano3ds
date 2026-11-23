@@ -5,31 +5,55 @@
  *
  * There is no Android sensor kernel ABI on this port: the accelerometer is
  * the MCU's LIS331DLH (drivers/platform/nintendo3ds/mcu/accel.c) and the New
- * 3DS gyroscope is an InvenSense ITG-1010 (ctr_gyro.c), both exposed as
- * standard IIO devices.  This HAL finds them by their IIO channel attributes
+ * 3DS gyroscope is an InvenSense ITG-1010 on the XL / New 2DS XL and an ST
+ * L3GD20H on the New 3DS (ctr_gyro.c), both exposed as standard IIO devices.
+ * This HAL finds them by their IIO channel attributes
  * (in_accel_* and in_anglvel_*), enables them with in_*_en, polls the raw
  * values at the rate SensorService asks for, converts them to Android units
  * and reports normal sensors_event_t events.
  *
+ * The gyro's IIO device name ("itg1010" or "l3gd20h", set by ctr_gyro.c
+ * from the WHO_AM_I it found) becomes the sensor name apps display.
+ *
  * Axis mapping
  * ------------
- * The chip axes are not the Android screen axes.  The accelerometer's
- * MCU/HID logical values are (x, y, z) = (right, down, out), and the HID
- * module reads the raw LIS331 registers as (-x, -z, y) (see the HID raw
- * entry layout in Azahar's hid.cpp).  Inverting that gives the Android
- * accelerometer frame (x right, y up, z out):
+ * Azahar documents the console's own motion frame in core/frontend/input.h
+ * (taken from hardware tests): x+ = LEFT on the D-pad, y+ = normal to the
+ * touch screen pointing out of it, z+ = UP on the D-pad.  hid.cpp converts
+ * that frame to the raw registers this port's drivers expose:
  *
- *     accel = (raw_x, raw_z, raw_y) * scale
+ *     accel raw = (-2*x, -2*z,  2*y)      gyro raw = ( x,  z, -y)
  *
- * The gyro is mounted differently: the HID module reads the ITG-1010 raw
- * values as (x, z, -y) logical, and an angular velocity is a pseudovector,
- * so the same conversion leaves the Android gyro axes negated:
+ * so in both cases raw x is the D-pad-left axis, raw y the D-pad-up axis and
+ * raw z the out-of-screen axis.  The selftest confirms the layout: a console
+ * lying flat on a table reports raw = (650, 580, -16276), i.e. one g on raw z
+ * alone, and |raw| = 9.75 m/s^2 with the driver's scale, so the registers hold
+ * the LIS331's 12-bit values left-justified (1024/g << 4 = 16384/g).
  *
- *     gyro = (-raw_x, -raw_z, -raw_y) * scale
+ * Android wants its own frame (x+ right, y+ up, z+ out of the screen) and, for
+ * the accelerometer, the *up* vector - the direction of the sky, so a console
+ * lying flat must read +g on z.  Raw z reads -g in that pose, which fixes the
+ * sign of that axis; the remaining one is x, whose console +direction is the
+ * D-pad's left while Android's +x is right, so it is negated as well:
  *
- * The signs are the only part of this that cannot be checked without a
- * console in hand; both are kept in map_accel()/map_gyro() so a test on
- * hardware only needs to change two lines.
+ *     android_x = -raw_x      (D-pad left -> screen right)
+ *     android_y = +raw_y      (D-pad up   -> screen up)
+ *     android_z = -raw_z      (registers report gravity, Android the up vector)
+ *
+ * Both sensors end up with the same map: the gyro's raw signs are the opposite
+ * of the accelerometer's in hid.cpp, and the accelerometer needs its vector
+ * negated (gravity -> up), which cancels out.
+ *
+ * This is worth getting exactly right because WindowOrientationListener in
+ * CM7 is unforgiving.  With raw_z on Android's y (the first version of this
+ * HAL) a console lying still on a table read (0.39, -9.75, 0.35) and the
+ * framework computed -atan2(-x, y) = 177.7 degrees, its ROTATION_180 band:
+ * "reverse portrait" while the console sat on the table.  With raw_z on
+ * Android's z the tilt is 90 degrees, past its MAX_TILT of 75, so orientation
+ * is ignored entirely and the launcher stays in landscape.
+ *
+ * The map lives in map_axis() so a test on hardware only needs to change one
+ * function.
  *
  * License: Apache-2.0, like the Android HALs it implements.
  */
@@ -45,6 +69,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <math.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -96,14 +121,39 @@ static struct sensor_desc g_desc[SENSOR_COUNT] = {
 	},
 	[GYRO] = {
 		.prefix = "in_anglvel",
-		.name = "ITG-1010 3-axis gyroscope",
-		.vendor = "InvenSense",
+		/* replaced by the part ctr_gyro.c reports in <dir>/name */
+		.name = "3-axis gyroscope",
+		.vendor = "Nintendo",
 		.type = SENSOR_TYPE_GYROSCOPE,
 		.handle = GYRO,
 		.power = 3.6f,
 		.min_delay_us = 10000,	/* ctr_gyro.c runs at 100 Hz */
 	},
 };
+
+/*
+ * ctr_gyro.c names its IIO device after the part it identified, so the sensor
+ * list shows the chip that is actually on this console instead of whichever
+ * one the port was written against.
+ */
+static int read_text_file(const char *path, char *buf, size_t size);
+
+static void resolve_gyro_name(struct sensor_desc *d, const char *dir)
+{
+	char path[PATH_MAX], name[64];
+
+	snprintf(path, sizeof(path), "%s/name", dir);
+	if (read_text_file(path, name, sizeof(name)) < 0)
+		return;
+
+	if (strstr(name, "l3gd20")) {
+		d->name = "L3GD20H 3-axis gyroscope";
+		d->vendor = "STMicroelectronics";
+	} else if (strstr(name, "itg1010")) {
+		d->name = "ITG-1010 3-axis gyroscope";
+		d->vendor = "InvenSense";
+	}
+}
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_scanned;
@@ -205,6 +255,8 @@ static void scan_sensors(void)
 			snprintf(d->dir, sizeof(d->dir), "%s/%s",
 				 IIO_DEVICES, de->d_name);
 			d->present = true;
+			if (d->type == SENSOR_TYPE_GYROSCOPE)
+				resolve_gyro_name(d, d->dir);
 			LOGI("%s at %s (scale %.9f)", d->name, d->dir, d->scale);
 		}
 	}
@@ -276,18 +328,32 @@ static int find_sensor(struct sensors_ctx *ctx, int handle)
 	return -1;
 }
 
-static void map_accel(const int raw[3], float scale, float out[3])
+/*
+ * Console frame -> Android screen frame, see the header comment.  The
+ * accelerometer's raw values are the MCU's LIS331 registers, the gyro's are
+ * the IMU's own little-endian output, so the two need different permutations.
+ */
+/* Name the pose the way a person holding the console would, so the log says
+ * why WindowOrientationListener rotated (or refused to).  A console lying flat
+ * reads ~1 g on Android z, which puts the tilt past the listener's MAX_TILT of
+ * 75 degrees, so it ignores orientation entirely and the launcher stays in
+ * landscape - that is the pose that must not rotate. */
+static const char *pose_name(const float v[3])
 {
-	out[0] = raw[0] * scale;
-	out[1] = raw[2] * scale;
-	out[2] = raw[1] * scale;
+	float ax = fabsf(v[0]), ay = fabsf(v[1]), az = fabsf(v[2]);
+
+	if (az >= ax && az >= ay)
+		return v[2] > 0 ? "flat, screen up" : "flat, screen down";
+	if (ay >= ax)
+		return v[1] > 0 ? "upright, hinge up" : "upside down";
+	return v[0] > 0 ? "right side up" : "left side up";
 }
 
-static void map_gyro(const int raw[3], float scale, float out[3])
+static void map_axis(const int raw[3], float scale, float out[3])
 {
-	out[0] = -raw[0] * scale;
-	out[1] = -raw[2] * scale;
-	out[2] = -raw[1] * scale;
+	out[0] = -raw[0] * scale;	/* D-pad left -> screen right */
+	out[1] = raw[1] * scale;	/* D-pad up   -> screen up */
+	out[2] = -raw[2] * scale;	/* gravity -> up vector */
 }
 
 static int read_raw_value(int fd, int *value)
@@ -491,10 +557,18 @@ static int poll_events(struct sensors_poll_device_t *dev, sensors_event_t *data,
 			}
 			s->errors = 0;
 
-			if (s->type == SENSOR_TYPE_ACCELEROMETER)
-				map_accel(raw, s->scale, values);
-			else
-				map_gyro(raw, s->scale, values);
+			map_axis(raw, s->scale, values);
+
+			if (s->type == SENSOR_TYPE_ACCELEROMETER) {
+				static const char *last_pose;
+				const char *pose = pose_name(values);
+
+				if (pose != last_pose) {
+					LOGI("accel %+0.2f %+0.2f %+0.2f -> %s",
+					     values[0], values[1], values[2], pose);
+					last_pose = pose;
+				}
+			}
 
 			memset(&data[n], 0, sizeof(data[n]));
 			data[n].version = sizeof(sensors_event_t);

@@ -1,17 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ctr_gyro.c - InvenSense ITG-1010 gyroscope on the New Nintendo 3DS
+ * ctr_gyro.c - New Nintendo 3DS gyroscope (ITG-1010 or ST L3GD20H)
  *
- * The New 3DS gyroscope sits on I2C bus 2 (0x10148000, the IR/gyro bus).  Its
- * 7-bit address is set by the AD0 pin: 0x69 (AD0 high, GBATEK "2:D2h") or
- * 0x68 (AD0 low, GBATEK "2:D0h"); Nintendo used both across the New 3DS
- * family, so the driver probes the other address when the DT one does not
- * answer.  It is an InvenSense ITG-1010, which
- * is *not* register compatible with the ITG-3200/ITG-3270 used by the Old
- * 3DS: the output registers are at 0x43..0x48 instead of 0x1d..0x22 and
- * WHO_AM_I is at 0x75 instead of 0x00.  The mainline itg3200 driver
- * therefore cannot bind to it; this driver is the small IIO wrapper the
- * Android sensors HAL reads through sysfs.
+ * The gyroscope sits on I2C bus 2 (0x10148000, the IR/gyro bus).  Which part
+ * is fitted depends on the model:
+ *
+ *   New 3DS XL    InvenSense ITG-1010, 7-bit 0x69 (AD0 high, GBATEK 2:D2h)
+ *                                     or 0x68 (AD0 low, 2:D0h)
+ *   New 2DS XL    InvenSense ITG-1010, same strapping
+ *   New 3DS (KTR) ST L3GD20H, 7-bit 0x6B (SA0 high, 2:D6h) or 0x6A (2:D4h).
+ *                 3dbrew's i2c::HID device 9 lists 0xD6, and a bus scan of
+ *                 the KTR shows exactly that address answering next to the
+ *                 IR chip (2:9Ah) and ZL/ZR (2:2Ah).
+ *
+ * The two parts are not register compatible - the ITG-1010 keeps its output
+ * in 0x43..0x48 (big-endian, WHO_AM_I in 0x75), the L3GD20H in 0x28..0x2D
+ * (little-endian, WHO_AM_I in 0x0F) - so the driver identifies the part and
+ * uses a per-variant register and power sequence.  Neither is compatible
+ * with the ITG-3200/ITG-3270 of the Old 3DS either (whose output is at
+ * 0x1D..0x22 and whose WHO_AM_I is register 0x00), which is why the mainline
+ * itg3200 driver cannot bind to these boards; this driver is the small IIO
+ * wrapper the Android sensors HAL reads through sysfs.
  *
  * The sensor is exposed as a normal IIO angular-velocity device:
  *
@@ -22,9 +31,10 @@
  * The userspace sensors HAL finds the device by its in_anglvel_* attributes,
  * so the IIO device number is irrelevant.
  *
- * The chip is configured for +/-2000 deg/s (FS_SEL=3), the DLPF at 42 Hz and
- * a 100 Hz sample rate.  The driver leaves the sensor asleep after probe and
- * wakes it when the HAL writes 1 to in_anglvel_en.
+ * Both parts are configured for +/-2000 deg/s and a ~100 Hz sample rate (the
+ * ITG with a 42 Hz DLPF, the ST part with its 25 Hz filter at 100 Hz ODR).
+ * The driver leaves the sensor asleep after probe and wakes it when the HAL
+ * writes 1 to in_anglvel_en.
  */
 
 #define DRIVER_NAME "3ds-gyro"
@@ -43,42 +53,150 @@
 
 #include <linux/iio/iio.h>
 
-#define CTR_GYRO_REG_SMPLRT_DIV		0x19
-#define CTR_GYRO_REG_CONFIG		0x1a
-#define CTR_GYRO_REG_GYRO_CONFIG	0x1b
-#define CTR_GYRO_REG_GYRO_XOUT_H	0x43
-#define CTR_GYRO_REG_PWR_MGMT_1		0x6b
-#define CTR_GYRO_REG_PWR_MGMT_2		0x6c
-#define CTR_GYRO_REG_WHO_AM_I		0x75
+/* InvenSense ITG-1010: New 3DS XL, GBATEK "2:D2h"/"2:D0h" */
+#define ITG1010_ID_REG			0x75
+#define ITG1010_ID			0x68
+#define ITG1010_OUT_XOUT_H		0x43
+#define ITG1010_SMPLRT_DIV		0x19
+#define ITG1010_CONFIG			0x1a
+#define ITG1010_GYRO_CONFIG		0x1b
+#define ITG1010_PWR_MGMT_1		0x6b
+#define ITG1010_PWR_MGMT_2		0x6c
 
-#define CTR_GYRO_WHO_AM_I		0x68
+/* ST L3GD20/L3GD20H: small New 3DS, GBATEK "2:D6h"/"2:D4h" */
+#define L3G_ID_REG			0x0f
+#define L3GD20_ID			0xd4
+#define L3GD20H_ID			0xd7
+#define L3G_OUT_X_L			0x28
+#define L3G_CTRL1			0x20
+#define L3G_CTRL4			0x23
 
-/* 7-bit addresses, selected by the AD0 strap (the WHO_AM_I byte is 0x68 at
- * either address and does not report it). */
+/* 7-bit addresses.  The gyroscope is strapped to one of two addresses by a
+ * pin, so a DT node can only name one of them; the driver probes the others
+ * when the address in the DT does not answer. */
 #define CTR_GYRO_ADDR			0x69
 #define CTR_GYRO_ADDR_ALT		0x68
-
-#define CTR_GYRO_PWR_RESET		BIT(7)
-#define CTR_GYRO_PWR_SLEEP		BIT(6)
-#define CTR_GYRO_PWR_CLKSEL_PLL		0x01	/* PLL with X gyro reference */
-
-#define CTR_GYRO_PWR2_STBY_ALL		0x07
-
-/* FS_SEL = 3: +/-2000 deg/s, 16.4 LSB/(deg/s) */
-#define CTR_GYRO_GYRO_CONFIG_2000DPS	(3 << 3)
-/* DLPF_CFG = 3: 42 Hz output filter, 1 kHz internal sample rate */
-#define CTR_GYRO_CONFIG_DLPF_42HZ	3
-/* 1 kHz / (9 + 1) = 100 Hz */
-#define CTR_GYRO_SMPLRT_DIV_100HZ	9
+#define CTR_GYRO_ADDR_L3G		0x6b
 
 /*
- * 2000 deg/s / 32768 = 0.06103515625 deg/s per LSB, in rad/s:
- * 0.06103515625 * pi / 180 = 0.001065264... rad/s
+ * 2000 deg/s full scale is 0.06103515625 deg/s per LSB on the ITG-1010
+ * (FS_SEL = 3) and 70 mdps/digit on the ST parts (FS = 10).  In rad/s, and
+ * in nanoseconds of that:
+ *
+ *   0.06103515625 * pi / 180 = 0.001065264... rad/s
+ *   0.070 * pi / 180         = 0.001221730... rad/s
  */
 #define CTR_GYRO_SCALE_NANO		1065264
+#define CTR_GYRO_SCALE_NANO_L3G		1221730
+
+struct ctr_gyro_op {
+	u8 reg;
+	u8 val;
+	u16 delay_ms;			/* after the write */
+};
+
+struct ctr_gyro_variant {
+	const char *name;		/* IIO device name */
+	const char *model;		/* for log lines */
+	u8 id_reg;
+	u8 id_val;
+	u8 out_reg;			/* first of the six output bytes */
+	bool out_le;			/* ST parts are little-endian */
+	int scale_nano;
+	/*
+	 * The ST parts only auto-increment the register address when bit 7 of the
+	 * sub-address is set; without it a burst read returns the first register
+	 * over and over.  InvenSense parts always increment and want bit 7 clear.
+	 */
+	u8 reg_incr;
+	const struct ctr_gyro_op *init;
+	int n_init;
+	const struct ctr_gyro_op *power_on;
+	int n_on;
+	const struct ctr_gyro_op *power_off;
+	int n_off;
+};
+
+/* Reset, then +/-2000 deg/s, DLPF at 42 Hz and 1 kHz / (9 + 1) = 100 Hz. */
+static const struct ctr_gyro_op itg1010_init[] = {
+	{ ITG1010_PWR_MGMT_1, 0x80, 100 },	/* device reset */
+	{ ITG1010_PWR_MGMT_1, 0x01, 0 },	/* PLL with X gyro reference */
+	{ ITG1010_PWR_MGMT_2, 0x00, 0 },	/* no axis in standby */
+	{ ITG1010_GYRO_CONFIG, 3 << 3, 0 },	/* FS_SEL = 3 */
+	{ ITG1010_CONFIG, 3, 0 },		/* DLPF_CFG = 3 */
+	{ ITG1010_SMPLRT_DIV, 9, 30 },
+};
+
+/*
+ * Sleep before putting the axes in standby: standby with the gyro PLL as
+ * clock source leaves the chip without a clock.
+ */
+static const struct ctr_gyro_op itg1010_off[] = {
+	{ ITG1010_PWR_MGMT_1, 0x40, 0 },	/* sleep */
+	{ ITG1010_PWR_MGMT_2, 0x07, 0 },	/* all axes in standby */
+};
+
+/* All three axes must be enabled at once, so clear standby before the clock. */
+static const struct ctr_gyro_op itg1010_on[] = {
+	{ ITG1010_PWR_MGMT_2, 0x00, 0 },
+	{ ITG1010_PWR_MGMT_1, 0x01, 30 },	/* PLL start-up */
+};
+
+/*
+ * CTRL1 = 0x1f: normal mode, all axes, ODR 100 Hz (DR = 00, LOW_ODR = 0),
+ * 25 Hz filter (BW = 01); CTRL4 = 0xa0: block data update, +/-2000 deg/s.
+ */
+static const struct ctr_gyro_op l3gd20h_init[] = {
+	{ L3G_CTRL4, 0xa0, 0 },
+	{ L3G_CTRL1, 0x1f, 30 },
+};
+
+static const struct ctr_gyro_op l3gd20h_off[] = {
+	{ L3G_CTRL1, 0x00, 0 },			/* power-down */
+};
+
+static const struct ctr_gyro_op l3gd20h_on[] = {
+	{ L3G_CTRL1, 0x1f, 30 },
+};
+
+static const struct ctr_gyro_variant ctr_gyro_variants[] = {
+	{
+		.name = "itg1010",
+		.model = "ITG-1010",
+		.id_reg = ITG1010_ID_REG,
+		.id_val = ITG1010_ID,
+		.out_reg = ITG1010_OUT_XOUT_H,
+		.out_le = false,
+		.reg_incr = 0x00,
+		.scale_nano = CTR_GYRO_SCALE_NANO,
+		.init = itg1010_init,
+		.n_init = ARRAY_SIZE(itg1010_init),
+		.power_on = itg1010_on,
+		.n_on = ARRAY_SIZE(itg1010_on),
+		.power_off = itg1010_off,
+		.n_off = ARRAY_SIZE(itg1010_off),
+	},
+	{
+		.name = "l3gd20h",
+		.model = "L3GD20H",
+		.id_reg = L3G_ID_REG,
+		.id_val = L3GD20H_ID,
+		.out_reg = L3G_OUT_X_L,
+		.out_le = true,
+		.reg_incr = 0x80,
+		.scale_nano = CTR_GYRO_SCALE_NANO_L3G,
+		.init = l3gd20h_init,
+		.n_init = ARRAY_SIZE(l3gd20h_init),
+		.power_on = l3gd20h_on,
+		.n_on = ARRAY_SIZE(l3gd20h_on),
+		.power_off = l3gd20h_off,
+		.n_off = ARRAY_SIZE(l3gd20h_off),
+	},
+};
 
 struct ctr_gyro {
 	struct i2c_client *client;
+	const struct ctr_gyro_variant *var;
 	struct mutex lock;		/* register access + enabled state */
 	bool enabled;
 	bool resume_enabled;		/* was enabled before system suspend */
@@ -111,10 +229,13 @@ static int ctr_gyro_read_addr(struct i2c_adapter *adap, u16 addr, u16 flags,
 	return -EIO;
 }
 
-static int ctr_gyro_read(struct i2c_client *client, u8 reg, void *buf, int len)
+static int ctr_gyro_read(struct ctr_gyro *gyro, u8 reg, void *buf, int len)
 {
+	struct i2c_client *client = gyro->client;
+
 	return ctr_gyro_read_addr(client->adapter, client->addr,
-				  client->flags, reg, buf, len);
+				  client->flags, reg | gyro->var->reg_incr,
+				  buf, len);
 }
 
 static int ctr_gyro_write(struct i2c_client *client, u8 reg, u8 val)
@@ -136,49 +257,60 @@ static int ctr_gyro_write(struct i2c_client *client, u8 reg, u8 val)
 	return -EIO;
 }
 
-/* 0 when an ITG-1010 answered at @addr; -ENODEV for something else there. */
+/*
+ * Look for a supported gyroscope at @addr: 0 on a match (with *var and the ID
+ * byte read), -ENXIO when nothing acknowledges the address at all, -ENODEV
+ * when something does but its ID is not one of ours.
+ */
 static int ctr_gyro_detect(struct i2c_adapter *adap, u16 addr, u16 flags,
-			   u8 *whoami)
+			   const struct ctr_gyro_variant **var, u8 *id)
 {
-	int ret = ctr_gyro_read_addr(adap, addr, flags,
-				     CTR_GYRO_REG_WHO_AM_I, whoami, 1);
+	const struct ctr_gyro_variant *v;
+	u8 val;
+	int i, ret;
 
-	if (ret)
-		return ret;
-	return *whoami == CTR_GYRO_WHO_AM_I ? 0 : -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(ctr_gyro_variants); i++) {
+		v = &ctr_gyro_variants[i];
+		ret = ctr_gyro_read_addr(adap, addr, flags, v->id_reg, &val, 1);
+		if (ret)
+			return ret;
+		*id = val;
+		if (val == v->id_val) {
+			*var = v;
+			return 0;
+		}
+	}
+
+	return -ENODEV;
+}
+
+static int ctr_gyro_run_ops(struct ctr_gyro *gyro,
+			    const struct ctr_gyro_op *ops, int n)
+{
+	int i, ret;
+
+	for (i = 0; i < n; i++) {
+		ret = ctr_gyro_write(gyro->client, ops[i].reg, ops[i].val);
+		if (ret)
+			return ret;
+		if (ops[i].delay_ms)
+			msleep(ops[i].delay_ms);
+	}
+
+	return 0;
 }
 
 static int ctr_gyro_set_power(struct ctr_gyro *gyro, bool on)
 {
+	const struct ctr_gyro_variant *v = gyro->var;
 	int ret;
 
-	if (on) {
-		/*
-		 * The datasheet says all three axes must be enabled at once,
-		 * so clear the standby bits before selecting the PLL clock.
-		 */
-		ret = ctr_gyro_write(gyro->client, CTR_GYRO_REG_PWR_MGMT_2, 0);
-		if (ret)
-			return ret;
-		ret = ctr_gyro_write(gyro->client, CTR_GYRO_REG_PWR_MGMT_1,
-				     CTR_GYRO_PWR_CLKSEL_PLL);
-		if (ret)
-			return ret;
-		msleep(30);	/* PLL start-up */
-	} else {
-		/*
-		 * Sleep before putting the axes in standby: standby with the
-		 * gyro PLL as clock source leaves the chip without a clock.
-		 */
-		ret = ctr_gyro_write(gyro->client, CTR_GYRO_REG_PWR_MGMT_1,
-				     CTR_GYRO_PWR_SLEEP);
-		if (ret)
-			return ret;
-		ret = ctr_gyro_write(gyro->client, CTR_GYRO_REG_PWR_MGMT_2,
-				     CTR_GYRO_PWR2_STBY_ALL);
-		if (ret)
-			return ret;
-	}
+	if (on)
+		ret = ctr_gyro_run_ops(gyro, v->power_on, v->n_on);
+	else
+		ret = ctr_gyro_run_ops(gyro, v->power_off, v->n_off);
+	if (ret)
+		return ret;
 
 	gyro->enabled = on;
 	return 0;
@@ -186,43 +318,12 @@ static int ctr_gyro_set_power(struct ctr_gyro *gyro, bool on)
 
 /*
  * Reset and configure the chip.  Called once from probe (the caller has
- * already checked WHO_AM_I); the register settings survive the sleep/wake
- * sequence in ctr_gyro_set_power().
+ * already checked the ID and filled in gyro->var); the register settings
+ * survive the sleep/wake sequence in ctr_gyro_set_power().
  */
 static int ctr_gyro_configure(struct ctr_gyro *gyro)
 {
-	struct i2c_client *client = gyro->client;
-	int ret;
-
-	ret = ctr_gyro_write(client, CTR_GYRO_REG_PWR_MGMT_1,
-			     CTR_GYRO_PWR_RESET);
-	if (ret)
-		return ret;
-	msleep(100);
-
-	/* Wake with the PLL running and all axes enabled. */
-	ret = ctr_gyro_write(client, CTR_GYRO_REG_PWR_MGMT_1,
-			     CTR_GYRO_PWR_CLKSEL_PLL);
-	if (ret)
-		return ret;
-	ret = ctr_gyro_write(client, CTR_GYRO_REG_PWR_MGMT_2, 0);
-	if (ret)
-		return ret;
-	ret = ctr_gyro_write(client, CTR_GYRO_REG_GYRO_CONFIG,
-			     CTR_GYRO_GYRO_CONFIG_2000DPS);
-	if (ret)
-		return ret;
-	ret = ctr_gyro_write(client, CTR_GYRO_REG_CONFIG,
-			     CTR_GYRO_CONFIG_DLPF_42HZ);
-	if (ret)
-		return ret;
-	ret = ctr_gyro_write(client, CTR_GYRO_REG_SMPLRT_DIV,
-			     CTR_GYRO_SMPLRT_DIV_100HZ);
-	if (ret)
-		return ret;
-
-	msleep(30);
-	return 0;
+	return ctr_gyro_run_ops(gyro, gyro->var->init, gyro->var->n_init);
 }
 
 static int ctr_gyro_read_xyz(struct ctr_gyro *gyro, s16 data[3])
@@ -230,14 +331,58 @@ static int ctr_gyro_read_xyz(struct ctr_gyro *gyro, s16 data[3])
 	u8 raw[6];
 	int i, ret;
 
-	ret = ctr_gyro_read(gyro->client, CTR_GYRO_REG_GYRO_XOUT_H,
-			    raw, sizeof(raw));
+	ret = ctr_gyro_read(gyro, gyro->var->out_reg, raw, sizeof(raw));
 	if (ret)
 		return ret;
 
-	for (i = 0; i < 3; i++)
-		data[i] = (s16)((raw[i * 2] << 8) | raw[i * 2 + 1]);
+	for (i = 0; i < 3; i++) {
+		if (gyro->var->out_le)
+			data[i] = (s16)(raw[i * 2] | (raw[i * 2 + 1] << 8));
+		else
+			data[i] = (s16)((raw[i * 2] << 8) | raw[i * 2 + 1]);
+	}
+
 	return 0;
+}
+
+/*
+ * Bring-up check: wake the part, take two samples 80 ms apart and log them
+ * raw.  At rest both should be small (a few deg/s of noise) and close to each
+ * other; that proves the power sequence, the output register base and the
+ * byte order without needing userspace to enable anything.
+ * ctr_gyro.selftest=0 disables it.
+ */
+static bool selftest = true;
+module_param(selftest, bool, 0444);
+
+static void ctr_gyro_selftest(struct ctr_gyro *gyro)
+{
+	s16 a[3], b[3];
+	int ret;
+
+	ret = ctr_gyro_set_power(gyro, true);
+	if (ret) {
+		dev_err(&gyro->client->dev, "self-test: cannot power up (%d)\n",
+			ret);
+		return;
+	}
+
+	msleep(80);
+	ret = ctr_gyro_read_xyz(gyro, a);
+	if (!ret) {
+		msleep(80);
+		ret = ctr_gyro_read_xyz(gyro, b);
+	}
+	if (ret)
+		dev_err(&gyro->client->dev, "self-test: sample read failed (%d)\n",
+			ret);
+	else
+		dev_info(&gyro->client->dev,
+			 "self-test: raw %d %d %d then %d %d %d LSB (scale %d nano-rad/s/LSB)\n",
+			a[0], a[1], a[2], b[0], b[1], b[2],
+			gyro->var->scale_nano);
+
+	ctr_gyro_set_power(gyro, false);
 }
 
 static int ctr_gyro_read_raw(struct iio_dev *indio_dev,
@@ -264,7 +409,7 @@ static int ctr_gyro_read_raw(struct iio_dev *indio_dev,
 
 	case IIO_CHAN_INFO_SCALE:
 		*val = 0;
-		*val2 = CTR_GYRO_SCALE_NANO;
+		*val2 = gyro->var->scale_nano;
 		return IIO_VAL_INT_PLUS_NANO;
 
 	case IIO_CHAN_INFO_ENABLE:
@@ -327,78 +472,167 @@ static const struct iio_info ctr_gyro_info = {
 };
 
 /*
- * The chip answers at 0x69 or 0x68 depending on the AD0 strap, but a DT node
- * can only name one address.  When this client's address does not answer,
- * look at the other one and, if the chip is there, ask the i2c core for a
- * client at that address: the core probes it and binds this driver to it, so
- * the whole setup runs against the right address.  Once is enough - the
- * client created here fails its own probe without recursing.
+ * The part answers at one of two addresses, selected by a strap pin, but a DT
+ * node can only name one.  When this client's address does not answer, look
+ * at the others and, if the part is there, ask the i2c core for a client at
+ * that address: the core probes it and binds this driver to it, so the whole
+ * setup runs against the right address.  Once is enough - the client created
+ * here fails its own probe without recursing.
  */
 static bool ctr_gyro_alt_probed;
+
+/*
+ * Bring-up diagnostic: when no gyroscope answers, say which addresses on
+ * which bus do answer.  A sensor that is missing, strapped to an unexpected
+ * address or not powered then shows up in one boot instead of a guess per
+ * flash.  It only runs when detection failed, uses an address-only (SMBus
+ * quick) write that no device acts on, and ctr_gyro.scan_bus=0 disables it.
+ */
+static bool scan_bus = true;
+module_param(scan_bus, bool, 0444);
+
+static void ctr_gyro_scan_buses(struct device *dev)
+{
+	struct i2c_adapter *adap;
+	int bus, addr;
+
+	for (bus = 0; bus < 16; bus++) {
+		adap = i2c_get_adapter(bus);
+		if (!adap)
+			continue;
+		dev_info(dev, "i2c-%d (%s):\n", bus, adap->name);
+		for (addr = 0x03; addr < 0x78; addr++) {
+			if (i2c_smbus_xfer(adap, addr, 0, I2C_SMBUS_QUICK,
+					   I2C_SMBUS_WRITE, 0, NULL) == 0)
+				dev_info(dev, "  i2c-%d answers at 0x%02x\n",
+					 bus, addr);
+		}
+		i2c_put_adapter(adap);
+	}
+}
+
+static const u16 ctr_gyro_probe_addrs[] = {
+	CTR_GYRO_ADDR,
+	CTR_GYRO_ADDR_ALT,
+	CTR_GYRO_ADDR_L3G,
+};
+
+static bool ctr_gyro_addr_acks(struct i2c_adapter *adap, u16 addr, u16 flags)
+{
+	return i2c_smbus_xfer(adap, addr, flags, I2C_SMBUS_QUICK,
+			      I2C_SMBUS_WRITE, 0, NULL) == 0;
+}
+
+/*
+ * Describe whatever is sitting at @addr: each supported part's ID register,
+ * then the raw sample registers of both families.  If the samples track the
+ * console it is the gyroscope, whatever its ID byte claims.
+ */
+static void ctr_gyro_identify(struct device *dev, struct i2c_adapter *adap,
+			      u16 flags, u16 addr)
+{
+	const struct ctr_gyro_variant *v;
+	u8 id = 0, blk[8];
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(ctr_gyro_variants); i++) {
+		v = &ctr_gyro_variants[i];
+		ret = ctr_gyro_read_addr(adap, addr, flags, v->id_reg, &id, 1);
+		if (!ret)
+			dev_info(dev, "  0x%02x: ID reg 0x%02x = 0x%02x%s\n",
+				 addr, v->id_reg, id,
+				 id == v->id_val ? " (matches)" : "");
+	}
+
+	ret = ctr_gyro_read_addr(adap, addr, flags, ITG1010_OUT_XOUT_H, blk, 6);
+	if (!ret)
+		dev_info(dev, "  0x%02x: regs 0x43..0x48: %6ph\n", addr, blk);
+
+	/* 0x80 sets the ST auto-increment bit in the sub-address. */
+	ret = ctr_gyro_read_addr(adap, addr, flags, 0x80 | L3G_OUT_X_L, blk, 6);
+	if (!ret)
+		dev_info(dev, "  0x%02x: regs 0x28..0x2d: %6ph\n", addr, blk);
+
+	ret = ctr_gyro_read_addr(adap, addr, flags, 0x80 | L3G_CTRL1, blk, 8);
+	if (!ret)
+		dev_info(dev, "  0x%02x: regs 0x20..0x27: %8ph\n", addr, blk);
+}
 
 static int ctr_gyro_try_alt_addr(struct i2c_client *client)
 {
 	struct i2c_board_info info;
 	struct i2c_client *alt;
-	u16 addr = client->addr == CTR_GYRO_ADDR ? CTR_GYRO_ADDR_ALT :
-						   CTR_GYRO_ADDR;
-	u8 whoami = 0;
-	int ret;
+	const struct ctr_gyro_variant *var = NULL;
+	u16 found = 0;
+	u8 id = 0;
+	int i, ret = -ENODEV, known = 0;
 
-	if (ctr_gyro_alt_probed ||
-	    (client->addr != CTR_GYRO_ADDR && client->addr != CTR_GYRO_ADDR_ALT))
+	if (ctr_gyro_alt_probed)
+		return -ENODEV;
+	for (i = 0; i < ARRAY_SIZE(ctr_gyro_probe_addrs); i++)
+		if (ctr_gyro_probe_addrs[i] == client->addr)
+			known = 1;
+	if (!known)
 		return -ENODEV;
 	ctr_gyro_alt_probed = true;
 
-	ret = ctr_gyro_detect(client->adapter, addr, client->flags, &whoami);
-	if (ret) {
-		/*
-		 * Something else may be answering: the Old 3DS gyro
-		 * (ITG-3200/ITG-3270) keeps its WHO_AM_I in register 0x00, so
-		 * reading that says whether this board needs the mainline
-		 * itg3200 driver instead of this one.
-		 */
-		u8 id0 = 0;
-		int err0 = ctr_gyro_read_addr(client->adapter, addr,
-					      client->flags, 0x00, &id0, 1);
+	for (i = 0; i < ARRAY_SIZE(ctr_gyro_probe_addrs); i++) {
+		u16 addr = ctr_gyro_probe_addrs[i];
 
-		if (ret == -ENODEV)
-			dev_err(&client->dev,
-				"0x%02x answers reg 0x75 = 0x%02x, not an ITG-1010\n",
-				addr, whoami);
-		else if (!err0)
-			dev_err(&client->dev,
-				"no ITG-1010 at 0x%02x or 0x%02x on bus %d; 0x%02x answers reg 0x00 = 0x%02x (0x68 = ITG-3200/3270, the Old 3DS gyro)\n",
-				client->addr, addr, client->adapter->nr, addr, id0);
-		else
-			dev_err(&client->dev,
-				"no ITG-1010 at 0x%02x or 0x%02x on bus %d (WHO_AM_I read at 0x%02x: %d)\n",
-				client->addr, addr, client->adapter->nr, addr, ret);
+		if (addr == client->addr)
+			continue;
+		if (!ctr_gyro_detect(client->adapter, addr, client->flags,
+				     &var, &id)) {
+			found = addr;
+			break;
+		}
+	}
+
+	if (!found) {
+		dev_err(&client->dev,
+			"no gyroscope on bus %d: nothing at 0x%02x, 0x%02x or 0x%02x\n",
+			client->adapter->nr, CTR_GYRO_ADDR, CTR_GYRO_ADDR_ALT,
+			CTR_GYRO_ADDR_L3G);
+		for (i = 0; i < ARRAY_SIZE(ctr_gyro_probe_addrs); i++) {
+			u16 addr = ctr_gyro_probe_addrs[i];
+
+			if (addr == client->addr ||
+			    !ctr_gyro_addr_acks(client->adapter, addr,
+						client->flags))
+				continue;
+			dev_info(&client->dev, "0x%02x answers, but not as a known gyro:\n",
+				 addr);
+			ctr_gyro_identify(&client->dev, client->adapter,
+					  client->flags, addr);
+		}
+		if (scan_bus)
+			ctr_gyro_scan_buses(&client->dev);
 		return ret;
 	}
 
 	memset(&info, 0, sizeof(info));
-	info.addr = addr;
+	info.addr = found;
 	strscpy(info.type, DRIVER_NAME, sizeof(info.type));
 	alt = i2c_new_client_device(client->adapter, &info);
 	if (IS_ERR(alt)) {
 		dev_err(&client->dev, "cannot add a client at 0x%02x: %ld\n",
-			addr, PTR_ERR(alt));
+			found, PTR_ERR(alt));
 		return PTR_ERR(alt);
 	}
 
 	dev_info(&client->dev,
-		 "ITG-1010 answers at 0x%02x, not 0x%02x: using 0x%02x (AD0 strap)\n",
-		 addr, client->addr, addr);
+		 "%s answers at 0x%02x, not 0x%02x: using 0x%02x\n",
+		 var->model, found, client->addr, found);
 	return -ENODEV;
 }
 
 static int ctr_gyro_probe(struct i2c_client *client,
 			  const struct i2c_device_id *id)
 {
+	const struct ctr_gyro_variant *var = NULL;
 	struct ctr_gyro *gyro;
 	struct iio_dev *indio_dev;
-	u8 whoami;
+	u8 id_byte = 0;
 	int ret;
 
 	indio_dev = devm_iio_device_alloc(&client->dev, sizeof(*gyro));
@@ -410,34 +644,41 @@ static int ctr_gyro_probe(struct i2c_client *client,
 	mutex_init(&gyro->lock);
 	i2c_set_clientdata(client, indio_dev);
 
-	ret = ctr_gyro_detect(client->adapter, client->addr,
-			      client->flags, &whoami);
+	ret = ctr_gyro_detect(client->adapter, client->addr, client->flags,
+			      &var, &id_byte);
 	if (ret) {
-		if (ret == -ENODEV)
+		if (ret == -ENODEV) {
 			dev_info(&client->dev,
-				 "0x%02x answered WHO_AM_I 0x%02x, not an ITG-1010\n",
-				 client->addr, whoami);
-		else
+				 "0x%02x answers, but its ID byte is 0x%02x, not a supported gyro\n",
+				 client->addr, id_byte);
+			ctr_gyro_identify(&client->dev, client->adapter,
+					  client->flags, client->addr);
+		} else {
 			dev_dbg(&client->dev,
 				"nothing at 0x%02x on bus %d (%d)\n",
 				client->addr, client->adapter->nr, ret);
+		}
 		return ctr_gyro_try_alt_addr(client);
 	}
+	gyro->var = var;
 
 	ret = ctr_gyro_configure(gyro);
 	if (ret) {
 		dev_err(&client->dev,
-			"ITG-1010 at 0x%02x did not accept its configuration (%d)\n",
-			client->addr, ret);
+			"%s at 0x%02x did not accept its configuration (%d)\n",
+			var->model, client->addr, ret);
 		return ret;
 	}
+
+	if (selftest)
+		ctr_gyro_selftest(gyro);
 
 	/* The HAL turns the sensor on when an app requests it. */
 	ret = ctr_gyro_set_power(gyro, false);
 	if (ret)
 		return ret;
 
-	indio_dev->name = "itg1010";
+	indio_dev->name = var->name;
 	indio_dev->info = &ctr_gyro_info;
 	indio_dev->modes = INDIO_DIRECT_MODE;
 	indio_dev->channels = ctr_gyro_channels;
@@ -448,8 +689,8 @@ static int ctr_gyro_probe(struct i2c_client *client,
 		return ret;
 
 	dev_info(&client->dev,
-		 "ITG-1010 ready on bus %d addr 0x%02x (+/-2000 dps, 100 Hz)\n",
-		 client->adapter->nr, client->addr);
+		 "%s ready on bus %d addr 0x%02x (+/-2000 dps, 100 Hz)\n",
+		 var->model, client->adapter->nr, client->addr);
 	return 0;
 }
 
@@ -498,6 +739,7 @@ static SIMPLE_DEV_PM_OPS(ctr_gyro_pm_ops, ctr_gyro_suspend, ctr_gyro_resume);
 static const struct i2c_device_id ctr_gyro_id[] = {
 	{ "3ds-gyro", 0 },
 	{ "itg1010", 0 },
+	{ "l3gd20h", 0 },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, ctr_gyro_id);
@@ -505,6 +747,7 @@ MODULE_DEVICE_TABLE(i2c, ctr_gyro_id);
 static const struct of_device_id ctr_gyro_of_match[] = {
 	{ .compatible = "nintendo," DRIVER_NAME },
 	{ .compatible = "invensense,itg1010" },
+	{ .compatible = "st,l3gd20h" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ctr_gyro_of_match);
@@ -521,6 +764,6 @@ static struct i2c_driver ctr_gyro_driver = {
 };
 module_i2c_driver(ctr_gyro_driver);
 
-MODULE_DESCRIPTION("Nintendo New 3DS ITG-1010 gyroscope (I2C 2:0xD2/0xD0)");
+MODULE_DESCRIPTION("Nintendo New 3DS gyroscope (ITG-1010 on 2:D2h/D0h, L3GD20H on 2:D6h)");
 MODULE_AUTHOR("Android 3DS port");
 MODULE_LICENSE("GPL");

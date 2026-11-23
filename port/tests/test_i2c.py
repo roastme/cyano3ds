@@ -53,10 +53,14 @@ check("i2cdetect" in st and "i2cget" in st,
 check("sensors.nintendo3ds.so" in st,
       "selftest.sh does not check the sensors HAL")
 
-# Runtime tools for that scan have to be in the initramfs.
+# Runtime tools for that scan have to be in the initramfs, and the init dumps
+# a scan of every i2c bus before Android starts, so one boot shows where a
+# device answers even if the console is powered off before the self-test runs.
 mkinit = read(SCRIPTS / "mkinitramfs.sh")
 for applet in ("i2cget", "i2cdetect", "i2ctransfer"):
     check(applet in mkinit, f"mkinitramfs.sh does not install the {applet} applet")
+check("/dev/i2c-*" in mkinit and "i2c-boot.txt" in mkinit,
+      "mkinitramfs.sh does not dump the i2c buses at boot")
 
 # Packing a system tree without the HAL must fail loudly (it used to produce an
 # image with no sensors and no explanation).
