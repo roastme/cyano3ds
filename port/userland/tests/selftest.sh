@@ -331,11 +331,11 @@ else
 fi
 
 echo "--- top-screen console log ---"
-if ps | grep -v grep | grep -q "logcat -v time"; then
-	pass "Android log mirrored to the top screen"
+if ps | grep -v grep | grep -q "logdump"; then
+	pass "Android log captured (logdump, one reader -> CYANO3DS/android-log.txt)"
 else
 	if [ -e /mnt/sd/CYANO3DS/noconsolelog ]; then info "console log disabled (CYANO3DS/noconsolelog)"
-	else fail "Android log mirrored to the top screen"; fi
+	else fail "Android log captured (logdump is not running)"; fi
 fi
 
 echo "--- result: $PASS passed, $FAIL failed ---"

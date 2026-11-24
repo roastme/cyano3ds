@@ -15,7 +15,19 @@
  *
  * where msg[] is  [priority][tag NUL][text].
  *
- * Usage: logdump [device ...]        (default: /dev/log/main /dev/log/radio)
+ * This tool is the *only* reader the bring-up init starts.  The kernel logger
+ * in this port keeps one read position per device, not per open file (reading
+ * consumes the entry, for every reader), so a second reader - the top-screen
+ * `logcat` mirror used to be one - takes entries away from this one and the
+ * SD card log ends up with a random half of the boot.  With `-c LEVEL` the
+ * console mirror is a tee of this stream instead: warnings and errors go to
+ * /dev/tty0 while everything is still written to stdout.
+ *
+ * Usage: logdump [-c LEVEL] [-t TTY] [device ...]
+ *          -c LEVEL  also write entries of LEVEL and above to a console
+ *                    (V D I W E F; default off)
+ *          -t TTY    console device for -c (default /dev/tty0)
+ *        (default devices: /dev/log/main /dev/log/radio)
  */
 
 #include <stdio.h>
@@ -30,9 +42,49 @@
 #define ENTRY_HDR 20
 #define MAX_ENTRY (4096 + 64)
 
+#define LOG_UNKNOWN	0
+#define LOG_VERBOSE	2
+#define LOG_FATAL	7
+
+static int con_fd = -1;
+static int con_level = LOG_FATAL + 1;	/* off unless -c */
+
+/* Index i holds the letter for level i + 1 (V=2 … F=7). */
+static const char LEVELS[] = "?VDIWEF";
+
+/* liblog writes the priority as a raw byte (ANDROID_LOG_*), some writers send
+ * an ASCII digit.  Return the numeric level, or LOG_UNKNOWN. */
+static int prio_level(unsigned char p)
+{
+	if (p >= '2' && p <= '7')
+		return p - '0';
+	if (p >= LOG_VERBOSE && p <= LOG_FATAL)
+		return p;
+	return LOG_UNKNOWN;
+}
+
+static char prio_letter(int lvl)
+{
+	return (lvl >= LOG_VERBOSE && lvl <= LOG_FATAL) ? "VDIWEF"[lvl - 2] : '?';
+}
+
+static void emit(const char *line, int lvl)
+{
+	fputs(line, stdout);
+	fputc('\n', stdout);
+	fflush(stdout);
+	if (con_fd >= 0 && lvl >= con_level) {
+		size_t n = strlen(line);
+
+		if (write(con_fd, line, n) < 0 || write(con_fd, "\n", 1) < 0)
+			; /* a dead console must not stop the SD log */
+	}
+}
+
 static int dump_dev(const char *dev)
 {
 	unsigned char buf[MAX_ENTRY];
+	char line[MAX_ENTRY + 64];
 	int since_sync = 0;
 	int fd = open(dev, O_RDONLY);
 
@@ -78,14 +130,16 @@ static int dump_dev(const char *dev)
 			 * (then-buggy) kernel had already eaten the head of every
 			 * line, which hid which process logged what. */
 			{
-				unsigned int i, taglen = 0;
-				int prio = (m[0] >= '0' && m[0] <= '9') ? m[0] : '?';
+				unsigned int i, taglen = 0, used;
+				int lvl = prio_level(m[0]);
 
 				while (1 + taglen < len && m[1 + taglen] != 0)
 					taglen++;
-				printf("%02d:%02d:%02d %5d %c %.*s: ",
-				       tm.tm_hour, tm.tm_min, tm.tm_sec,
-				       pid, prio, (int)taglen, m + 1);
+				used = snprintf(line, sizeof(line),
+						"%02d:%02d:%02d %5d %c %.*s: ",
+						tm.tm_hour, tm.tm_min, tm.tm_sec,
+						pid, prio_letter(lvl),
+						(int)taglen, m + 1);
 				for (i = 1 + taglen + 1; i < len; i++) {
 					unsigned char c = m[i];
 
@@ -93,11 +147,12 @@ static int dump_dev(const char *dev)
 						continue;
 					if (c < 0x20 || c > 0x7e)
 						c = '.';
-					putchar(c);
+					if (used + 2 < sizeof(line))
+						line[used++] = c;
 				}
-				putchar('\n');
+				line[used] = 0;
 			}
-			fflush(stdout);
+			emit(line, prio_level(m[0]));
 			/* make it durable too: an Android crash right after the last
 			 * message must still be readable from the SD card */
 			if (++since_sync >= 16) {
@@ -108,15 +163,55 @@ static int dump_dev(const char *dev)
 	}
 }
 
+static void usage(void)
+{
+	fprintf(stderr, "usage: logdump [-c LEVEL] [-t TTY] [device ...]\n");
+	exit(2);
+}
+
 int main(int argc, char **argv)
 {
-	int i;
+	const char *tty = "/dev/tty0";
+	int i, ndev = 0;
+	char *devs[8];
 
-	setvbuf(stdout, NULL, _IOLBF, 0);
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "-c")) {
+			const char *p;
+			char c;
 
-	if (argc > 1) {
-		for (i = 1; i < argc; i++)
-			dump_dev(argv[i]);
+			if (++i >= argc)
+				usage();
+			c = argv[i][0];
+			if (c >= 'a' && c <= 'z')
+				c -= 32;
+			p = strchr(LEVELS, c);
+			if (!p || c == '?') {
+				fprintf(stderr, "logdump: bad level '%s'\n", argv[i]);
+				usage();
+			}
+			con_level = (int)(p - LEVELS) + 1;
+		} else if (!strcmp(argv[i], "-t")) {
+			if (++i >= argc)
+				usage();
+			tty = argv[i];
+		} else if (ndev < (int)(sizeof(devs) / sizeof(devs[0]))) {
+			devs[ndev++] = argv[i];
+		} else {
+			usage();
+		}
+	}
+
+	if (con_level <= LOG_FATAL) {
+		con_fd = open(tty, O_WRONLY | O_NONBLOCK);
+		if (con_fd < 0)
+			fprintf(stderr, "logdump: console mirror disabled (%s: %s)\n",
+				tty, strerror(errno));
+	}
+
+	if (ndev) {
+		for (i = 0; i < ndev; i++)
+			dump_dev(devs[i]);
 		return 0;
 	}
 

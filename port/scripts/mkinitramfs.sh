@@ -1301,7 +1301,7 @@ if [ -d /sys/block/zram0 ]; then
 	echo 100 > /proc/sys/vm/swappiness 2>/dev/null
 	echo 2048 > /proc/sys/vm/min_free_kbytes 2>/dev/null
 	echo 0 > /proc/sys/vm/page-cluster 2>/dev/null
-	# autogroup would give every init service (logcat mirror, flusher shells,
+	# autogroup would give every init service (logdump mirror, flusher shells,
 	# memguard) as much CPU as the whole zygote session; nice/cpuctl only count
 	# inside a group.  (Also compiled out of the kernel; this covers older ones.)
 	echo 0 > /proc/sys/kernel/sched_autogroup_enabled 2>/dev/null
@@ -2001,29 +2001,25 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 	fi
 
 	# Live Android log on the top-screen console, like Android3DS/Octoblimp's
-	# logcat_console.sh: a second logger reader (each reader has its own
-	# position, so logdump still sees everything) writing to /dev/tty0.
-	# Warnings and errors only by default: fbcon draws rotated glyphs in
-	# software, and Octoblimp traced a freeze to a verbose mirror eating the
-	# CPU.  A card file CYANO3DS/console-log holding a logcat priority letter
-	# (V D I W E F) changes the level; CYANO3DS/noconsolelog turns it off.
+	# logcat_console.sh.  The kernel logger in this port keeps ONE read position
+	# per device - reading consumes the entry for *every* reader - so a second
+	# reader (this used to be a separate `logcat -v time > /dev/tty0`) takes
+	# entries away from /bin/logdump and leaves a random half of the boot in
+	# CYANO3DS/android-log.txt; that is why the log-gated steps (BOOT-OK, lid
+	# sleep) never saw their markers.  The console view is a tee of logdump's
+	# single stream instead (-c): one reader, everything on the card, warnings
+	# and errors on the top screen.  Warnings and errors only by default:
+	# fbcon draws rotated glyphs in software, and Octoblimp traced a freeze to
+	# a verbose mirror eating the CPU.  A card file CYANO3DS/console-log holding
+	# a priority letter (V D I W E F) changes the level;
+	# CYANO3DS/noconsolelog turns the mirror off.
+	CLVL=""
 	if [ ! -e "$LOGDIR/noconsolelog" ]; then
 		CLVL=W
 		if [ -f "$LOGDIR/console-log" ]; then
 			CLVL=$(head -c 1 "$LOGDIR/console-log" | tr a-z A-Z)
 			case "$CLVL" in V|D|I|W|E|F) ;; *) CLVL=W ;; esac
 		fi
-		(
-			while [ ! -e /dev/log/main ] || [ ! -x /system/bin/logcat ]; do
-				sleep 2
-			done
-			while true; do
-				printf '\n--- Android log (%s and above) ---\n' "$CLVL" > /dev/tty0
-				/system/bin/logcat -v time "*:$CLVL" > /dev/tty0 2>&1
-				sleep 5
-			done
-		) &
-		say "Android log ($CLVL and above) mirrored to the top-screen console"
 	fi
 
 	# Start capturing Android's own logs (/dev/log/main) and make the SD card
@@ -2034,11 +2030,20 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 			# /dev/log/main is created by the /dev prep further down, so
 			# wait for it: starting logdump on the devtmpfs /dev (which
 			# only has /dev/log_main) makes it exit immediately.
-			(
-				while [ ! -e /dev/log/main ]; do sleep 1; done
-				exec logdump
-			) > /mnt/probe/android-log.txt 2>&1 &
-			say "logdump -> tmpfs (flushed to SD lazily)"
+			if [ -n "$CLVL" ]; then
+				(
+					while [ ! -e /dev/log/main ]; do sleep 1; done
+					printf '\n--- Android log (%s and above) ---\n' "$CLVL" > /dev/tty0
+					exec logdump -c "$CLVL"
+				) > /mnt/probe/android-log.txt 2>&1 &
+				say "Android log ($CLVL and above): /mnt/probe/android-log.txt + top-screen console (one reader)"
+			else
+				(
+					while [ ! -e /dev/log/main ]; do sleep 1; done
+					exec logdump
+				) > /mnt/probe/android-log.txt 2>&1 &
+				say "Android log -> tmpfs (flushed to SD lazily, no console mirror)"
+			fi
 		fi
 		# Flusher: a boot that dies (or is powered off) in the middle of the
 		# PackageManager scan must not lose the last stretch of the story.  10 s
