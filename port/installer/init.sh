@@ -28,6 +28,7 @@ SDDEV=""
 PART2=""
 WHOLE=""
 EXT4_SECTORS=4194304          # 2 GiB / 512
+IMG_BYTES=2147483648            # 2048 MiB: the size ext4.img.gz expands to
 
 say()
 {
@@ -36,6 +37,19 @@ say()
 	[ -n "$LOG" ] && echo "cyano3ds-install: $*" >> "$LOG" 2>/dev/null
 	return 0
 }
+
+# Step header with the time since boot, so install.log shows where the
+# minutes went.
+STEP=0
+step()
+{
+	STEP=$((STEP + 1))
+	say "step $STEP: $* [$(/bin/install-progress uptime 2>/dev/null)s]"
+}
+
+# The top screen is the only output, and the long steps (up to ~20 min) used
+# to print nothing at all.  install-progress redraws a one-line status with
+# '\r' and writes a heartbeat to /dev/kmsg once a minute.
 
 die()
 {
@@ -126,9 +140,9 @@ esac
 #    room the card is unchanged and the user can free space and retry.
 # --------------------------------------------------------------------------
 if [ -b "$PART2" ]; then
-	say "ext4 partition $PART2 already exists; keeping it"
+	step "ext4 partition $PART2 already exists; keeping it"
 else
-	say "partitioning $WHOLE: FAT32 first, then a 2 GiB ext4 partition"
+	step "partitioning $WHOLE: FAT32 first, then a 2 GiB ext4 partition"
 	unmount_sd
 	/bin/ctr-part -e 2048 -m 512 "$WHOLE"
 	RC=$?
@@ -199,14 +213,26 @@ if [ "$NEED_IMAGE" = 1 ]; then
 	# instead of `gzip -t` followed by `gunzip` (each pass is minutes of
 	# CPU on the 3DS).  A corrupt archive is caught by the flag file and by
 	# the mount below; a re-run always rewrites the image.
-	say "writing ext4 image (about 2 GiB, this takes a while)"
+	#
+	# install-progress seeks over the zero chunks instead of writing them:
+	# the mkfs image is 2 GiB but only ~8 MiB of it is not zero, and every
+	# block group beyond the first is EXT4_BG_*_UNINIT, so ext4 rebuilds the
+	# bitmaps itself (verified with e2fsck against a garbage-filled image).
+	# That turns a 20-30 minute write into a few seconds.  A card file
+	# CYANO3DS/install-full-write forces a byte-for-byte write.
+	FULL=""
+	[ -e /mnt/sd/CYANO3DS/install-full-write ] && FULL="-f"
+	if [ -n "$FULL" ]; then
+		step "writing the ext4 image (2048 MiB, full write)"
+	else
+		step "writing the ext4 image (2048 MiB)"
+	fi
 	rm -f /tmp/ext4-img.bad
 	( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \
-		dd of="$PART2" bs=1048576 2>/tmp/dd.log
+		/bin/install-progress $FULL write "$PART2" ext4 "$IMG_BYTES"
 	RC=$?
 	if [ "$RC" -ne 0 ] || [ -f /tmp/ext4-img.bad ]; then
-		cat /tmp/dd.log
-		die "writing the ext4 image failed (dd rc=$RC); run the installer again"
+		die "writing the ext4 image failed (rc=$RC); run the installer again"
 	fi
 	sync
 fi
@@ -223,10 +249,17 @@ say "ext4 mounted on /mnt/ext4"
 [ -f /mnt/sd/android/system.img ] || die "/mnt/sd/android/system.img is missing"
 mount -o loop,ro -t ext4 /mnt/sd/android/system.img /mnt/system \
 	|| die "cannot mount android/system.img"
-say "copying /system (this is the slow part)"
+SYS_TOTAL=$(/bin/install-progress size /mnt/system 2>/dev/null)
+step "copying /system into the ext4 partition ($(( ${SYS_TOTAL:-0} / 1048576 )) MiB)"
 rm -rf /mnt/ext4/system
 mkdir -p /mnt/ext4/system
-cp -a /mnt/system/. /mnt/ext4/system/ || die "copying /system failed"
+# cp -a cannot report progress; watch the destination tree instead.
+/bin/install-progress watch /mnt/ext4/system "${SYS_TOTAL:-0}" system &
+WPID=$!
+cp -a /mnt/system/. /mnt/ext4/system/ 2>/tmp/cp.log
+RC=$?
+kill "$WPID" 2>/dev/null
+[ "$RC" -eq 0 ] || { cat /tmp/cp.log; die "copying /system failed (rc=$RC)"; }
 umount /mnt/system 2>/dev/null
 sync
 [ -x /mnt/ext4/system/bin/app_process ] \
@@ -236,6 +269,7 @@ sync
 # 4. /data.  On a fresh install seed it from android/data.img (usually empty);
 #    on a reinstall leave the existing data alone.
 # --------------------------------------------------------------------------
+step "/data"
 if [ ! -d /mnt/ext4/data ]; then
 	mkdir -p /mnt/ext4/data
 	if [ -f /mnt/sd/android/data.img ] && \
@@ -255,7 +289,7 @@ fi
 #    installer/, so linux/initramfs.cpio.gz is normally already the production
 #    one; this also repairs the swap-it-manually case.
 # --------------------------------------------------------------------------
-say "installing linux/initramfs.cpio.gz"
+step "installing linux/initramfs.cpio.gz"
 mkdir -p /mnt/sd/linux
 if [ -f /mnt/sd/linux/initramfs.cpio.gz ] && \
    [ ! -f /mnt/sd/linux/initramfs.cpio.gz.pre-ext4 ]; then
@@ -272,6 +306,12 @@ say "  FAT:  $SDDEV (first, still visible to the 3DS)"
 say "  ext4: $PART2 -> /system and /data"
 say "  next boot: Cyano3DS.firm (not Cyano3DS-Install.firm)"
 
+# Give the user time to read the result before the screen goes dark.
+say "powering off in 15 s"
+for i in 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1; do
+	/bin/install-progress countdown "$i"
+	sleep 1
+done
 say "powering off"
 sync
 umount /mnt/ext4 2>/dev/null

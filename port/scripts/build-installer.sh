@@ -39,6 +39,8 @@ say() { printf '\n==> %s\n' "$*"; }
 	die "$REPO/out/android/system.img is missing (build the CM7 system image)"
 [ -f "$PORT/installer/init.sh" ] || die "port/installer/init.sh is missing"
 [ -f "$PORT/installer/ctr-part.c" ] || die "port/installer/ctr-part.c is missing"
+[ -f "$PORT/installer/install-progress.c" ] || \
+	die "port/installer/install-progress.c is missing"
 command -v arm-linux-gnueabi-gcc >/dev/null || die "arm-linux-gnueabi-gcc is not on PATH"
 command -v mke2fs >/dev/null || die "mke2fs is not on PATH"
 command -v cpio >/dev/null || die "cpio is not on PATH"
@@ -58,12 +60,16 @@ install -m 0755 "$PORT/../tools/busybox-armel" "$ROOT/bin/busybox"
 # list explicit: a symlink to a missing applet fails at the worst moment.
 for a in sh ash mount umount mkdir cat echo sleep sync poweroff reboot \
 	 partprobe mknod blockdev gzip gunzip dd cp mv rm chmod chown \
-	 date uname test [ ls; do
+	 date uname test [ ls kill; do
 	ln -sf busybox "$ROOT/bin/$a"
 done
 arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
 	-o "$ROOT/bin/ctr-part" "$PORT/installer/ctr-part.c"
 chmod 0755 "$ROOT/bin/ctr-part"
+# Progress/zero-skip writer for the long steps (see install-progress.c).
+arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
+	-o "$ROOT/bin/install-progress" "$PORT/installer/install-progress.c"
+chmod 0755 "$ROOT/bin/install-progress"
 
 ( cd "$ROOT" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 ) \
 	> "$INST/initramfs.cpio.gz"
@@ -118,10 +124,17 @@ and `android/` directories in place.
 Boot `Cyano3DS-Install.firm` once from fastboot3DS (Boot from file..., or make
 a temporary boot slot).  The top screen shows the installer log.
 
+The top screen shows step 1/5 .. 5/5 and a live line for the two long steps
+(`ext4 42% 861M/2048M 8M/s eta 2m10s`, then `system 61% 37/61M eta 12s`), so a
+silent screen means
+a real hang, and the eta is measured from the average rate.  The whole thing
+takes a few minutes, not half an hour.
+
 The installer:
   * shrinks the FAT32 partition in place (it never moves file data) and adds
     a 2 GiB ext4 partition after it;
-  * writes an empty ext4 filesystem there;
+  * writes an empty ext4 filesystem there (only the ~8 MiB that is not zero;
+    create CYANO3DS/install-full-write on the card to write every byte);
   * copies android/system.img into /system and creates /data;
   * installs this directory's production-initramfs.cpio.gz as
     linux/initramfs.cpio.gz;
