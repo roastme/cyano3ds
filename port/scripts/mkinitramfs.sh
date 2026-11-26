@@ -2749,6 +2749,51 @@ SD
 				say "dalvik.tar restore FAILED; pre-dexopt will rebuild"
 			fi
 		fi
+		# On ext4 /data/dalvik-cache survives across boots, but /system does not
+		# necessarily: the installer can replace system.img and re-copy /system
+		# while leaving /data (and its odex files) untouched.  A stale-but-valid
+		# odex is skipped by the pre-dexopt below (magic byte only), so
+		# PackageManager asks installd to re-dexopt it as the app uid, which
+		# SIGSEGVs on this port; SettingsProvider then never registers and
+		# PowerManagerService NPEs -> system_server boot loop, bottom screen
+		# black.  Fingerprint the actual /system jars/APKs (name, size, mtime)
+		# and drop all framework/app odexes when it changes.  The tar check
+		# above only covers the FAT /data case, so do this for both.
+		# The installer copies /system with `cp -a`, which keeps the files'
+		# own timestamps, so name+size+mtime alone can be identical across two
+		# *different* builds (the 2026-11-24 reinstall did exactly that: new
+		# system.img, same signature, stale VM-build-19 odex left in place ->
+		# the boot loop below).  So also pin the card image itself (size+mtime
+		# change whenever the user drops a new android/system.img) and the
+		# build config, which is hashed by content.
+		SYSTEM_ODEX_SIG=/data/dalvik-cache/.system-odex.sig
+		SYSTEM_ODEX_SIG_NEW=/tmp/system-odex.sig
+		{
+			echo "image $(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)"
+			[ -f /system/build.prop ] && busybox md5sum /system/build.prop
+			# -s: /system/app is a tmpfs that holds empty placeholders which are
+			# then bind-mounted over from the ext4 tree or the card.  A failed
+			# bind leaves a 0-byte file whose mtime is this boot's clock, which
+			# would make the signature differ on every boot and re-dexopt the
+			# whole system each time.  Such files never have an odex anyway.
+			for f in /system/framework/*.jar /system/app/*.apk; do
+				[ -s "$f" ] || continue
+				echo "$(basename "$f") $(stat -c '%s %Y' "$f" 2>/dev/null)"
+			done
+		} > "$SYSTEM_ODEX_SIG_NEW" 2>/dev/null
+		if [ -s "$SYSTEM_ODEX_SIG_NEW" ] && \
+		   [ "$(cat "$SYSTEM_ODEX_SIG_NEW")" != "$(cat "$SYSTEM_ODEX_SIG" 2>/dev/null)" ]; then
+			n=0
+			for c in /data/dalvik-cache/system@app@*@classes.dex \
+				  /data/dalvik-cache/system@framework@*@classes.dex; do
+				[ -f "$c" ] || continue
+				rm -f "$c" 2>/dev/null
+				n=$((n+1))
+			done
+			cp -f "$SYSTEM_ODEX_SIG_NEW" "$SYSTEM_ODEX_SIG" 2>/dev/null
+			DALVIK_DIRTY=1
+			say "  /system jars/apps changed -> dropped $n stale odex cache(s) for re-dexopt"
+		fi
 		# The card APKs override the baked-in ones, so a restored odex for such
 		# an app can belong to a *different* APK version.  The pre-dexopt only
 		# checks the cache's magic byte, so a stale-but-valid odex is skipped and
