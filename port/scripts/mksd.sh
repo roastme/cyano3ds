@@ -88,6 +88,35 @@ need "$DIST/arm9linuxfw.bin"
 need "$DIST/initramfs.cpio.gz"
 need "$FIRM"
 
+# Flavor self-check.  A mix-up here is invisible until boot: the CM6 loader
+# patch forces linux/nintendo3ds_ctr.dtb (128 MB, one 268 MHz core) even on a
+# New 3DS, so a CM7 card staged with Cyano3DS-CM6.firm boots, crawls and looks
+# frozen (see work/2026-11-26b).  The flavor is recorded in two places, so both
+# are compared against the request instead of trusting the file names.
+if grep -aq 'linux/nintendo3ds_ktr.dtb' "$FIRM"; then
+	FIRM_FLAVOR=cm7
+else
+	FIRM_FLAVOR=cm6
+fi
+INIT_VER="$(zcat "$DIST/initramfs.cpio.gz" 2>/dev/null \
+	| cpio -i --to-stdout init 2>/dev/null \
+	| grep -oE 'Android 2\.[0-9]+' | sed -n 1p)"
+INIT_FLAVOR="${INIT_VER#Android }"
+case "$INIT_FLAVOR" in
+	2.3*) INIT_FLAVOR=cm7 ;;
+	2.2*) INIT_FLAVOR=cm6 ;;
+	*)    INIT_FLAVOR="unknown ($DIST/initramfs.cpio.gz)" ;;
+esac
+for what in FIRM INIT; do
+	eval "got=\$${what}_FLAVOR"
+	[ "$got" = "$ANDROID_FLAVOR" ] && continue
+	echo "mksd.sh: $what flavor is '$got', but ANDROID_FLAVOR=$ANDROID_FLAVOR." >&2
+	echo "         Use --dist=out/cm6-dist for CM6 (Old 3DS), --dist=out for CM7." >&2
+	echo "         staging $OUT" >&2
+	echo "         CM7 card: Cyano3DS.firm + CM7 initramfs; CM6 card: Cyano3DS-CM6.firm + CM6 initramfs." >&2
+	exit 2
+done
+
 say "creating $OUT"
 mkdir -p "$OUT/linux"
 
