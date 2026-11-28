@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Source of truth for the manifest.  tools/mkmanifest.py turns this into the
+  binary AXML that goes into the APK (there is no aapt on this host).  Only the
+  attributes listed in axml.ATTR_IDS are given android resource IDs.
+
+  minSdk 8 / targetSdk 10: it has to INSTALL on the Froyo (CM6) image as well as
+  the Gingerbread (CM7) one - that is the whole point of the app (droidinfo.apk
+  needs 2.3+).  Everything used is therefore API <= 8, with the few newer
+  members (Sensor.getMinDelay, Camera.getNumberOfCameras, ToneGenerator tones)
+  reached reflectively.  Landscape because the bottom panel is 320x240.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.cyano3ds.systest"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="8" android:targetSdkVersion="10" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <application android:label="SysTest" android:debuggable="true">
+        <activity android:name=".SysTest"
+            android:label="SysTest"
+            android:screenOrientation="landscape"
+            android:configChanges="keyboardHidden|orientation"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
