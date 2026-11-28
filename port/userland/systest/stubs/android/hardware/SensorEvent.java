@@ -1,12 +1,8 @@
 package android.hardware;
 
-/**
- * Compile-time stub; the real android.hardware.SensorEvent is used at runtime.
- * The field names/types must match AOSP exactly (public final float[] values,
- * public Sensor sensor, public int accuracy, public long timestamp).
- */
+/** Compile-time stub; the real android.hardware.SensorEvent is used at runtime. */
 public class SensorEvent {
-    public final float[] values = new float[3];
+    public final float[] values = null;
     public Sensor sensor;
     public int accuracy;
     public long timestamp;

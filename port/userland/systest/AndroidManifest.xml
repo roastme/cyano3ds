@@ -1,14 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Source of truth for the manifest.  tools/mkmanifest.py turns this into the
-  binary AXML that goes into the APK (there is no aapt on this host).  Only the
-  attributes listed in axml.ATTR_IDS are given android resource IDs.
+  Source of truth for the manifest; tools/mkmanifest.py turns this into the
+  binary AXML (there is no aapt on this host).  Only attributes listed in
+  axml.ATTR_IDS get a resource ID, so keep additions to that set.
 
-  minSdk 8 / targetSdk 10: it has to INSTALL on the Froyo (CM6) image as well as
-  the Gingerbread (CM7) one - that is the whole point of the app (droidinfo.apk
-  needs 2.3+).  Everything used is therefore API <= 8, with the few newer
-  members (Sensor.getMinDelay, Camera.getNumberOfCameras, ToneGenerator tones)
-  reached reflectively.  Landscape because the bottom panel is 320x240.
+  minSdk 8 = CM6/Froyo, which is the whole point (droidinfo needs 9+).
+  targetSdk 10 = CM7/Gingerbread.  No resources at all: the app draws its own
+  text, so no theme/layout is needed and the parse cannot fail on them.
 -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.cyano3ds.systest"
@@ -17,9 +15,9 @@
 
     <uses-sdk android:minSdkVersion="8" android:targetSdkVersion="10" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
-    <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
 
     <application android:label="SysTest" android:debuggable="true">
         <activity android:name=".SysTest"
@@ -32,5 +30,11 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- starts the app when CYANO3DS/systest.auto exists; inert otherwise -->
+        <receiver android:name=".AutoStart" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+            </intent-filter>
+        </receiver>
     </application>
 </manifest>
