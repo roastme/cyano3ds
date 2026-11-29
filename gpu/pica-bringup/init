@@ -1,0 +1,153 @@
+#!/bin/busybox sh
+# /init - standalone linux-3ds GPU bring-up initramfs
+#
+# Boots to a shell, runs the staged PICA200 smoke test once, and keeps a log
+# on the SD card so that a hard GPU hang (which takes the whole console down,
+# no panic, no watchdog) still leaves a record of the last stage that started.
+#
+# The stage to run comes from PICA/stage on the SD card (default 1).  Advance
+# it one step at a time:
+#
+#   echo 2 > /mnt/sd/PICA/stage     # from the shell, or on a PC
+#   reboot
+#
+# PICA/last.log is the run that was in progress; the previous one becomes
+# PICA/prev.log.
+
+/bin/busybox mount -t proc proc /proc 2>/dev/null
+/bin/busybox mount -t sysfs sys /sys 2>/dev/null
+/bin/busybox mount -t devtmpfs dev /dev 2>/dev/null
+# The kernel opens /dev/console before it execs /init, and an initramfs has no
+# /dev/console until devtmpfs is up -- when that open failed, fds 0/1/2 were
+# closed and every line this script printed went nowhere.  Re-attach the
+# console explicitly (mknod bails out to nothing on a real devtmpfs).
+[ -e /dev/console ] || /bin/busybox mknod /dev/console c 5 1 2>/dev/null
+[ -e /dev/null ]    || /bin/busybox mknod /dev/null    c 1 3 2>/dev/null
+# Prefer the VT: if the kernel could not open /dev/console at boot it fell
+# back to ttynull, which silently discards everything written to (5,1).
+if [ -c /dev/tty0 ]; then
+	exec >/dev/tty0 2>&1 </dev/tty0
+elif [ -c /dev/console ]; then
+	exec >/dev/console 2>&1 </dev/console
+fi
+/bin/busybox --install -s /bin 2>/dev/null
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin HOME=/ TERM=linux
+
+echo "[init] console ok, kernel $(uname -r)"
+
+echo "[init] sd: probing"
+STAGE=1
+LOGDIR=/tmp
+LOG=/tmp/pica.log
+SD=0
+
+# The SD card reaches Linux through the ARM9 virtio bridge (arm9linuxfw.bin).
+# A bare FAT image and a partitioned card both show up as /dev/vd*.  Every
+# mount is bounded by `timeout`: a stalled ARM9 transaction must not turn the
+# whole boot into a silent hang with no diagnostic on the card or the screen.
+mkdir -p /mnt/sd
+MERR=""
+MDEV=""
+tries=0
+while [ $tries -lt 20 ]; do
+	for d in /dev/vd*[0-9] /dev/vd* /dev/mmcblk*p* /dev/mmcblk* \
+		 /dev/sd*[0-9] /dev/sd*; do
+		[ -b "$d" ] || continue
+		[ $tries = 0 ] && echo "[init] sd: trying $d"
+		if MERR=$(timeout 5 mount -t vfat -o rw "$d" /mnt/sd 2>&1); then
+			SD=1
+			MDEV=$d
+			echo "[init] sd: mounted $d rw"
+			break
+		fi
+		[ -n "$MERR" ] && echo "[init] sd: $d: $MERR"
+	done
+	[ $SD = 1 ] && break
+	tries=$((tries + 1))
+	timeout 1 sleep 0.5 2>/dev/null || sleep 1
+done
+[ $SD = 1 ] || echo "[init] sd: giving up, log stays in tmpfs"
+
+if [ $SD = 1 ] && [ -d /mnt/sd/PICA ]; then
+	[ -f /mnt/sd/PICA/stage ] && STAGE=$(cat /mnt/sd/PICA/stage 2>/dev/null)
+	# 3Beans opens its SD image read-only, and a real card can be mounted ro
+	# too; only log to the card when it actually accepts a write, so that a
+	# hung console does not silently lose its last line in a full filesystem.
+	if ( : > /mnt/sd/PICA/.wtest ) 2>/dev/null; then
+		rm -f /mnt/sd/PICA/.wtest
+		LOGDIR=/mnt/sd/PICA
+		[ -f "$LOGDIR/last.log" ] && mv -f "$LOGDIR/last.log" "$LOGDIR/prev.log"
+		LOG="$LOGDIR/last.log"
+	else
+		WERR="card mounted but not writable"
+		# A vfat that went ro after the first failed write can sometimes be
+		# brought back with a remount.
+		if mount -o remount,rw /mnt/sd 2>/dev/null &&
+		   ( : > /mnt/sd/PICA/.wtest ) 2>/dev/null; then
+			rm -f /mnt/sd/PICA/.wtest
+			LOGDIR=/mnt/sd/PICA
+			LOG="$LOGDIR/last.log"
+			WERR=""
+		fi
+	fi
+fi
+
+# Evidence that Linux reached userspace, written and synced before the driver
+# is touched: if the next boot dies silently, these files tell us whether the
+# boot, the mount or the GPU was the last thing that worked.
+dmesg > /tmp/dmesg.txt 2>/dev/null
+if [ "$LOGDIR" = /mnt/sd/PICA ]; then
+	echo "[init] sd: writing boot marker"
+	cp /tmp/dmesg.txt "$LOGDIR/dmesg.txt" 2>/dev/null
+	{
+		echo "kernel:  $(uname -r)"
+		echo "cmdline: $(cat /proc/cmdline)"
+		echo "stage:   $STAGE"
+		echo "blocks:"
+		cat /proc/partitions
+	} > "$LOGDIR/boot.txt" 2>/dev/null
+	# A previous boot that hung on the GPU leaves no chance to inspect the
+	# driver state; snapshot it now, before the test runs.
+	cat /proc/ctr_pica > "$LOGDIR/ctr_pica.txt" 2>/dev/null
+	sync
+fi
+
+echo "=== linux-3ds PICA bring-up ==="
+echo "kernel: $(uname -r)"
+echo "stage file: ${STAGE:-?}   log: $LOG"
+if [ "$LOGDIR" = /mnt/sd/PICA ]; then
+	echo "SD: mounted rw from $MDEV, logging to $LOGDIR"
+else
+	echo "SD: NOT logging to the card, log stays in tmpfs"
+	if [ $SD = 1 ]; then
+		echo "    mounted $MDEV but: ${WERR:-not writable}"
+	else
+		echo "    mount failed: ${MERR:-no block device}"
+	fi
+	echo "    partitions:"
+	sed 's/^/    /' /proc/partitions
+fi
+
+if [ -e /mnt/sd/PICA/notest ]; then
+	echo "PICA/notest present: skipping the GPU test, shell only"
+elif [ -x /bin/pica-smoke ]; then
+	/bin/pica-smoke --max "$STAGE" --log "$LOG"
+	RC=$?
+	echo "pica-smoke rc=$RC"
+else
+	echo "pica-smoke missing"
+fi
+
+# 3Beans' debug console UART (a no-op on real hardware).
+if [ -x /bin/dbgcon ]; then
+	( /bin/dbgcon >/dev/null 2>&1 & )
+fi
+
+# On-screen keyboard on the bottom screen, console on the top screen.
+if [ -x /bin/osk ]; then
+	( /osk >/dev/null 2>&1 & )
+fi
+
+echo ""
+echo "shell ready: cat /proc/ctr_pica, pica-smoke --max N, dmesg"
+exec setsid cttyhack sh

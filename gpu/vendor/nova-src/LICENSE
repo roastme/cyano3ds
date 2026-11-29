@@ -1,0 +1,44 @@
+MIT License
+
+Copyright (c) 2026 efimandreev0, Pugemon and the NovaGL contributors
+
+Provenance
+----------
+This directory is a copy of NovaGL (https://github.com/efimandreev0/NovaGL),
+"OpenGL ES 1.1 -> Citro3D translation layer for Nintendo 3DS", as of upstream
+commit eff4fb3 ("Updated for better work with android ports").
+
+Upstream declares its license in the last section of its README:
+
+    ## License
+
+    MIT
+
+Upstream carries no LICENSE file and no per-file license header, so the MIT
+terms above are reproduced here rather than copied from a file upstream.  Files
+in this directory that differ from upstream were changed by the Cyano3DS GPU
+work (they are plainly marked as such in this branch's history) and are
+released under the same MIT terms.
+
+Upstream per-file authorship headers are preserved verbatim, including
+"Created by Notebook on 15.04.2026" (src/egl.c, src/nova_stb_ds_impl.c) and
+"Created by Pugemon on 07.07.2026" (src/vfp_math.h).  Those are upstream
+contributor handles, not local private data.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

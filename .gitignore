@@ -68,6 +68,9 @@
 *.exe
 *.dll
 
+# --- experimental GPU tree (branch `gpu`): host build output only ----------
+/gpu/out/
+
 # --- python / editor / OS --------------------------------------------------
 __pycache__/
 *.pyc

@@ -1,0 +1,31 @@
+--- work/gpu-overnight/tmp/ctr_pica.c.before-ack	2026-11-14 14:37:00.730360747 +0800
++++ linux-3ds/linux/drivers/platform/nintendo3ds/ctr_pica.c	2026-11-14 14:37:00.767895448 +0800
+@@ -522,8 +522,28 @@
+ static irqreturn_t pica_irq(int irq, void *data)
+ {
+ 	struct ctr_pica *p = data;
++	u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
+ 
+ 	atomic64_inc(&p->n_irq);
++	p->last_irq_stat = st;
++
++	/*
++	 * The ACK has to happen HERE, not only in task context after
++	 * wait_for_completion_timeout().  The four GPU interrupts are
++	 * level-high (dtb: interrupts = <0 13 4> ...), so any source that is
++	 * not cleared keeps the line asserted: the CPU returns from this
++	 * handler and is re-entered immediately, and the machine never
++	 * schedules a task again.  That is exactly the shape of the
++	 * 2026-11-14 hardware freezes - "soft lockup ... [MediaScannerSer]"
++	 * on one boot, "[kworker/0:5]" on the next, i.e. whichever innocent
++	 * task happened to be interrupted - always one second after
++	 * "programming GX block from userspace", i.e. right after the GLES
++	 * library's PICA_IOC_INIT.
++	 */
++	if (!(st & PSC_IRQ_P3D))
++		return IRQ_NONE;	/* not ours: shared line / already acked */
++
++	pica_wr(p, P3D_IRQ_ACK0, 0);
+ 	complete(&p->p3d_done);
+ 	return IRQ_HANDLED;
+ }

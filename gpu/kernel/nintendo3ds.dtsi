@@ -1,0 +1,706 @@
+/dts-v1/;
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/input/input.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+/ {
+	compatible = "nintendo,3ds";
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	display: framebuffer@18000000 {
+		compatible = "simple-framebuffer";
+		reg = <0x18000000 (400*240*3)>;
+		width = <240>;
+		height = <400>;
+		stride = <(240*3)>;
+		format = "r8g8b8";
+	};
+
+	/*
+	 * Do NOT add a second simple-framebuffer for the bottom screen here.
+	 * Every extra framebuffer shifts the indices: fb0 stays the top-screen
+	 * console, but the LCD driver (lcd below) then registers as fb2 instead
+	 * of fb1, while Android's ueventd/init hard-codes
+	 *   /dev/graphics/fb0 -> /dev/fb1   ("our LCD driver is fb1").
+	 * gralloc then opens the *bottom simple-framebuffer*, which has no
+	 * second buffer: "page flipping not supported (yres_virtual=320,
+	 * requested=640)", no fb_pan_display(), and /proc/ctr_lcd_flips stays 0
+	 * forever while the panel keeps the boot test card.  Hit twice already
+	 * (2026-11-12c and 2026-11-12f) -- the node kept getting rebuilt back in.
+	 * osk/standalone-PICA use /dev/fb1 for the bottom screen, which is the
+	 * LCD driver precisely when this node is absent.
+	 */
+	/*
+	 * Bottom screen LCD.  Ordered *after* the top-screen framebuffer node
+	 * below on purpose: the first framebuffer to register becomes fb0, and
+	 * fbcon binds it as the kernel console.  The console must be the top
+	 * screen (the same one firm_linux_loader prints on), so this device
+	 * becomes fb1 and Android's /dev/graphics/fb0 is pointed at it from
+	 * ueventd/init.  Keeping the console independent of this driver also
+	 * means kernel messages stay visible even if this driver fails.
+	 *
+	 * "vram" is a private 512 KiB window of the 6 MiB VRAM region
+	 * (0x18000000-0x18600000) holding the driver's two portrait scanout
+	 * buffers (240x320; 230400 bytes each with the bootloader's 24bpp BGR).
+	 * The firmware's own buffers end at 0x18192000, so 0x18500000 is out of
+	 * the way.
+	 */
+	lcd: lcd@10400500 {
+		compatible = "nintendo,3ds-lcd";
+		reg = <0x10400500 0x100>,
+		      <0x18500000 0x80000>;
+		reg-names = "pdc", "vram";
+	};
+
+	/*
+	 * PICA200 bring-up (ctr_pica.c).  Deliberately not a graphics driver:
+	 * it exposes /dev/pica so staged smoke tests can prove power, memory,
+	 * memory fill, display transfer and command list submission one step at
+	 * a time.  A bad GPU access locks the whole console, so the driver never
+	 * touches the GX block at probe time.
+	 *
+	 * The arena is reserved below 0x28000000 because that is the highest
+	 * address the PICA can reach in FCRAM, and below the initrd that the
+	 * loader places at 0x27800000.  "no-map" keeps it out of the linear map;
+	 * the driver maps it write-combined itself.
+	 *
+	 * 16 MiB is the bring-up size: the smoke tests use 256 KiB, and 16 MiB
+	 * leaves the rest of FCRAM to the OS on the 128 MiB Old 3DS.  Note that
+	 * this reservation is unconditional once the node exists: any kernel built
+	 * from this tree loses that much RAM, whether or not CTR_PICA is enabled.
+	 */
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		pica_arena: pica-arena@25000000 {
+			reg = <0x25000000 0x01000000>;
+			no-map;
+		};
+	};
+
+	pica: gpu@10400000 {
+		compatible = "nintendo,3ds-pica";
+		reg = <0x10400000 0x2000>,   /* GX external + P3D command window */
+		      <0x18000000 0x600000>, /* VRAM (top console + panel) */
+		      <0x10140000 0x2000>;   /* CFG11 (GPUPROT) + PDN (GPU_CNT) */
+		reg-names = "gpu", "vram", "sys";
+		interrupt-parent = <&gic>;
+		memory-region = <&pica_arena>;
+		interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>, /* P3D   (IRQ 0x2D) */
+			     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>, /* PPF   (IRQ 0x2C) */
+			     <GIC_SPI 8  IRQ_TYPE_LEVEL_HIGH>, /* PSC0  (IRQ 0x28) */
+			     <GIC_SPI 9  IRQ_TYPE_LEVEL_HIGH>; /* PSC1  (IRQ 0x29) */
+		interrupt-names = "p3d", "ppf", "psc0", "psc1";
+		status = "okay";
+	};
+
+	soc {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		compatible = "simple-bus";
+
+		interrupt-parent = <&gic>;
+
+		/* Main syscon blocks */
+		cfg: syscon@10140000 {
+			compatible = "nintendo,3ds-cfg-syscon", "syscon";
+			reg = <0x10140000 0x1000>;
+		};
+
+		pdn: syscon@10141000 {
+			compatible = "nintendo,3ds-pdn-syscon", "syscon";
+			reg = <0x10141000 0x1000>;
+		};
+
+		/* GPIO blocks */
+		hid: hid-controller@10146000 {
+			compatible = "nintendo,3ds-gpio";
+			reg = <0x10146000 0x02>;
+			ngpios = <16>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+
+			no-output;
+		};
+
+		nwm: sdhc-controller@10122000 {
+			compatible = "nintendo,3ds-sdhc";
+			reg = <0x10122000 0x200>;
+
+			interrupts =
+				<GIC_SPI 0x20 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x21 IRQ_TYPE_EDGE_RISING>;
+
+			clocks = <&sdclk>;
+
+			cap-sdio-irq;
+			cap-sd-highspeed;
+			/* The AR6014G WiFi chip is permanently attached on this
+			 * controller, not a hot-pluggable card, so tell the MMC
+			 * core to probe it at boot instead of waiting for a
+			 * card-detect event that will never come. */
+			non-removable;
+			/* GPIO4 bit0 (0x10147028) is the WiFi chip's power
+			 * enable line. */
+			wifi-enable-gpios = <&gpio4 0 GPIO_ACTIVE_HIGH>;
+		};
+
+		gpio0: gpio-controller@10147000 {
+			compatible = "nintendo,3ds-gpio";
+			reg = <0x10147000 0x02>;
+			ngpios = <16>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+
+			no-output;
+		};
+
+		gpio1: gpio-controller@10147010 {
+			compatible = "nintendo,3ds-gpio";
+			reg = <0x10147010 0x04>;
+			ngpios = <8>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+
+			interrupt-parent = <&gic>;
+			interrupts =
+				<GIC_SPI 0x44 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x46 IRQ_TYPE_EDGE_RISING>;
+		};
+
+		gpio2: gpio-controller@10147014 {
+			compatible = "nintendo,3ds-gpio";
+			reg = <0x10147014 0x02>;
+			ngpios = <16>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		gpio3: gpio-controller@10147020 {
+			compatible = "nintendo,3ds-gpio";
+			reg = <0x10147020 0x08>;
+			ngpios = <16>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+
+			interrupt-parent = <&gic>;
+			interrupts =
+				<GIC_SPI 0x48 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x49 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x4A IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x4B IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x4C IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x4D IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x4E IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x4F IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x50 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x51 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x52 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x53 IRQ_TYPE_EDGE_RISING>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+		};
+
+		gpio4: gpio-controller@10147028 {
+			compatible = "nintendo,3ds-gpio";
+			reg = <0x10147028 0x02>;
+			ngpios = <16>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+		};
+
+		/*
+		 * Cameras (ctr_cam.c, from Android3DS/Octoblimp).  CAM0 0x10120000
+		 * (internal + outer right sensors), CAM1 0x10121000 (outer left),
+		 * each port's pixel FIFO window at 0x10320000 / 0x10321000, the
+		 * Y2R block (unused) and CFG11_CAMERA_CNT bit0 (16 MHz camera
+		 * clock).  The pdn byte shares a page with other PDN registers, so
+		 * the driver maps it without requesting the region.  IRQs are the
+		 * 3dbrew ARM11 numbers 0x48/0x49/0x4B minus 0x20.
+		 */
+		cam: cam@10120000 {
+			compatible = "nintendo,3ds-cam";
+			reg = <0x10120000 0x1000>,
+			      <0x10102000 0x1000>,
+			      <0x10141224 0x4>,
+			      <0x10121000 0x1000>,
+			      <0x10320000 0x1000>,
+			      <0x10321000 0x1000>;
+			reg-names = "registers", "y2r", "pdn", "registers-mirror",
+				    "fifo0", "fifo1";
+			interrupts = <GIC_SPI 0x28 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 0x29 IRQ_TYPE_EDGE_RISING>,
+				     <GIC_SPI 0x2B IRQ_TYPE_EDGE_RISING>;
+			interrupt-names = "bus0", "bus1", "y2r";
+			nintendo,i2c-bus = <&i2c1>, <&i2c2>;
+			status = "okay";
+		};
+
+		/* I2C blocks */
+		i2c1: i2c@10161000 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compatible = "nintendo,3ds-i2c";
+			reg = <0x10161000 0x1000>;
+
+			interrupts = <GIC_SPI 0x34 IRQ_TYPE_EDGE_RISING>;
+		};
+
+		i2c2: i2c@10144000 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compatible = "nintendo,3ds-i2c";
+			reg = <0x10144000 0x1000>;
+
+			interrupts = <GIC_SPI 0x35 IRQ_TYPE_EDGE_RISING>;
+
+			mcu: mcu@25 {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				compatible = "nintendo,3ds-mcu";
+				reg = <0x25>;
+
+				mcuintc: interrupt-controller@10 {
+					compatible = "nintendo,3dsmcu-intc";
+					reg = <0x10>;
+
+					interrupt-controller;
+					#address-cells = <1>;
+					#interrupt-cells = <2>;
+
+					interrupts-extended = <&gpio3 9 IRQ_TYPE_EDGE_FALLING>;
+				};
+
+				/* Shell (lid): MCU IRQ 5 closed, 6 opened; state in reg 0x0F bit 1.
+				 * Closing it puts the console to sleep (ctr_lid.c, mach-ctr/pm.c). */
+				mcu-lid@f {
+					compatible = "nintendo,3dsmcu-lid";
+					reg = <0x0F>;
+					interrupt-parent = <&mcuintc>;
+					interrupts = <5 IRQ_TYPE_LEVEL_HIGH>, <6 IRQ_TYPE_LEVEL_HIGH>;
+					interrupt-names = "close", "open";
+					wakeup-source;
+				};
+
+				mcu-charger@a {
+					compatible = "nintendo,3dsmcu-charger";
+					reg = <0x0A>;
+				};
+
+				mcu-led@2d {
+					compatible = "nintendo,3dsmcu-led";
+					reg = <0x2D>;
+				};
+
+				mcu-rtc@30 {
+					compatible = "nintendo,3dsmcu-rtc";
+					reg = <0x30>;
+				};
+
+				mcu-accel@40 {
+					compatible = "nintendo,3dsmcu-accel";
+					reg = <0x40>;
+				};
+
+				pwroff_reg: poweroff-regulator@20 {
+					compatible = "nintendo,3dsmcu-regulator";
+					regulator-name = "Power off";
+					system-power-controller;
+
+					reg = <0x20>;
+					on = <0x00>;
+					off = <0x01>;
+				};
+
+				reboot_reg: reset-regulator@20 {
+					compatible = "nintendo,3dsmcu-regulator";
+					regulator-name = "Reboot";
+
+					reg = <0x20>;
+					on = <0x00>;
+					off = <0x04>;
+				};
+
+				panel_reg: panel-regulator@22 {
+					compatible = "nintendo,3dsmcu-regulator";
+					regulator-name = "Panel power";
+
+					reg = <0x22>;
+					on = <0x02>;
+					off = <0x01>;
+				};
+
+				backlight_reg: backlight-regulator@22 {
+					compatible = "nintendo,3dsmcu-regulator";
+					regulator-name = "Backlight power";
+
+					reg = <0x22>;
+					on = <0x28>;
+					off = <0x14>;
+				};
+			};
+		};
+
+		i2c3: i2c@10148000 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compatible = "nintendo,3ds-i2c";
+			reg = <0x10148000 0x1000>;
+
+			interrupts = <GIC_SPI 0x3C IRQ_TYPE_EDGE_RISING>;
+
+			sc16is750: infrared@4d {
+				compatible = "nxp,sc16is750";
+				reg = <0x4d>;
+				clocks = <&irclk>;
+
+				interrupts-extended = <&gpio3 1 IRQ_TYPE_EDGE_FALLING>;
+
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+		};
+
+		/* SPI blocks */
+		spi1: spi@10142800 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compatible = "nintendo,3ds-spi";
+			reg = <0x10142800 0x800>;
+
+			interrupts = <GIC_SPI 0x37 IRQ_TYPE_EDGE_RISING>;
+
+			tsc: tsc@0 {
+				compatible = "nintendo,3ds-tsc";
+				reg = <0>;
+
+				/* TSC can actually go up to 50MHz */
+				spi-max-frequency = <16777216>;
+
+				touch: touchscreen {
+					compatible = "nintendo,android3ds-touchscreen";
+					/* Driver reports final Android 320x240 coordinates. */
+					touchscreen-size-x = <320>;
+					touchscreen-size-y = <240>;
+				};
+				
+				/* Audio: TSC2117/AIC3010 codec + CSND (I2S2). */
+				snd {
+					compatible = "nintendo,3ds-snd";
+				};
+			};
+		};
+
+		spi2: spi@10143800 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compatible = "nintendo,3ds-spi";
+			reg = <0x10143800 0x800>;
+
+			interrupts = <GIC_SPI 0x04 IRQ_TYPE_EDGE_RISING>;
+		};
+
+		spi3: spi@10160800 {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			compatible = "nintendo,3ds-spi";
+			reg = <0x10160800 0x800>;
+
+			interrupts = <GIC_SPI 0x36 IRQ_TYPE_EDGE_RISING>;
+
+			flash: nvram@1 {
+				compatible = "jedec,spi-nor";
+				reg = <1>;
+
+				spi-max-frequency = <524288>;
+			};
+		};
+
+		pxi: virtio-bridge@10163000 {
+			compatible = "nintendo,3ds-pxi";
+			reg = <0x10163000 0x10>;
+
+			interrupts =
+				<GIC_SPI 0x30 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x32 IRQ_TYPE_EDGE_RISING>,
+				<GIC_SPI 0x33 IRQ_TYPE_EDGE_RISING>;
+		};
+
+		timer: twd-timer@17e00600 {
+			compatible = "arm,arm11mp-twd-timer";
+			reg = <0x17E00600 0x20>;
+			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_RAW(0xF) | IRQ_TYPE_EDGE_RISING)>;
+			clocks = <&twdclk>;
+		};
+
+		watchdog: twd-watchdog@17e00620 {
+			compatible = "arm,arm11mp-twd-wdt";
+			reg = <0x17E00620 0x20>;
+			interrupts = <GIC_PPI 14 (GIC_CPU_MASK_RAW(0xF) | IRQ_TYPE_EDGE_RISING)>;
+		};
+
+		gic: interrupt-controller@17e01000 {
+			compatible = "arm,arm11mp-gic";
+			#interrupt-cells = <3>;
+			#address-cells = <1>;
+			interrupt-controller;
+			reg = <0x17E01000 0x1000>,
+			      <0x17E00100 0x100>;
+		};
+
+		scu: scu@17e00000 {
+			compatible = "arm,arm11mp-scu";
+			reg = <0x17E00000 0x100>;
+		};
+	};
+
+	amba {
+		compatible = "arm,amba-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		interrupt-parent = <&gic>;
+
+		cdma: dma@10200000 {
+			compatible = "arm,pl330", "arm,primecell";
+			reg = <0x10200000 0x1000>;
+
+			clocks = <&refclk>;
+			clock-names = "apb_pclk";
+
+			interrupts =
+				<GIC_SPI 0x19 IRQ_TYPE_LEVEL_HIGH>,
+				<GIC_SPI 0x1A IRQ_TYPE_LEVEL_HIGH>,
+				<GIC_SPI 0x1B IRQ_TYPE_LEVEL_HIGH>;
+
+			#dma-cells = <1>;
+			#dma-channels = <8>;
+			#dma-requests = <32>;
+		};
+	};
+
+	refclk: refclk134mhz {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <134055928>;
+		clock-accuracy = <100>; /* wishful thinking */
+		clock-output-names = "3ds:refclk134mhz";
+	};
+
+	irclk: xtal18mhz {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <18432000>;
+		clock-output-names = "3ds:xtal18mhz";
+	};
+
+	sdclk: refclk67mhz {
+		compatible = "fixed-factor-clock";
+		clocks = <&refclk>;
+		#clock-cells = <0>;
+		clock-div = <2>;
+		clock-mult = <1>;
+		clock-output-names = "3ds:refclk67mhz";
+	};
+
+	/*
+	 * ARM11 CPU clock.  On the New 3DS this is a runtime-selectable
+	 * 268 MHz / 804 MHz (LGR2) or 268 MHz / 536 MHz (LGR1) clock driven
+	 * through PDN_LGR_SOCMODE (0x10141300, a.k.a. CFG11_MPCORE_CLKCNT);
+	 * ctr_cpufreq.c implements it.  The second register is CFG11_SOCINFO
+	 * (0x10140FFC), which tells LGR1 from LGR2.  The interrupt is the PDN
+	 * clock-change wake-up (IRQ 88); the upclock itself is done by
+	 * firm_linux_loader, because the bootloader parks cores 1-3 in wfe and
+	 * the SoC mode switch needs every powered-on core in wfi.
+	 */
+	/*
+	 * ARM11 CPU clock.  On the New 3DS this is a runtime-selectable
+	 * 268 MHz / 804 MHz (LGR2) or 268 MHz / 536 MHz (LGR1) clock driven
+	 * through PDN_LGR_SOCMODE (0x10141300, a.k.a. CFG11_MPCORE_CLKCNT);
+	 * ctr_cpufreq.c implements it.  The second register is CFG11_SOCINFO
+	 * (0x10140FFC), which tells LGR1 from LGR2.  The interrupt is the PDN
+	 * clock-change wake-up (IRQ 88); the upclock itself is done by
+	 * firm_linux_loader, because the bootloader parks cores 1-3 in wfe and
+	 * the SoC mode switch needs every powered-on core in wfi.
+	 */
+	cpuclk: cpu-clock@10141300 {
+		compatible = "nintendo,3ds-cpuclk";
+		reg = <0x10141300 0x4>, <0x10140FFC 0x4>;
+		reg-names = "socmode", "socinfo";
+		interrupts = <GIC_SPI 88 IRQ_TYPE_EDGE_RISING>;
+		#clock-cells = <0>;
+		clock-output-names = "3ds:cpu";
+	};
+
+	/*
+	 * The ARM11 MPCore TWD timer is clocked from PERIPHCLK, which is the
+	 * CPU clock / 2.  Modelled as a child of cpuclk so that a CPU rate
+	 * change propagates here and the TWD driver's clock notifier
+	 * re-programs the clockevent.
+	 */
+	twdclk: twd-clock {
+		compatible = "fixed-factor-clock";
+		clocks = <&cpuclk>;
+		#clock-cells = <0>;
+		clock-div = <2>;
+		clock-mult = <1>;
+		clock-output-names = "3ds:twd";
+	};
+
+	/*
+	 * The ARM11 MPCore TWD timer is clocked from PERIPHCLK, which is the
+	 * CPU clock / 2.  Modelled as a child of cpuclk so that a CPU rate
+	 * change propagates here and the TWD driver's clock notifier
+	 * re-programs the clockevent.
+	 */
+
+	poweroff: poweroff {
+		compatible = "regulator-poweroff";
+		cpu-supply = <&pwroff_reg>;
+	};
+
+	mcu_buttons {
+		compatible = "gpio-keys";
+		interrupt-parent = <&mcuintc>;
+
+		power {
+			linux,code = <KEY_POWER>;
+			interrupts = <0 IRQ_TYPE_LEVEL_HIGH>;
+			label = "Power";
+		};
+	};
+
+	/*
+	 * Home + wireless are on a separate input device on purpose: powerkey
+	 * EVIOCGRABs the KEY_POWER device above, and if they shared it Android
+	 * would never see the physical Home button.
+	 */
+	mcu_home_buttons {
+		compatible = "gpio-keys";
+		interrupt-parent = <&mcuintc>;
+
+		home {
+			linux,code = <KEY_HOME>;	/* Home = Android HOME (launcher) */
+			interrupts = <2 IRQ_TYPE_LEVEL_HIGH>;
+			label = "Home";
+		};
+
+		wifi {
+			linux,code = <KEY_WWAN>;
+			interrupts = <4 IRQ_TYPE_LEVEL_HIGH>;
+			label = "Wireless";
+		};
+	};
+
+	hid_buttons {
+		compatible = "gpio-keys-polled";
+		poll-interval = <10>;
+
+		a {
+			linux,code = <232>;	/* Android key mapping: DPAD_CENTER (OK / select) */
+			gpios = <&hid 0 GPIO_ACTIVE_LOW>;
+			label = "A";
+		};
+
+		b {
+			linux,code = <158>;	/* Android key mapping: BACK */
+			gpios = <&hid 1 GPIO_ACTIVE_LOW>;
+			label = "B";
+		};
+
+		select {
+			linux,code = <15>;	/* Android key mapping: TAB */
+			gpios = <&hid 2 GPIO_ACTIVE_LOW>;
+			label = "Select";
+		};
+
+		start {
+			linux,code = <28>;	/* Android key mapping: ENTER */
+			gpios = <&hid 3 GPIO_ACTIVE_LOW>;
+			label = "Start";
+		};
+
+		right {
+			linux,code = <KEY_RIGHT>;
+			gpios = <&hid 4 GPIO_ACTIVE_LOW>;
+			label = "Right";
+		};
+
+		left {
+			linux,code = <KEY_LEFT>;
+			gpios = <&hid 5 GPIO_ACTIVE_LOW>;
+			label = "Left";
+		};
+
+		up {
+			linux,code = <KEY_UP>;
+			gpios = <&hid 6 GPIO_ACTIVE_LOW>;
+			label = "Up";
+		};
+
+		down {
+			linux,code = <KEY_DOWN>;
+			gpios = <&hid 7 GPIO_ACTIVE_LOW>;
+			label = "Down";
+		};
+
+		trig_right {
+			linux,code = <217>;	/* Android key mapping: SEARCH */
+			gpios = <&hid 8 GPIO_ACTIVE_LOW>;
+			label = "Right trigger";
+		};
+
+		trig_left {
+			linux,code = <139>;	/* Android key mapping: MENU */
+			gpios = <&hid 9 GPIO_ACTIVE_LOW>;
+			label = "Left trigger";
+		};
+
+		x {
+			linux,code = <26>;	/* Android key mapping: LEFT_BRACKET */
+			gpios = <&hid 10 GPIO_ACTIVE_LOW>;
+			label = "X";
+		};
+
+		y {
+			linux,code = <27>;	/* Android key mapping: RIGHT_BRACKET */
+			gpios = <&hid 11 GPIO_ACTIVE_LOW>;
+			label = "Y";
+		};
+
+	};
+};
+
+/* New 3DS ZL/ZR (and C-stick): I2C bus 2 = 0x10148000 (IR/gyro).
+ * ZL/ZR are not in HID_PAD; ctr_extrapad reads the I2C device and reports
+ * ZL as KEY_VOLUMEDOWN and ZR as KEY_VOLUMEUP.
+ */
+&i2c3 {
+	extrapad@2a {
+		compatible = "nintendo,3ds-extrapad";
+		reg = <0x2a>;
+	};
+};

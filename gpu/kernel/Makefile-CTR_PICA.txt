@@ -1,0 +1,9 @@
+Append one line to drivers/platform/nintendo3ds/Makefile
+(recovered from the tree HEAD; it is the last line of the file):
+
+obj-$(CONFIG_CTR_PICA) += ctr_pica.o
+
+And for the Android defconfig (port/kernel/configs/nintendo3ds_android_defconfig),
+which currently has no CTR_PICA line at all:
+
+CONFIG_CTR_PICA=y

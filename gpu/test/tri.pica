@@ -1,0 +1,20 @@
+; Minimal test shader: v0 = position (float4), v1 = colour (0..255 float4).
+; Position is already clip-space: PICA wants z in [-w, 0].
+.fvec projection[4]
+
+.alias inPosition v0
+.alias inColor    v1
+
+.out outPosition position
+.out outColor    color
+
+.constf scale (0.003921568, 0.003921568, 0.003921568, 0.003921568)
+
+.proc main
+    dp4 outPosition.x, projection[0], inPosition
+    dp4 outPosition.y, projection[1], inPosition
+    dp4 outPosition.z, projection[2], inPosition
+    dp4 outPosition.w, projection[3], inPosition
+    mul outColor, scale, inColor
+    end
+.end

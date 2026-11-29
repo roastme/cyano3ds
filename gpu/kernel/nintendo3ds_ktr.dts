@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Support for:
+ *   - New Nintendo 3DS    (KTR-001)
+ *   - New Nintendo 3DS XL (RED-001)
+ *   - New Nintendo 2DS XL (JAN-001)
+ */
+/dts-v1/;
+
+#include "nintendo3ds.dtsi"
+
+/ {
+	model = "Nintendo New 3DS (KTR)";
+	compatible = "nintendo,ktr", "nintendo,3ds";
+
+	fcram: memory@20000000 {
+		device_type = "memory";
+		reg = <0x20000000 0x10000000>;
+	};
+};
+
+/*
+ * PICA200 linear-memory arena.  The shared dtsi reserves 16 MiB, which is
+ * sized for the bring-up smoke tests; a real GL client (NovaGL keeps a 3 MiB
+ * command buffer, per-frame vertex/index rings and all texture/FBO backing in
+ * linear memory) exhausts that within one level load.  New 3DS has 256 MiB of
+ * FCRAM, and 0x28000000 is the highest address the PICA can reach, so give the
+ * GPU 32 MiB here (Old 3DS keeps the lean 16 MiB).
+ */
+/ {
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		enable-method = "nintendo,3ds-smp";
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,arm11mpcore";
+			reg = <0>;
+		};
+
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,arm11mpcore";
+			reg = <1>;
+		};
+
+		cpu@2 {
+			device_type = "cpu";
+			compatible = "arm,arm11mpcore";
+			reg = <2>;
+		};
+
+		cpu@3 {
+			device_type = "cpu";
+			compatible = "arm,arm11mpcore";
+			reg = <3>;
+		};
+	};
+
+	chosen {
+		bootargs = "maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0";
+		// At the end of the CTR fcram
+		linux,initrd-start = <0x27800000>;
+		linux,initrd-end = <0x28000000>; // 8 MiB
+	};
+};
+
+/* 32 MiB of linear memory for the PICA200 (see comment above). */
+&pica_arena {
+	reg = <0x25000000 0x02000000>;
+};
