@@ -129,6 +129,10 @@ cp "$FIRM"                     "$OUT/Cyano3DS.firm"
 if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 	say "Android disk images"
 	mkdir -p "$OUT/android"
+	# Fix su in the image we are about to stage (and in the build output
+	# itself), so cards, release bundles and the installer all carry it.
+	[ -f "$IMG_DIR/system.img" ] && \
+		bash "$REPO/port/scripts/fix-su.sh" "$IMG_DIR/system.img"
 	for img in system data; do
 		src="$IMG_DIR/$img.img"
 		if [ -f "$src" ]; then

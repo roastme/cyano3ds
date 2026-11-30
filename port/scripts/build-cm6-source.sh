@@ -65,6 +65,9 @@ rm -f "$OUTA/android/system.img" "$OUTA/android/data.img"
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L system -d "$SYSDIR" \
 	"$OUTA/android/system.img" "${SYSTEM_IMG_MB}M"
 printf '%-40s %s\n' "system.img" "$(du -h "$OUTA/android/system.img" | cut -f1)"
+# mke2fs -d copies the build user's 0775 ownership; su also needs the sdk
+# parcel fix (CM6 binary at 0x1288) to reach the Superuser app.
+bash "$REPO/port/scripts/fix-su.sh" "$OUTA/android/system.img"
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L data -F \
 	"$OUTA/android/data.img" "${DATA_IMG_MB}M"
 printf '%-40s %s\n' "data.img" "$(du -h "$OUTA/android/data.img" | cut -f1)"

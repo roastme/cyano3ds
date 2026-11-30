@@ -207,6 +207,9 @@ fakeroot -- sh -c '
 	mke2fs -q -t ext4 -O ^has_journal -b 4096 -L system -d "$1" "$2" "$3"
 ' sh "$SYSDIR" "$OUT/android/system.img" "${SYSTEM_IMG_MB}M"
 printf '%-40s %s\n' "system.img" "$(du -h "$OUT/android/system.img" | cut -f1)"
+# The fakeroot chmod above gives su the setuid bit, but the su binary from
+# the source build still reads sdk 0 outside zygote and never asks Superuser.
+bash "$REPO/port/scripts/fix-su.sh" "$OUT/android/system.img"
 
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L data -F \
 	"$OUT/android/data.img" "${DATA_IMG_MB}M"
