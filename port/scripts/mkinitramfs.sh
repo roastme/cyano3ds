@@ -892,6 +892,43 @@ PY
 	sed -i 's|^service vold /system/bin/vold|service vold /bin/fakevold|' "$ROOT/init.rc"
 	grep -q "^service vold /bin/fakevold" "$ROOT/init.rc" && echo "    init.rc: vold -> /bin/fakevold"
 	grep -q "^service media /bin/logwrap " "$ROOT/init.rc" && echo "    init.rc: media wrapped in logwrap"
+	# Media scanner: Android indexes the card only when MountService
+	# broadcasts ACTION_MEDIA_MOUNTED, and that broadcast comes from vold's
+	# "volume state change" event.  The card is mounted by the bring-up init
+	# before Android starts, so vold (fakevold) only reports it in "volume
+	# list": MountService stores the state and sends no broadcast, and one
+	# sent that early would be refused anyway ("Attempt to launch receivers
+	# of broadcast intent ... before boot completion",
+	# ActivityManagerService.verifyBroadcastLocked).  The external media
+	# database stayed empty, so the Music app had no library and the Gallery
+	# showed nothing although /mnt/sdcard was mounted and writable.  Ask for
+	# the scan once the framework reports boot completion (init answers the
+	# property trigger itself; a getprop poll from the bring-up init does not
+	# see the property area, so it cannot do this).
+	# Also in build-cm7-source.sh, so a boot stage built from scratch has it.
+	# The service name must be alphanumeric/underscore only: init's
+	# parse_service() rejects a hyphen ("invalid service name") and skips the
+	# whole line.  Keep it short too, so "init.svc.<name>" fits PROP_NAME_MAX
+	# and the service state is visible.
+	if ! grep -q "media_mounted" "$ROOT/init.rc"; then
+		cat >> "$ROOT/init.rc" <<'MEDIA_RC'
+
+# ---------------------------------------------------------------------------
+# External media scan of the SD card (see mkinitramfs.sh)
+# ---------------------------------------------------------------------------
+on property:sys.boot_completed=1
+    start media_mounted
+
+# /system/bin/am is a shell script, and init execve()s the program directly
+# ("cannot execve('/system/bin/am'): Exec format error"), so go through sh.
+service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard
+    user root
+    group root
+    oneshot
+    disabled
+MEDIA_RC
+		echo "    init.rc: media_mounted after boot completes"
+	fi
 	# ---------------------------------------------------------------------
 	# N3DS_CM7_DHCP_PROPERTY_PUBLISHER
 	#
@@ -1640,6 +1677,19 @@ dump() {
 
 mount -t proc none /proc 2>/dev/null
 mount -t sysfs none /sys 2>/dev/null
+
+# Android's /system/bin/* are old non-PIE ARM executables linked at 0x8000,
+# i.e. below this kernel's CONFIG_DEFAULT_MMAP_MIN_ADDR (64 KiB).  mmap() of
+# an address below mmap_min_addr needs CAP_SYS_RAWIO, so root can load them
+# but *every non-root process* fails to map its own first page and dies with
+# SIGSEGV right after exec.  Zygote-forked apps never exec, so only
+#   * the terminal's /system/bin/sh child      -> "Subprocess exited: 0",
+#   * `su -c ...` spawned from an app          -> Superuser never asks,
+#   * file managers that run sh/su             -> crash on open,
+# were hit.  Android's own kernels use 4096 here for exactly this reason;
+# keep the runtime value at the Android default until the defconfig default
+# (CONFIG_DEFAULT_MMAP_MIN_ADDR) is rebuilt.
+echo 4096 > /proc/sys/vm/mmap_min_addr 2>/dev/null
 
 # The top screen *is* the log for a normal boot: this script's whole stdout
 # is the fbcon console there, and the default printk level lets warnings and
@@ -2683,6 +2733,51 @@ SD
 				say "dalvik.tar restore FAILED; pre-dexopt will rebuild"
 			fi
 		fi
+		# On ext4 /data/dalvik-cache survives across boots, but /system does not
+		# necessarily: the installer can replace system.img and re-copy /system
+		# while leaving /data (and its odex files) untouched.  A stale-but-valid
+		# odex is skipped by the pre-dexopt below (magic byte only), so
+		# PackageManager asks installd to re-dexopt it as the app uid, which
+		# SIGSEGVs on this port; SettingsProvider then never registers and
+		# PowerManagerService NPEs -> system_server boot loop, bottom screen
+		# black.  Fingerprint the actual /system jars/APKs (name, size, mtime)
+		# and drop all framework/app odexes when it changes.  The tar check
+		# above only covers the FAT /data case, so do this for both.
+		# The installer copies /system with `cp -a`, which keeps the files'
+		# own timestamps, so name+size+mtime alone can be identical across two
+		# *different* builds (the 2026-11-24 reinstall did exactly that: new
+		# system.img, same signature, stale VM-build-19 odex left in place ->
+		# the boot loop below).  So also pin the card image itself (size+mtime
+		# change whenever the user drops a new android/system.img) and the
+		# build config, which is hashed by content.
+		SYSTEM_ODEX_SIG=/data/dalvik-cache/.system-odex.sig
+		SYSTEM_ODEX_SIG_NEW=/tmp/system-odex.sig
+		{
+			echo "image $(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)"
+			[ -f /system/build.prop ] && busybox md5sum /system/build.prop
+			# -s: /system/app is a tmpfs that holds empty placeholders which are
+			# then bind-mounted over from the ext4 tree or the card.  A failed
+			# bind leaves a 0-byte file whose mtime is this boot's clock, which
+			# would make the signature differ on every boot and re-dexopt the
+			# whole system each time.  Such files never have an odex anyway.
+			for f in /system/framework/*.jar /system/app/*.apk; do
+				[ -s "$f" ] || continue
+				echo "$(basename "$f") $(stat -c '%s %Y' "$f" 2>/dev/null)"
+			done
+		} > "$SYSTEM_ODEX_SIG_NEW" 2>/dev/null
+		if [ -s "$SYSTEM_ODEX_SIG_NEW" ] && \
+		   [ "$(cat "$SYSTEM_ODEX_SIG_NEW")" != "$(cat "$SYSTEM_ODEX_SIG" 2>/dev/null)" ]; then
+			n=0
+			for c in /data/dalvik-cache/system@app@*@classes.dex \
+				  /data/dalvik-cache/system@framework@*@classes.dex; do
+				[ -f "$c" ] || continue
+				rm -f "$c" 2>/dev/null
+				n=$((n+1))
+			done
+			cp -f "$SYSTEM_ODEX_SIG_NEW" "$SYSTEM_ODEX_SIG" 2>/dev/null
+			DALVIK_DIRTY=1
+			say "  /system jars/apps changed -> dropped $n stale odex cache(s) for re-dexopt"
+		fi
 		# The card APKs override the baked-in ones, so a restored odex for such
 		# an app can belong to a *different* APK version.  The pre-dexopt only
 		# checks the cache's magic byte, so a stale-but-valid odex is skipped and
@@ -2884,6 +2979,37 @@ GBCXML
 		say "--- preparing /dev (tmpfs, populated by hand) ---"
 		mount -t tmpfs none /dev 2>/dev/null || say "  tmpfs mount on /dev FAILED"
 		mkdir -p /dev/pts /dev/socket /dev/graphics /dev/input /dev/block 2>/dev/null
+		# Mount devpts before Android's init does: this 2.6.35 kernel takes the
+		# slave uid/gid/mode from the MOUNT options (no per-opener grantpt), so
+		# 0620/gid=5 would leave pty slaves unopenable by app uids.  This is a
+		# single-user port; make slaves and ptmx world readable/writable so
+		# AndroidTerm can open both.  Android's init does NOT get EBUSY here:
+		# it stacks a second devpts mount with mode=600,ptmxmode=000 on top of
+		# ours.  This watcher re-applies our options to whichever mount is on
+		# top (that is what /dev/pts resolves to) and only reports success once
+		# /dev/pts/ptmx is really 0666 on a stack of >= 2 mounts, so it also
+		# heals the case where our own mount failed or the order flipped.
+		mount -t devpts devpts /dev/pts -o mode=0666,ptmxmode=0666 || true
+		chmod 0666 /dev/pts/ptmx 2>/dev/null
+		(
+			n=0
+			while [ "$n" -lt 180 ]; do
+				c=$(grep -c 'devpts /dev/pts devpts' /proc/mounts 2>/dev/null)
+				c=${c:-0}
+				m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				if [ "$m" != "666" ]; then
+					mount -o remount,mode=0666,ptmxmode=0666 devpts /dev/pts 2>/dev/null
+					chmod 0666 /dev/pts/ptmx 2>/dev/null
+					m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				fi
+				if [ "$m" = "666" ] && [ "$c" -ge 2 ]; then
+					say "devpts: $c mounts on /dev/pts, top one mode=666,ptmxmode=666"
+					break
+				fi
+				n=$((n+1))
+				sleep 1
+			done
+		) &
 		# the static "mem" devices: they announce no uevent, so nothing else
 		# would create them
 		mknod /dev/null    c 1 3  2>/dev/null
