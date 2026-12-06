@@ -892,6 +892,43 @@ PY
 	sed -i 's|^service vold /system/bin/vold|service vold /bin/fakevold|' "$ROOT/init.rc"
 	grep -q "^service vold /bin/fakevold" "$ROOT/init.rc" && echo "    init.rc: vold -> /bin/fakevold"
 	grep -q "^service media /bin/logwrap " "$ROOT/init.rc" && echo "    init.rc: media wrapped in logwrap"
+	# Media scanner: Android indexes the card only when MountService
+	# broadcasts ACTION_MEDIA_MOUNTED, and that broadcast comes from vold's
+	# "volume state change" event.  The card is mounted by the bring-up init
+	# before Android starts, so vold (fakevold) only reports it in "volume
+	# list": MountService stores the state and sends no broadcast, and one
+	# sent that early would be refused anyway ("Attempt to launch receivers
+	# of broadcast intent ... before boot completion",
+	# ActivityManagerService.verifyBroadcastLocked).  The external media
+	# database stayed empty, so the Music app had no library and the Gallery
+	# showed nothing although /mnt/sdcard was mounted and writable.  Ask for
+	# the scan once the framework reports boot completion (init answers the
+	# property trigger itself; a getprop poll from the bring-up init does not
+	# see the property area, so it cannot do this).
+	# Also in build-cm7-source.sh, so a boot stage built from scratch has it.
+	# The service name must be alphanumeric/underscore only: init's
+	# parse_service() rejects a hyphen ("invalid service name") and skips the
+	# whole line.  Keep it short too, so "init.svc.<name>" fits PROP_NAME_MAX
+	# and the service state is visible.
+	if ! grep -q "media_mounted" "$ROOT/init.rc"; then
+		cat >> "$ROOT/init.rc" <<'MEDIA_RC'
+
+# ---------------------------------------------------------------------------
+# External media scan of the SD card (see mkinitramfs.sh)
+# ---------------------------------------------------------------------------
+on property:sys.boot_completed=1
+    start media_mounted
+
+# /system/bin/am is a shell script, and init execve()s the program directly
+# ("cannot execve('/system/bin/am'): Exec format error"), so go through sh.
+service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard
+    user root
+    group root
+    oneshot
+    disabled
+MEDIA_RC
+		echo "    init.rc: media_mounted after boot completes"
+	fi
 	# ---------------------------------------------------------------------
 	# N3DS_CM7_DHCP_PROPERTY_PUBLISHER
 	#

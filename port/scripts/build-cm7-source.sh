@@ -411,6 +411,23 @@ service dhcpcd_wlan0 /system/bin/dhcpcd -dd -f /system/etc/dhcpcd/dhcpcd.conf wl
 service iprenew_wlan0 /system/bin/dhcpcd -n
     disabled
     oneshot
+
+# The card is mounted by the bring-up init before Android starts, so vold
+# reports it in "volume list" and MountService never broadcasts
+# ACTION_MEDIA_MOUNTED; the external media database would stay empty (no Music
+# library, empty Gallery).  Ask for the scan once the framework is up.  Kept
+# in sync with the copy mkinitramfs.sh appends to a prebuilt init.rc.  The
+# service name must be alphanumeric/underscore only (init rejects a hyphen).
+on property:sys.boot_completed=1
+    start media_mounted
+
+# /system/bin/am is a shell script, and init execve()s the program directly
+# ("cannot execve('/system/bin/am'): Exec format error"), so go through sh.
+service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard
+    user root
+    group root
+    oneshot
+    disabled
 '''
 dst.write_text(s)
 print("    init.rc: mounts disabled, services fixed, 3DS section added")
