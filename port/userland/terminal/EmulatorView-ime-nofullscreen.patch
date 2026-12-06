@@ -1,0 +1,28 @@
+--- jackpal/androidterm2/EmulatorView.smali	2026-12-04 00:25:06.730296080 +0800
++++ jackpal/androidterm2/EmulatorView.smali	2026-12-06 14:25:05.021461468 +0800
+@@ -1129,7 +1129,7 @@
+ .end method
+ 
+ .method public onCreateInputConnection(Landroid/view/inputmethod/EditorInfo;)Landroid/view/inputmethod/InputConnection;
+-    .registers 3
++    .registers 5
+     .param p1, "outAttrs"    # Landroid/view/inputmethod/EditorInfo;
+ 
+     .prologue
+@@ -1148,6 +1148,16 @@
+ 
+     invoke-direct {v0, p0}, Ljackpal/androidterm2/EmulatorView$4;-><init>(Ljackpal/androidterm2/EmulatorView;)V
+ 
++    # Cyano3DS: keep the IME out of fullscreen/extract mode so a landscape-only
++    # device still gets the soft keyboard (EditorInfo.IME_FLAG_NO_FULLSCREEN).
++    iget v1, p1, Landroid/view/inputmethod/EditorInfo;->imeOptions:I
++
++    const/high16 v2, 0x80000000
++
++    or-int/2addr v1, v2
++
++    iput v1, p1, Landroid/view/inputmethod/EditorInfo;->imeOptions:I
++
+     return-object v0
+ 
+     .line 289

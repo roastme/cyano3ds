@@ -1641,6 +1641,19 @@ dump() {
 mount -t proc none /proc 2>/dev/null
 mount -t sysfs none /sys 2>/dev/null
 
+# Android's /system/bin/* are old non-PIE ARM executables linked at 0x8000,
+# i.e. below this kernel's CONFIG_DEFAULT_MMAP_MIN_ADDR (64 KiB).  mmap() of
+# an address below mmap_min_addr needs CAP_SYS_RAWIO, so root can load them
+# but *every non-root process* fails to map its own first page and dies with
+# SIGSEGV right after exec.  Zygote-forked apps never exec, so only
+#   * the terminal's /system/bin/sh child      -> "Subprocess exited: 0",
+#   * `su -c ...` spawned from an app          -> Superuser never asks,
+#   * file managers that run sh/su             -> crash on open,
+# were hit.  Android's own kernels use 4096 here for exactly this reason;
+# keep the runtime value at the Android default until the defconfig default
+# (CONFIG_DEFAULT_MMAP_MIN_ADDR) is rebuilt.
+echo 4096 > /proc/sys/vm/mmap_min_addr 2>/dev/null
+
 # The top screen *is* the log for a normal boot: this script's whole stdout
 # is the fbcon console there, and the default printk level lets warnings and
 # errors through as well.  The console is silenced later, right before
@@ -2999,6 +3012,37 @@ GBCXML
 		say "--- preparing /dev (tmpfs, populated by hand) ---"
 		mount -t tmpfs none /dev 2>/dev/null || say "  tmpfs mount on /dev FAILED"
 		mkdir -p /dev/pts /dev/socket /dev/graphics /dev/input /dev/block 2>/dev/null
+		# Mount devpts before Android's init does: this 2.6.35 kernel takes the
+		# slave uid/gid/mode from the MOUNT options (no per-opener grantpt), so
+		# 0620/gid=5 would leave pty slaves unopenable by app uids.  This is a
+		# single-user port; make slaves and ptmx world readable/writable so
+		# AndroidTerm can open both.  Android's init does NOT get EBUSY here:
+		# it stacks a second devpts mount with mode=600,ptmxmode=000 on top of
+		# ours.  This watcher re-applies our options to whichever mount is on
+		# top (that is what /dev/pts resolves to) and only reports success once
+		# /dev/pts/ptmx is really 0666 on a stack of >= 2 mounts, so it also
+		# heals the case where our own mount failed or the order flipped.
+		mount -t devpts devpts /dev/pts -o mode=0666,ptmxmode=0666 || true
+		chmod 0666 /dev/pts/ptmx 2>/dev/null
+		(
+			n=0
+			while [ "$n" -lt 180 ]; do
+				c=$(grep -c 'devpts /dev/pts devpts' /proc/mounts 2>/dev/null)
+				c=${c:-0}
+				m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				if [ "$m" != "666" ]; then
+					mount -o remount,mode=0666,ptmxmode=0666 devpts /dev/pts 2>/dev/null
+					chmod 0666 /dev/pts/ptmx 2>/dev/null
+					m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				fi
+				if [ "$m" = "666" ] && [ "$c" -ge 2 ]; then
+					say "devpts: $c mounts on /dev/pts, top one mode=666,ptmxmode=666"
+					break
+				fi
+				n=$((n+1))
+				sleep 1
+			done
+		) &
 		# the static "mem" devices: they announce no uevent, so nothing else
 		# would create them
 		mknod /dev/null    c 1 3  2>/dev/null
