@@ -208,6 +208,11 @@ FIRST BOOT
     about to show.  A card file CYANO3DS/BOOT-OK.txt is written then.
   * The dexopt result is now cached on the card (android/dalvik.tar), so
     later boots skip it and are much faster.
+  * On a card installed with the ext4 partition, /data survives reboots and
+    the boot re-dexopt is skipped once installd carries the dexopt-root
+    patch: Android then optimizes only the apps that changed.  To force the
+    old full pass (for example when chasing a boot problem), create an empty
+    file CYANO3DS/predexopt on the card.
 
 The boot log is written to CYANO3DS/ on this card (init.log, kmsg.log,
 android-log.txt, late-diag.txt, ...).

@@ -11,6 +11,11 @@
 # The 3DS device hooks (AOSP-style product + 3DS graphics/HAL choices).
 $(call inherit-product, device/nintendo/nintendo3ds/device_nintendo3ds.mk)
 
+# Marks installd's dexopt-child-keeps-root patch (fix-cm7-installd-dexopt-root.py)
+# as present, so the boot init may skip its root pre-dexopt on ext4 /data.
+PRODUCT_COPY_FILES += \
+    device/nintendo/nintendo3ds/cyano3ds-installd-dexopt-root:system/etc/cyano3ds-installd-dexopt-root
+
 # Common CyanogenMod extras: ADWLauncher, CMParts, theme engine, etc.
 $(call inherit-product, vendor/cyanogen/products/common_full.mk)
 

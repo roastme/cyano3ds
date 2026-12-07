@@ -2822,6 +2822,29 @@ SD
 				say "dalvik.tar restore FAILED; pre-dexopt will rebuild"
 			fi
 		fi
+		# ---- boot pre-dexopt decision ------------------------------------
+		# The pass below (root VMs running /system/bin/dexopt) is a workaround
+		# for installd's non-root dexopt SIGSEGV.  fix-installd.sh patches that
+		# child to stay root and writes /system/etc/cyano3ds-installd-dexopt-root
+		# into the image; a from-source CM7 gets the same file from the device
+		# tree.  With the patch and a persistent ext4 /data, PackageManager can
+		# dexopt only the apps that changed, through installd, so the boot no
+		# longer has to re-dexopt the whole system after a card APK swap (the
+		# ~20-35 min pass in work/2026-12-07e).  Keep the pass when /data is
+		# tmpfs (its dalvik.tar cache depends on it) and on images without the
+		# marker.  Card flags:
+		#   CYANO3DS/nopredexopt   force the skip (bring-up only)
+		#   CYANO3DS/predexopt     force the pass
+		PRE_DEXOPT=1
+		if [ "$EXT4" = 1 ] && \
+		   [ -f /system/etc/cyano3ds-installd-dexopt-root ]; then
+			PRE_DEXOPT=0
+		fi
+		[ -f /mnt/sd/CYANO3DS/nopredexopt ] && PRE_DEXOPT=0
+		[ -f /mnt/sd/CYANO3DS/predexopt ] && PRE_DEXOPT=1
+		if [ "$PRE_DEXOPT" = 0 ]; then
+			say "pre-dexopt skipped (ext4 /data + patched installd: PackageManager dexopts what changed)"
+		fi
 		# On ext4 /data/dalvik-cache survives across boots, but /system does not
 		# necessarily: the installer can replace system.img and re-copy /system
 		# while leaving /data (and its odex files) untouched.  A stale-but-valid
@@ -2839,63 +2862,71 @@ SD
 		# the boot loop below).  So also pin the card image itself (size+mtime
 		# change whenever the user drops a new android/system.img) and the
 		# build config, which is hashed by content.
-		SYSTEM_ODEX_SIG=/data/dalvik-cache/.system-odex.sig
-		SYSTEM_ODEX_SIG_NEW=/tmp/system-odex.sig
-		{
-			echo "image $(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)"
-			[ -f /system/build.prop ] && busybox md5sum /system/build.prop
-			# -s: /system/app is a tmpfs that holds empty placeholders which are
-			# then bind-mounted over from the ext4 tree or the card.  A failed
-			# bind leaves a 0-byte file whose mtime is this boot's clock, which
-			# would make the signature differ on every boot and re-dexopt the
-			# whole system each time.  Such files never have an odex anyway.
-			for f in /system/framework/*.jar /system/app/*.apk; do
-				[ -s "$f" ] || continue
-				echo "$(basename "$f") $(stat -c '%s %Y' "$f" 2>/dev/null)"
+		# The manual invalidation below exists only because the pre-dexopt
+		# loop trusts a cache's magic byte and would reuse a stale odex.  With
+		# the pass skipped (PRE_DEXOPT=0) the framework's own dependency
+		# check invalidates the cache and installd re-dexopts it as root, so
+		# the signatures are not needed - and must not run, or every card APK
+		# swap would drop all 73 framework/system odexes again.
+		if [ "$PRE_DEXOPT" = 1 ]; then
+			SYSTEM_ODEX_SIG=/data/dalvik-cache/.system-odex.sig
+			SYSTEM_ODEX_SIG_NEW=/tmp/system-odex.sig
+			{
+				echo "image $(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)"
+				[ -f /system/build.prop ] && busybox md5sum /system/build.prop
+				# -s: /system/app is a tmpfs that holds empty placeholders which are
+				# then bind-mounted over from the ext4 tree or the card.  A failed
+				# bind leaves a 0-byte file whose mtime is this boot's clock, which
+				# would make the signature differ on every boot and re-dexopt the
+				# whole system each time.  Such files never have an odex anyway.
+				for f in /system/framework/*.jar /system/app/*.apk; do
+					[ -s "$f" ] || continue
+					echo "$(basename "$f") $(stat -c '%s %Y' "$f" 2>/dev/null)"
+				done
+			} > "$SYSTEM_ODEX_SIG_NEW" 2>/dev/null
+			if [ -s "$SYSTEM_ODEX_SIG_NEW" ] && \
+			   [ "$(cat "$SYSTEM_ODEX_SIG_NEW")" != "$(cat "$SYSTEM_ODEX_SIG" 2>/dev/null)" ]; then
+				n=0
+				for c in /data/dalvik-cache/system@app@*@classes.dex \
+					  /data/dalvik-cache/system@framework@*@classes.dex; do
+					[ -f "$c" ] || continue
+					rm -f "$c" 2>/dev/null
+					n=$((n+1))
+				done
+				cp -f "$SYSTEM_ODEX_SIG_NEW" "$SYSTEM_ODEX_SIG" 2>/dev/null
+				DALVIK_DIRTY=1
+				say "  /system jars/apps changed -> dropped $n stale odex cache(s) for re-dexopt"
+			fi
+			# The card APKs override the baked-in ones, so a restored odex for such
+			# an app can belong to a *different* APK version.  The pre-dexopt only
+			# checks the cache's magic byte, so a stale-but-valid odex is skipped and
+			# the framework then asks installd to re-dexopt - which SIGSEGVs on this
+			# port (status=0x000b) and the app cannot load (Angry Birds: 1.5.3 card
+			# APK vs 2.1.1 baked, ClassNotFoundException).  Keep a signature of the
+			# card APK set in the cache dir; when it changes drop those odex files so
+			# the root pre-dexopt rebuilds them (and the tar is re-saved).
+			CARD_SIG_FILE=/data/dalvik-cache/.card-apps.sig
+			CARD_SIG_NEW=/tmp/card-apps.sig
+			: > "$CARD_SIG_NEW" 2>/dev/null
+			for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
+				[ -f "$apk" ] || continue
+				echo "$(basename "$apk") $(stat -c %s "$apk" 2>/dev/null) $(stat -c %Y "$apk" 2>/dev/null)" >> "$CARD_SIG_NEW"
 			done
-		} > "$SYSTEM_ODEX_SIG_NEW" 2>/dev/null
-		if [ -s "$SYSTEM_ODEX_SIG_NEW" ] && \
-		   [ "$(cat "$SYSTEM_ODEX_SIG_NEW")" != "$(cat "$SYSTEM_ODEX_SIG" 2>/dev/null)" ]; then
-			n=0
-			for c in /data/dalvik-cache/system@app@*@classes.dex \
-				  /data/dalvik-cache/system@framework@*@classes.dex; do
-				[ -f "$c" ] || continue
-				rm -f "$c" 2>/dev/null
-				n=$((n+1))
-			done
-			cp -f "$SYSTEM_ODEX_SIG_NEW" "$SYSTEM_ODEX_SIG" 2>/dev/null
-			DALVIK_DIRTY=1
-			say "  /system jars/apps changed -> dropped $n stale odex cache(s) for re-dexopt"
-		fi
-		# The card APKs override the baked-in ones, so a restored odex for such
-		# an app can belong to a *different* APK version.  The pre-dexopt only
-		# checks the cache's magic byte, so a stale-but-valid odex is skipped and
-		# the framework then asks installd to re-dexopt - which SIGSEGVs on this
-		# port (status=0x000b) and the app cannot load (Angry Birds: 1.5.3 card
-		# APK vs 2.1.1 baked, ClassNotFoundException).  Keep a signature of the
-		# card APK set in the cache dir; when it changes drop those odex files so
-		# the root pre-dexopt rebuilds them (and the tar is re-saved).
-		CARD_SIG_FILE=/data/dalvik-cache/.card-apps.sig
-		CARD_SIG_NEW=/tmp/card-apps.sig
-		: > "$CARD_SIG_NEW" 2>/dev/null
-		for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
-			[ -f "$apk" ] || continue
-			echo "$(basename "$apk") $(stat -c %s "$apk" 2>/dev/null) $(stat -c %Y "$apk" 2>/dev/null)" >> "$CARD_SIG_NEW"
-		done
-		if [ -s "$CARD_SIG_NEW" ] && \
-		   [ "$(cat "$CARD_SIG_NEW")" != "$(cat "$CARD_SIG_FILE" 2>/dev/null)" ]; then
-			n=0
-			while read -r bn _rest; do
-				# normalize like install_card_apps: the dalvik-cache key uses
-				# the installed name (extension forced to lower-case .apk),
-				# not the card's original case (GLTEST.APK -> GLTEST.apk)
-				obn=${bn}; obn=${obn%.*}.apk
-				rm -f "/data/dalvik-cache/system@app@$obn@classes.dex" 2>/dev/null
-				n=$((n+1))
-			done < "$CARD_SIG_NEW"
-			cp -f "$CARD_SIG_NEW" "$CARD_SIG_FILE" 2>/dev/null
-			DALVIK_DIRTY=1
-			say "  card APK set changed -> dropped $n card odex cache(s) for re-dexopt"
+			if [ -s "$CARD_SIG_NEW" ] && \
+			   [ "$(cat "$CARD_SIG_NEW")" != "$(cat "$CARD_SIG_FILE" 2>/dev/null)" ]; then
+				n=0
+				while read -r bn _rest; do
+					# normalize like install_card_apps: the dalvik-cache key uses
+					# the installed name (extension forced to lower-case .apk),
+					# not the card's original case (GLTEST.APK -> GLTEST.apk)
+					obn=${bn}; obn=${obn%.*}.apk
+					rm -f "/data/dalvik-cache/system@app@$obn@classes.dex" 2>/dev/null
+					n=$((n+1))
+				done < "$CARD_SIG_NEW"
+				cp -f "$CARD_SIG_NEW" "$CARD_SIG_FILE" 2>/dev/null
+				DALVIK_DIRTY=1
+				say "  card APK set changed -> dropped $n card odex cache(s) for re-dexopt"
+			fi
 		fi
 		# AMS's prepareTraceFile(false) does not create this directory, and
 		# Android's init.rc has no `mkdir /data/anr` either - so create it here,
@@ -3586,7 +3617,11 @@ GBCXML
 		# boot-classpath jars were optimized by the VM's --dex path and are
 		# fine, so do the --zip optimization here, as root, writing exactly
 		# the cache files system_server expects.
-		if [ -x /system/bin/dexopt ] && [ -d /data/dalvik-cache ]; then
+		#
+		# PRE_DEXOPT=0 (ext4 /data + patched installd, set above) skips this
+		# and lets PackageManager dexopt changed apps through installd.
+		if [ "$PRE_DEXOPT" = 1 ] && \
+		   [ -x /system/bin/dexopt ] && [ -d /data/dalvik-cache ]; then
 			say ""
 			say "=== pre-dexopt of /system/framework + /system/app (as root) ==="
 			export BOOTCLASSPATH=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar

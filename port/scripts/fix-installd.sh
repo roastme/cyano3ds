@@ -20,6 +20,12 @@
 # stays root.  Everything else is unchanged.  Using 0 instead of skipping the
 # calls keeps the existing error branches (and their log lines) intact.
 #
+# When the patch is in place the script also writes
+# /system/etc/cyano3ds-installd-dexopt-root.  With that marker and a
+# persistent ext4 /data the boot init skips its root pre-dexopt and lets
+# PackageManager/installd optimize only the apps that changed (see
+# mkinitramfs.sh).  A from-source CM7 gets the marker from the device tree.
+#
 # Usage: fix-installd.sh <image> [<image> ...]
 #   <image> may be a /system image (installd at /bin/installd) or an ext4
 #   image with the full layout (at /system/bin/installd), e.g. the ext4
@@ -59,6 +65,20 @@ NEW = b"\x00\x20"                 # movs r0, #0
 SIZE = 22416
 SHA_OLD = "f2b04e22d3656fdc68c42355c9fbca7af1b95d0e56b4479f42b068a56392880a"
 SHA_NEW = "909b2a7b9dfafd6f00712bffe2793195a85bbce4ed23812dfa9e82e5b40312a1"
+
+# Written into the image once the patch is in place.  The boot init skips its
+# root pre-dexopt (on ext4 /data) when this file exists, and lets
+# PackageManager/installd dexopt only what changed.  The same file is shipped
+# by the CM7 device tree for a from-source build.
+MARKER = "/etc/cyano3ds-installd-dexopt-root"
+MARKER_TEXT = (b"installd dexopt child runs as root (fix-installd.sh)\n"
+               b"ext4 /data boots may skip the init root pre-dexopt\n")
+
+
+def marker_path(installd_path):
+    # A bare /system image has /bin/installd and /etc; an ext4 partition
+    # with the full layout has /system/bin/installd and /system/etc.
+    return ("/system" if installd_path.startswith("/system/") else "") + MARKER
 
 
 def run(*args):
@@ -115,6 +135,22 @@ def identify(data):
     raise RuntimeError("unrecognised installd (sha256 %s); refusing" % sha)
 
 
+def marker_present(image, marker):
+    try:
+        out = run("debugfs", image, "-R", "stat %s" % marker)
+    except subprocess.CalledProcessError:
+        return False
+    return b"Inode:" in out
+
+
+def write_marker(image, src, marker):
+    src.write_bytes(MARKER_TEXT)
+    debugfs(image, "write %s %s" % (src, marker), write=True)
+    debugfs(image, "sif %s mode 0100644" % marker,
+            "sif %s uid 0" % marker, "sif %s gid 0" % marker,
+            write=True)
+
+
 failed = 0
 for index, image in enumerate(IMAGES):
     try:
@@ -151,6 +187,20 @@ for index, image in enumerate(IMAGES):
         if (mode2 & 0o7777) != 0o775 or uid2 != 1001 or gid2 != 1001:
             raise RuntimeError("verification failed: bad metadata "
                                "(%04o %d:%d)" % (mode2 & 0o7777, uid2, gid2))
+
+        # The binary is patched at this point (either above or already was).
+        # Leave the boot init a marker so an ext4 /data boot can skip the
+        # whole-system pre-dexopt.  Missing /etc or a read-only image only
+        # costs the old (slow) path, so it is not fatal.
+        marker = marker_path(path)
+        if not marker_present(image, marker):
+            try:
+                write_marker(image, TMP / ("marker.%d" % index), marker)
+                print("fix-installd: %s: wrote %s" % (image, marker),
+                      flush=True)
+            except Exception as exc:
+                print("fix-installd: %s: WARNING: could not write %s: %s" %
+                      (image, marker, exc), file=sys.stderr, flush=True)
 
         if need_patch and need_meta:
             what = "patched dexopt child to uid 0 (and repaired metadata)"

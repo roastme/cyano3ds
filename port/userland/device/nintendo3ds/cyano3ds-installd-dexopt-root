@@ -1,0 +1,2 @@
+installd dexopt child runs as root (fix-cm7-installd-dexopt-root.py)
+ext4 /data boots may skip the init root pre-dexopt
