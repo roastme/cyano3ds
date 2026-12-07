@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  InstallTest - fires Android's package installer UI at a target APK.
+
+  The target APK is deliberately NOT in /CYANO3DS: init bind-mounts every
+  /CYANO3DS/*.apk into /system/app, which would install it at boot and bypass
+  the code path this app exists to test.  Put it in /sdcard/apks/ (or
+  /sdcard/apks/hello.apk) instead.
+
+  Built with the sysTest no-aapt pipeline: javac against compile-only stubs,
+  d8 -> classes.dex, hand-built binary AXML, zip, SHA-1 v1 signature without
+  CMS attributes (Gingerbread's verifier rejects JDK 21's SignerInfo).
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.cyano3ds.installtest"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="8" android:targetSdkVersion="10" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+
+    <application android:label="InstallTest" android:debuggable="true">
+        <activity android:name=".InstallTest"
+            android:label="InstallTest"
+            android:screenOrientation="landscape"
+            android:configChanges="keyboardHidden|orientation"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

@@ -70,6 +70,12 @@ python3 "$REPO/port/scripts/fix-cm7-wifi.py" "$CM7_DIR"
 # WifiStateTracker power-cycle Wi-Fi in an on/off loop).
 python3 "$REPO/port/scripts/fix-cm7-wpa-wext.py" "$CM7_DIR"
 
+# installd's dexopt child must keep root: a non-root dexopt SIGSEGVs on this
+# port (status 0x000b), so installing an APK from inside Android failed even
+# though the boot init's root pre-dexopt worked.  An already-built image is
+# patched by fix-installd.sh (see mksd.sh); this is the source counterpart.
+python3 "$REPO/port/scripts/fix-cm7-installd-dexopt-root.py" "$CM7_DIR"
+
 say "4/4  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"
 if [ -f "$VS" ] && ! grep -q "cyanogen_nintendo3ds" "$VS"; then

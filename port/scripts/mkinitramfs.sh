@@ -2502,6 +2502,29 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		else
 			say "animation scale: no settings.db yet (first boot); set on the next boot"
 		fi
+		# "Unknown sources".  Android's built-in default is false
+		# (SettingsProvider/res/values/defaults.xml), and PackageInstaller
+		# then answers every ACTION_VIEW on an APK with
+		#
+		#     Install blocked - For security, your phone is set to block
+		#     installation of applications not obtained from Android Market.
+		#
+		# A handheld with no Market cannot install anything that way, and
+		# there is no reason to keep the restriction here.  This is the
+		# secure-table counterpart of the two settings above; the
+		# Settings > Applications switch still turns it off.  Same
+		# first-boot caveat: the row is written once settings.db exists.
+		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
+			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				"INSERT OR REPLACE INTO secure (name, value) VALUES ('install_non_market_apps', '1');" \
+				2>>"$LOGDIR/init.log"; then
+				say "install_non_market_apps=1 in settings.db"
+			else
+				say "install_non_market_apps: sqlite3 FAILED"
+			fi
+		else
+			say "install_non_market_apps: no settings.db yet (first boot); set on the next boot"
+		fi
 		# N3DS_CM7_DHCP_DIR: dhcpcd writes its pid file to
 		# /data/misc/dhcp/dhcpcd-wlan0.pid and its lease next to it, and it
 		# *exits* when that directory is missing:
@@ -3392,8 +3415,8 @@ GBCXML
 				while [ $i -lt 60 ]; do
 					if [ -f "$SDB" ] && [ -x /system/xbin/sqlite3 ] && \
 					   /system/xbin/sqlite3 "$SDB" \
-						"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$STO'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_on', '0'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_off', '0');" 2>/dev/null; then
-						echo "screen_off_timeout=$STO written to the running settings.db at $(date +%T)"
+						"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$STO'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_on', '0'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_off', '0'); INSERT OR REPLACE INTO secure (name, value) VALUES ('install_non_market_apps', '1');" 2>/dev/null; then
+						echo "screen_off_timeout=$STO + install_non_market_apps=1 written to the running settings.db at $(date +%T)"
 						break
 					fi
 					i=$((i+1))

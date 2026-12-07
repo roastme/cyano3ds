@@ -1,0 +1,170 @@
+#!/bin/bash
+# fix-installd.sh - make installd's dexopt child run as root
+#
+# Why: on this port a dexopt launched as a non-root uid dies with SIGSEGV
+# (installd logs "status=0x000b"; see work/2026-11-14d).  The boot init
+# works around it by pre-dexopting /system as root, but every real install
+# still goes through installd's fork -> setgid(uid)/setuid(uid) -> dexopt and
+# fails.  That makes installing an APK from inside Android impossible.
+#
+# The compiled installd used by the CM7 image is identified by size, SHA-256
+# and the two instruction sites.  In the dexopt child branch:
+#
+#     a9f2: ldr r0, [sp, #8]     ; uid
+#     a9f4: blx setgid
+#     ...
+#     aa0e: ldr r0, [sp, #8]     ; uid
+#     aa10: blx setuid
+#
+# Both loads become `movs r0, #0`, so the child calls setgid(0)/setuid(0) and
+# stays root.  Everything else is unchanged.  Using 0 instead of skipping the
+# calls keeps the existing error branches (and their log lines) intact.
+#
+# Usage: fix-installd.sh <image> [<image> ...]
+#   <image> may be a /system image (installd at /bin/installd) or an ext4
+#   image with the full layout (at /system/bin/installd), e.g. the ext4
+#   partition of a 0.3.0 card.
+#
+# Running it twice is harmless.  Unknown binaries are refused.
+
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+SCRATCH="${FIX_INSTALLD_SCRATCH:-$REPO/../work/tmp}"
+if [ "$#" -lt 1 ]; then
+	echo "usage: $(basename "$0") <image> [<image> ...]" >&2
+	exit 2
+fi
+mkdir -p "$SCRATCH"
+TMP="$(mktemp -d "$SCRATCH/fix-installd.XXXXXX")"
+trap 'rm -rf "$TMP"' EXIT
+
+python3 - "$TMP" "$@" <<'PY'
+import hashlib
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+TMP = Path(sys.argv[1])
+IMAGES = sys.argv[2:]
+
+# The two `ldr r0, [sp, #8]` loads before setgid/setuid in the dexopt child.
+SITES = (0xA9F2, 0xAA0E)          # virtual addresses (.text at 0x9020/file 0x1020)
+VADDR_BIAS = 0x8000               # file offset = vaddr - 0x8000
+OLD = b"\x02\x98"
+NEW = b"\x00\x20"                 # movs r0, #0
+
+SIZE = 22416
+SHA_OLD = "f2b04e22d3656fdc68c42355c9fbca7af1b95d0e56b4479f42b068a56392880a"
+SHA_NEW = "909b2a7b9dfafd6f00712bffe2793195a85bbce4ed23812dfa9e82e5b40312a1"
+
+
+def run(*args):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE).stdout
+
+
+def debugfs(image, *cmds, write=False):
+    for cmd in cmds:
+        run("debugfs", *(["-w"] if write else []), image, "-R", cmd)
+
+
+def find_path(image):
+    for path in ("/bin/installd", "/system/bin/installd"):
+        try:
+            out = run("debugfs", image, "-R", "stat %s" % path)
+        except subprocess.CalledProcessError:
+            continue
+        if b"Inode:" in out:
+            return path
+    raise RuntimeError("no /bin/installd or /system/bin/installd")
+
+
+def dump(image, path, dest):
+    debugfs(image, "dump %s %s" % (path, dest))
+    if not os.path.isfile(dest):
+        raise RuntimeError("debugfs did not dump %s" % path)
+
+
+def stat(image, path):
+    text = run("debugfs", image, "-R", "stat %s" % path).decode("utf-8", "replace")
+    def field(name, base=10):
+        m = re.search(r"%s:\s+(\d+)" % name, text)
+        if not m:
+            raise RuntimeError("cannot read %s of %s from debugfs" % (name, path))
+        return int(m.group(1), base)
+    return field("Mode", 8), field("User"), field("Group")
+
+
+def identify(data):
+    if len(data) != SIZE:
+        raise RuntimeError("unexpected size %d (want %d); refusing" %
+                           (len(data), SIZE))
+    sha = hashlib.sha256(data).hexdigest()
+    if sha == SHA_OLD:
+        for va in SITES:
+            off = va - VADDR_BIAS
+            if data[off:off + 2] != OLD:
+                raise RuntimeError("instruction at %#x is %r, expected %r" %
+                                   (va, data[off:off + 2], OLD))
+        return True
+    if sha == SHA_NEW:
+        return False
+    raise RuntimeError("unrecognised installd (sha256 %s); refusing" % sha)
+
+
+failed = 0
+for index, image in enumerate(IMAGES):
+    try:
+        if not os.path.isfile(image):
+            raise RuntimeError("no such image")
+        path = find_path(image)
+        src = TMP / ("installd.%d" % index)
+        dump(image, path, src)
+        data = bytearray(src.read_bytes())
+        need_patch = identify(data)
+        mode, uid, gid = stat(image, path)
+        need_meta = (mode & 0o7777) != 0o775 or uid != 1001 or gid != 1001
+
+        if need_patch:
+            for va in SITES:
+                off = va - VADDR_BIAS
+                data[off:off + 2] = NEW
+            patched = TMP / ("installd.%d.new" % index)
+            patched.write_bytes(data)
+            # debugfs write creates a fresh inode; restore the original
+            # ownership/mode afterwards (the CM7 image uses 0775 1001:1001).
+            debugfs(image, "rm %s" % path, "write %s %s" % (patched, path),
+                    write=True)
+        if need_patch or need_meta:
+            debugfs(image, "sif %s mode 0100775" % path,
+                    "sif %s uid 1001" % path, "sif %s gid 1001" % path,
+                    write=True)
+
+        check = TMP / ("installd.%d.check" % index)
+        dump(image, path, check)
+        if check.read_bytes() != bytes(data):
+            raise RuntimeError("verification failed: bytes differ")
+        mode2, uid2, gid2 = stat(image, path)
+        if (mode2 & 0o7777) != 0o775 or uid2 != 1001 or gid2 != 1001:
+            raise RuntimeError("verification failed: bad metadata "
+                               "(%04o %d:%d)" % (mode2 & 0o7777, uid2, gid2))
+
+        if need_patch and need_meta:
+            what = "patched dexopt child to uid 0 (and repaired metadata)"
+        elif need_patch:
+            what = "patched dexopt child to uid 0"
+        elif need_meta:
+            what = "metadata only (already patched)"
+        else:
+            what = "already patched"
+        print("fix-installd: %s: %s [%s]" % (image, what, path), flush=True)
+    except Exception as exc:
+        failed += 1
+        print("fix-installd: %s: FAILED: %s" % (image, exc),
+              file=sys.stderr, flush=True)
+
+sys.exit(1 if failed else 0)
+PY

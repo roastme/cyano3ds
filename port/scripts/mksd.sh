@@ -133,6 +133,18 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 	# itself), so cards, release bundles and the installer all carry it.
 	[ -f "$IMG_DIR/system.img" ] && \
 		bash "$REPO/port/scripts/fix-su.sh" "$IMG_DIR/system.img"
+	# installd's dexopt child must run as root: a non-root dexopt dies with
+	# SIGSEGV on this port (installd logs status=0x000b), which makes every
+	# "install an APK from inside Android" fail.  The source build gets the
+	# same change from fix-cm7-installd-dexopt-root.py; this patches an image
+	# that was built before that.  Not fatal: an unrecognised installd only
+	# means in-Android installs stay broken, and the card is still usable.
+	if [ -f "$IMG_DIR/system.img" ]; then
+		bash "$REPO/port/scripts/fix-installd.sh" "$IMG_DIR/system.img" || {
+			echo "    WARNING: could not patch installd; installing APKs from" >&2
+			echo "             inside Android will fail (dexopt SIGSEGV)." >&2
+		}
+	fi
 	for img in system data; do
 		src="$IMG_DIR/$img.img"
 		if [ -f "$src" ]; then
