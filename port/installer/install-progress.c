@@ -22,12 +22,13 @@
  *                                               (for `cp -a`, which cannot
  *                                               count what it has copied)
  *
- * `write` is the important one: the shipped ext4 image is 2 GiB but only
- * ~8 MiB of it is not zero (mkfs writes group 0; every other block group is
- * EXT4_BG_*_UNINIT, so ext4 regenerates the bitmaps instead of reading them).
- * Writing the zeros costs 20+ minutes of SD card on the 3DS; seeking past
- * them costs nothing.  e2fsck and the kernel both accept the result - set
- * CYANO3DS/install-full-write on the card to write every byte anyway.
+ * `write` is the important one: the shipped ext4 image (512 MiB CM7,
+ * 384 MiB CM6) is almost entirely zero (mkfs writes group 0; every other
+ * block group is EXT4_BG_*_UNINIT, so ext4 regenerates the bitmaps instead of
+ * reading them).  Writing the zeros costs minutes of SD card on the 3DS;
+ * seeking past them costs nothing.  e2fsck and the kernel both accept the
+ * result - set CYANO3DS/install-full-write on the card to write every byte
+ * anyway.
  */
 
 #define _GNU_SOURCE

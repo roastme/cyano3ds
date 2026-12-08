@@ -59,7 +59,7 @@ case "$ANDROID_FLAVOR" in
 		LOADER_HINT="run build-loader.sh"
 		BUILD="$SRC/firm_linux_loader-installer"
 		INSTALL_FIRM="$OUT/Cyano3DS-Install.firm"
-		EXT4_MIB="${EXT4_MIB:-2048}"
+		EXT4_MIB="${EXT4_MIB:-512}"
 		;;
 esac
 

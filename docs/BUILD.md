@@ -237,7 +237,7 @@ bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 
 This builds a separate FIRM payload plus a small initramfs that partitions the
 card on the 3DS itself: FAT32 stays first, an ext4 partition is appended
-(2 GiB CM7 default, 384 MiB CM6 default, `EXT4_MIB` overrides),
+(512 MiB CM7 default, 384 MiB CM6 default, `EXT4_MIB` overrides),
 `android/system.img` is copied into its `/system`, and `/data` becomes
 persistent.  The normal `Cyano3DS.firm` and `linux/initramfs.cpio.gz` are not
 needed to boot the installer; it loads `installer/initramfs.cpio.gz`.  See

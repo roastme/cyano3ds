@@ -83,7 +83,7 @@ FAT32 partition, next to the normal FIRM and `linux/`.  Then boot the
 installer FIRM **once** (fastboot3DS: *Boot from file…*).  It:
 
 1. shrinks the FAT32 partition in place and adds an ext4 partition after it
-   (2 GiB on CM7, 384 MiB on CM6; `EXT4_MIB=<MiB>` overrides; no file is
+   (512 MiB on CM7, 384 MiB on CM6; `EXT4_MIB=<MiB>` overrides; no file is
    moved, and it refuses if a file would be cut off);
 2. writes the ext4 filesystem and copies `android/system.img` into `/system`;
 3. creates `/data`, then installs the normal initramfs as
@@ -96,8 +96,8 @@ settings.  The FAT partition is still Android's external storage
 (`/mnt/sdcard`), so the Camera, Gallery and Music apps behave as before.
 
 Timing: the installer decompresses the whole ext4 image straight onto the new
-partition, which is the slow part (tens of minutes for 2 GiB; CM6's 384 MiB
-image is several times faster).  The top screen shows `writing ext4 image`.
+partition, which is the slow part (a minute or two for CM7's 512 MiB; CM6's
+384 MiB image is similar).  The top screen shows `writing ext4 image`.
 The *first* Android boot afterwards re-optimises the system apps into the empty
 `/data/dalvik-cache` and is slow as well; from the second boot on the odex
 cache and all settings are read from the card, so the boot is much shorter
@@ -105,16 +105,18 @@ and nothing is re-run.
 
 The installer is re-runnable.  It keeps an existing `/data` and refreshes
 `/system`; it never moves FAT file data.  It needs roughly the ext4 size plus
-512 MiB of free card space (2.6 GiB for the CM7 default, ~0.9 GiB for CM6)
+512 MiB of free card space (~1.1 GiB for the CM7 default, ~0.9 GiB for CM6)
 and leaves at least 512 MiB free in FAT.  If it cannot satisfy that, it
 changes nothing and writes the reason to `CYANO3DS/install.log`.
 If it stops after writing the partition table but before creating
 `/dev/vda2`, reboot and run it again: the second run skips the partitioning
 step.
 
-**APKs are still installed the same way** (drop them in `CYANO3DS/` and
-reboot).  The ext4 partition is internal `/data`, not external storage, so it
-does not make Android's file-manager "install APK" path work by itself.
+**Installing APKs.**  The image ships a patched `installd` whose dexopt child
+keeps root, so an APK opened in the file manager or PackageInstaller installs
+normally.  On an ext4 card the app and its odex survive reboots; without the
+installer, `/data` is the tmpfs snapshot.  Dropping APKs in `CYANO3DS/` and
+rebooting still works.
 
 ## 3. Boot it
 

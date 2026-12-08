@@ -29,7 +29,7 @@ PART2=""
 WHOLE=""
 # Partition/filesystem size, substituted by build-installer.sh.  It must match
 # installer/ext4.img.gz (both come from the same EXT4_MIB).  384 MiB is the
-# CM6 default, 2048 MiB the CM7 one.
+# CM6 default, 512 MiB the CM7 one.
 EXT4_MIB=@@EXT4_MIB@@
 EXT4_SECTORS=$((EXT4_MIB * 2048))     # MiB / 512
 IMG_BYTES=$((EXT4_MIB * 1048576))
