@@ -31,7 +31,7 @@ from fastboot3DS or Luma3DS; nothing on the NAND is written.
 | Input | resistive touchscreen (direct-touch evdev) and the full button set |
 | Sensors | accelerometer (MCU/LIS331DLH) and the New 3DS gyroscope (ITG-1010 on the XL, L3GD20H on the small New 3DS) through `sensors.nintendo3ds.so` |
 | Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono), microphone |
-| Storage | read-only `/system` image; `/data` seeded from the card at boot |
+| Storage | read-only `/system`; `/data` on an ext4 partition if the card was set up with the bundled installer, otherwise a RAM tar snapshot seeded from the card |
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
 | CPU | 804 MHz, all four cores (New 3DS) |
 | Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware |
@@ -76,6 +76,13 @@ slot → pick the payload, or *Boot from file…*).
 The full card layout, first-boot expectations and troubleshooting are in
 [docs/INSTALL.md](docs/INSTALL.md). **Make a NAND backup first** and keep a
 boot slot pointing at your normal `boot.firm`.
+
+For a **persistent `/data`** (installed apps and settings survive a power cut),
+copy the release's `installer/` directory and its installer FIRM to the card
+root as well and boot that FIRM once; it shrinks the FAT32 partition in place,
+adds a 512 MiB (CM7) / 384 MiB (CM6) ext4 partition and installs `/system`
+there.  Afterwards boot `Cyano3DS.firm` as usual.  See
+[docs/INSTALL.md](docs/INSTALL.md#optional-a-real-ext4-partition-for-data).
 
 ## Building
 
