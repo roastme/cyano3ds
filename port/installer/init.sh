@@ -5,7 +5,7 @@
 # port/scripts/build-installer.sh).  It runs from the 3DS before Android:
 #
 #   1. find the FAT32 partition that carries installer/ext4.img.gz;
-#   2. shrink that FAT32 partition and append a 2 GiB Linux (0x83) partition
+#   2. shrink that FAT32 partition and append a Linux (0x83) partition
 #      with ctr-part, without moving any file (FAT stays first, so the 3DS and
 #      fastboot3DS keep seeing it);
 #   3. write the empty ext4 image to the new partition;
@@ -27,8 +27,12 @@ LOG=""
 SDDEV=""
 PART2=""
 WHOLE=""
-EXT4_SECTORS=4194304          # 2 GiB / 512
-IMG_BYTES=2147483648            # 2048 MiB: the size ext4.img.gz expands to
+# Partition/filesystem size, substituted by build-installer.sh.  It must match
+# installer/ext4.img.gz (both come from the same EXT4_MIB).  384 MiB is the
+# CM6 default, 2048 MiB the CM7 one.
+EXT4_MIB=@@EXT4_MIB@@
+EXT4_SECTORS=$((EXT4_MIB * 2048))     # MiB / 512
+IMG_BYTES=$((EXT4_MIB * 1048576))
 
 say()
 {
@@ -142,9 +146,9 @@ esac
 if [ -b "$PART2" ]; then
 	step "ext4 partition $PART2 already exists; keeping it"
 else
-	step "partitioning $WHOLE: FAT32 first, then a 2 GiB ext4 partition"
+	step "partitioning $WHOLE: FAT32 first, then a ${EXT4_MIB} MiB ext4 partition"
 	unmount_sd
-	/bin/ctr-part -e 2048 -m 512 "$WHOLE"
+	/bin/ctr-part -e "$EXT4_MIB" -m 512 "$WHOLE"
 	RC=$?
 	if [ "$RC" -ne 0 ]; then
 		mount_sd
@@ -192,7 +196,7 @@ if [ -z "$SECTORS" ]; then
 	SECTORS=$(blockdev --getsz "$PART2" 2>/dev/null)
 fi
 if [ -n "$SECTORS" ] && [ "$SECTORS" -lt "$EXT4_SECTORS" ]; then
-	die "$PART2 is smaller than 2 GiB ($SECTORS sectors); refusing to overwrite it"
+	die "$PART2 is smaller than ${EXT4_MIB} MiB ($SECTORS sectors); refusing to overwrite it"
 fi
 
 # --------------------------------------------------------------------------
@@ -209,23 +213,24 @@ if mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
 fi
 
 if [ "$NEED_IMAGE" = 1 ]; then
-	# Decompress straight into the partition: one pass over the 2 GiB image
+	# Decompress straight into the partition: one pass over the image
 	# instead of `gzip -t` followed by `gunzip` (each pass is minutes of
 	# CPU on the 3DS).  A corrupt archive is caught by the flag file and by
 	# the mount below; a re-run always rewrites the image.
 	#
 	# install-progress seeks over the zero chunks instead of writing them:
-	# the mkfs image is 2 GiB but only ~8 MiB of it is not zero, and every
-	# block group beyond the first is EXT4_BG_*_UNINIT, so ext4 rebuilds the
-	# bitmaps itself (verified with e2fsck against a garbage-filled image).
-	# That turns a 20-30 minute write into a few seconds.  A card file
-	# CYANO3DS/install-full-write forces a byte-for-byte write.
+	# the mkfs image is mostly zero, and every block group beyond the first
+	# is EXT4_BG_*_UNINIT, so ext4 rebuilds the bitmaps itself (verified with
+	# e2fsck against a garbage-filled image).  That turns the write into a
+	# few seconds; the gzip decompression still costs one pass over the whole
+	# image, which is why the partition size matters on the 268 MHz Old 3DS.
+	# A card file CYANO3DS/install-full-write forces a byte-for-byte write.
 	FULL=""
 	[ -e /mnt/sd/CYANO3DS/install-full-write ] && FULL="-f"
 	if [ -n "$FULL" ]; then
-		step "writing the ext4 image (2048 MiB, full write)"
+		step "writing the ext4 image (${EXT4_MIB} MiB, full write)"
 	else
-		step "writing the ext4 image (2048 MiB)"
+		step "writing the ext4 image (${EXT4_MIB} MiB)"
 	fi
 	rm -f /tmp/ext4-img.bad
 	( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \

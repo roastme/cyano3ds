@@ -6,6 +6,12 @@ bootloader) and **fastboot3DS** or **Luma3DS** installed.
 Android runs on the **bottom screen**; the top screen stays the Linux console,
 where the kernel messages appear.
 
+> **Old 3DS / CM6.** This guide describes the CM7.2 (New 3DS) card.  The
+> CyanogenMod 6 (Android 2.2) card uses the same steps with different names:
+> `Cyano3DS-CM6.firm`, `linux/nintendo3ds_ctr.dtb`, `out/cm6-installer/` and
+> `Cyano3DS-Install-CM6.firm`.  Build/stage it with `ANDROID_FLAVOR=cm6`; see
+> [CM6.md](CM6.md).
+
 > **Read this first.** Cyano3DS boots a FIRM payload from the SD card and does
 > not write to the NAND. Even so, before you start:
 >
@@ -65,14 +71,20 @@ Build the installer after the normal build:
 ```bash
 bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
 # -> out/installer/, out/Cyano3DS-Install.firm
+
+# Old 3DS / CM6:
+ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+# -> out/cm6-installer/, out/Cyano3DS-Install-CM6.firm
 ```
 
-Copy the `installer/` directory and `Cyano3DS-Install.firm` to the root of the
-SD card's FAT32 partition, next to `Cyano3DS.firm` and `linux/`.  Then boot
-`Cyano3DS-Install.firm` **once** (fastboot3DS: *Boot from file…*).  It:
+Copy the `installer/` directory (for CM6: `cm6-installer/`, renamed to
+`installer/` on the card) and the installer FIRM to the root of the SD card's
+FAT32 partition, next to the normal FIRM and `linux/`.  Then boot the
+installer FIRM **once** (fastboot3DS: *Boot from file…*).  It:
 
-1. shrinks the FAT32 partition in place and adds a 2 GiB ext4 partition after
-   it (no file is moved; it refuses if a file would be cut off);
+1. shrinks the FAT32 partition in place and adds an ext4 partition after it
+   (2 GiB on CM7, 384 MiB on CM6; `EXT4_MIB=<MiB>` overrides; no file is
+   moved, and it refuses if a file would be cut off);
 2. writes the ext4 filesystem and copies `android/system.img` into `/system`;
 3. creates `/data`, then installs the normal initramfs as
    `linux/initramfs.cpio.gz`;
@@ -83,17 +95,19 @@ power cut or a yanked card loses only unflushed writes, not the last minute of
 settings.  The FAT partition is still Android's external storage
 (`/mnt/sdcard`), so the Camera, Gallery and Music apps behave as before.
 
-Timing: the installer decompresses its 2 GiB image straight onto the new
-partition, which is the slow part (tens of minutes; the top screen shows
-`writing ext4 image`).  The *first* Android boot afterwards re-optimises the
-system apps into the empty `/data/dalvik-cache` and is slow as well; from the
-second boot on the odex cache and all settings are read from the card, so the
-boot is much shorter and nothing is re-run.
+Timing: the installer decompresses the whole ext4 image straight onto the new
+partition, which is the slow part (tens of minutes for 2 GiB; CM6's 384 MiB
+image is several times faster).  The top screen shows `writing ext4 image`.
+The *first* Android boot afterwards re-optimises the system apps into the empty
+`/data/dalvik-cache` and is slow as well; from the second boot on the odex
+cache and all settings are read from the card, so the boot is much shorter
+and nothing is re-run.
 
 The installer is re-runnable.  It keeps an existing `/data` and refreshes
-`/system`; it never moves FAT file data.  It needs roughly 2.6 GiB of free
-card space and leaves at least 512 MiB free in FAT.  If it cannot satisfy
-that, it changes nothing and writes the reason to `CYANO3DS/install.log`.
+`/system`; it never moves FAT file data.  It needs roughly the ext4 size plus
+512 MiB of free card space (2.6 GiB for the CM7 default, ~0.9 GiB for CM6)
+and leaves at least 512 MiB free in FAT.  If it cannot satisfy that, it
+changes nothing and writes the reason to `CYANO3DS/install.log`.
 If it stops after writing the partition table but before creating
 `/dev/vda2`, reboot and run it again: the second run skips the partitioning
 step.

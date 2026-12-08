@@ -20,6 +20,9 @@
 # stays root.  Everything else is unchanged.  Using 0 instead of skipping the
 # calls keeps the existing error branches (and their log lines) intact.
 #
+# CM6 (Froyo) has the same block compiled for Thumb: `adds r0, r7, #0` before
+# each call at a4d2/a4ee, replaced by the same `movs r0, #0`.
+#
 # When the patch is in place the script also writes
 # /system/etc/cyano3ds-installd-dexopt-root.  With that marker and a
 # persistent ext4 /data the boot init skips its root pre-dexopt and lets
@@ -56,15 +59,29 @@ from pathlib import Path
 TMP = Path(sys.argv[1])
 IMAGES = sys.argv[2:]
 
-# The two `ldr r0, [sp, #8]` loads before setgid/setuid in the dexopt child.
-SITES = (0xA9F2, 0xAA0E)          # virtual addresses (.text at 0x9020/file 0x1020)
-VADDR_BIAS = 0x8000               # file offset = vaddr - 0x8000
+# The CM7.2 binary (built with the ARM compiler) loads the uid with
+# `ldr r0, [sp, #8]` before each call.  The debugfs file offsets are
+# virtual-address - 0x8000 (.text at 0x9020/file 0x1020).
+SITES = (0xA9F2, 0xAA0E)
+VADDR_BIAS = 0x8000
 OLD = b"\x02\x98"
 NEW = b"\x00\x20"                 # movs r0, #0
 
 SIZE = 22416
 SHA_OLD = "f2b04e22d3656fdc68c42355c9fbca7af1b95d0e56b4479f42b068a56392880a"
 SHA_NEW = "909b2a7b9dfafd6f00712bffe2793195a85bbce4ed23812dfa9e82e5b40312a1"
+
+# CM6 (Froyo) is compiled with -mthumb: the uid is in r7 and the setup is
+# `adds r0, r7, #0` (1c 38), replaced by the same `movs r0, #0` (00 20).
+# Same two sites: the loads before setgid and setuid in the dexopt child.
+CM6_SIZE = 18196
+CM6_SHA_OLD = "a7ace1f9b4461274435db667f760bc486e8db544da3b115821864fa623b22130"
+CM6_SHA_NEW = "27e05e3f3b7b6f7c371fdd74026702167f406a5e59bc70768ede29f4a3f940c9"
+# Same binary after this script's own in-place patch (the source patch also
+# removes the LOGE arguments, so it is not byte-identical to CM6_SHA_NEW).
+CM6_SHA_NEW_OFFLINE = "da87cefdf6c6670e5d251a64be6139859496be56a8c9a6cf446bb12bed318bff"
+CM6_SITES = (0xA4D2, 0xA4EE)
+CM6_OLD = b"\x38\x1c"             # adds r0, r7, #0
 
 # Written into the image once the patch is in place.  The boot init skips its
 # root pre-dexopt (on ext4 /data) when this file exists, and lets
@@ -119,20 +136,31 @@ def stat(image, path):
 
 
 def identify(data):
-    if len(data) != SIZE:
-        raise RuntimeError("unexpected size %d (want %d); refusing" %
-                           (len(data), SIZE))
-    sha = hashlib.sha256(data).hexdigest()
-    if sha == SHA_OLD:
-        for va in SITES:
-            off = va - VADDR_BIAS
-            if data[off:off + 2] != OLD:
-                raise RuntimeError("instruction at %#x is %r, expected %r" %
-                                   (va, data[off:off + 2], OLD))
-        return True
-    if sha == SHA_NEW:
-        return False
-    raise RuntimeError("unrecognised installd (sha256 %s); refusing" % sha)
+    """Return (needs_patch, sites, old_bytes) for a recognised installd."""
+    if len(data) == SIZE:
+        sha = hashlib.sha256(data).hexdigest()
+        if sha == SHA_OLD:
+            for va in SITES:
+                off = va - VADDR_BIAS
+                if data[off:off + 2] != OLD:
+                    raise RuntimeError("instruction at %#x is %r, expected %r" %
+                                       (va, data[off:off + 2], OLD))
+            return True, SITES, OLD
+        if sha == SHA_NEW:
+            return False, SITES, OLD
+    elif len(data) == CM6_SIZE:
+        sha = hashlib.sha256(data).hexdigest()
+        if sha == CM6_SHA_OLD:
+            for va in CM6_SITES:
+                off = va - VADDR_BIAS
+                if data[off:off + 2] != CM6_OLD:
+                    raise RuntimeError("instruction at %#x is %r, expected %r" %
+                                       (va, data[off:off + 2], CM6_OLD))
+            return True, CM6_SITES, CM6_OLD
+        if sha == CM6_SHA_NEW or sha == CM6_SHA_NEW_OFFLINE:
+            return False, CM6_SITES, CM6_OLD
+    raise RuntimeError("unrecognised installd (size %d, sha256 %s); refusing" %
+                       (len(data), hashlib.sha256(data).hexdigest()))
 
 
 def marker_present(image, marker):
@@ -160,12 +188,12 @@ for index, image in enumerate(IMAGES):
         src = TMP / ("installd.%d" % index)
         dump(image, path, src)
         data = bytearray(src.read_bytes())
-        need_patch = identify(data)
+        need_patch, sites, old_bytes = identify(data)
         mode, uid, gid = stat(image, path)
         need_meta = (mode & 0o7777) != 0o775 or uid != 1001 or gid != 1001
 
         if need_patch:
-            for va in SITES:
+            for va in sites:
                 off = va - VADDR_BIAS
                 data[off:off + 2] = NEW
             patched = TMP / ("installd.%d.new" % index)

@@ -236,11 +236,21 @@ bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 ```
 
 This builds a separate FIRM payload plus a small initramfs that partitions the
-card on the 3DS itself: FAT32 stays first, a 2 GiB ext4 partition is appended,
+card on the 3DS itself: FAT32 stays first, an ext4 partition is appended
+(2 GiB CM7 default, 384 MiB CM6 default, `EXT4_MIB` overrides),
 `android/system.img` is copied into its `/system`, and `/data` becomes
 persistent.  The normal `Cyano3DS.firm` and `linux/initramfs.cpio.gz` are not
 needed to boot the installer; it loads `installer/initramfs.cpio.gz`.  See
 [INSTALL.md](INSTALL.md#optional-a-real-ext4-partition-for-data).
+
+For the Old 3DS CM6 build use `ANDROID_FLAVOR=cm6`; it reads
+`out/cm6/android/system.img` and `out/cm6-dist/initramfs.cpio.gz`, builds the
+old-3DS loader copy (always `nintendo3ds_ctr.dtb`), and writes
+`out/cm6-installer/` + `out/Cyano3DS-Install-CM6.firm`:
+
+```bash
+ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
+```
 
 ## 7. Firmware (optional — Wi-Fi only)
 

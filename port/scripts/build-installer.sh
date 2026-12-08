@@ -6,7 +6,7 @@
 #
 # Produces <out>/installer/:
 #   initramfs.cpio.gz                 the installer /init + busybox + ctr-part
-#   ext4.img.gz                       empty 2 GiB ext4 filesystem
+#   ext4.img.gz                       empty ext4 filesystem (EXT4_MIB)
 #   production-initramfs.cpio.gz      normal Cyano3DS boot stage
 #   Cyano3DS-Install.firm             FIRM payload that loads installer/...
 #   README.txt
@@ -26,17 +26,55 @@ SRC="${1:-$HOME/p3ds/src}"
 OUT="${2:-$(cd "$(dirname "$0")/../.." && pwd)/out}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$PORT/.." && pwd)"
-INST="$OUT/installer"
-EXT4_MIB="${EXT4_MIB:-2048}"
-INITRAMFS="${INITRAMFS:-$OUT/initramfs.cpio.gz}"
+# Partition/filesystem size.  The default is per flavor: the CM7 system needs
+# ~121 MiB and a useful /data, while CM6's /system is ~72 MiB and the Old 3DS
+# is the memory/space-constrained console.  EXT4_MIB overrides both.
+EXT4_MIB="${EXT4_MIB:-}"
+
+# Android flavor.  CM6 is the Old 3DS (CTR): its own system image, initramfs,
+# old-3DS loader (always nintendo3ds_ctr.dtb) and output names, so a CM6
+# installer directory never mixes with the CM7 one.
+ANDROID_FLAVOR="${ANDROID_FLAVOR:-cm7}"
+case "$ANDROID_FLAVOR" in
+	cm6)
+		ANDROID_NAME="Android 2.2 (CyanogenMod 6)"
+		INST="$OUT/cm6-installer"
+		INITRAMFS="${INITRAMFS:-$OUT/cm6-dist/initramfs.cpio.gz}"
+		SYSTEM_IMG="$REPO/out/cm6/android/system.img"
+		SYSTEM_HINT="build the CM6 system image (build-cm6-source.sh)"
+		LOADER="$SRC/firm_linux_loader-old3ds"
+		LOADER_HINT="run build-loader.sh (it builds the old-3DS loader by default)"
+		BUILD="$SRC/firm_linux_loader-old3ds-installer"
+		INSTALL_FIRM="$OUT/Cyano3DS-Install-CM6.firm"
+		EXT4_MIB="${EXT4_MIB:-384}"
+		;;
+	*)
+		ANDROID_FLAVOR=cm7
+		ANDROID_NAME="Android 2.3.7 (CyanogenMod 7.2)"
+		INST="$OUT/installer"
+		INITRAMFS="${INITRAMFS:-$OUT/initramfs.cpio.gz}"
+		SYSTEM_IMG="$REPO/out/android/system.img"
+		SYSTEM_HINT="build the CM7 system image"
+		LOADER="$SRC/firm_linux_loader"
+		LOADER_HINT="run build-loader.sh"
+		BUILD="$SRC/firm_linux_loader-installer"
+		INSTALL_FIRM="$OUT/Cyano3DS-Install.firm"
+		EXT4_MIB="${EXT4_MIB:-2048}"
+		;;
+esac
 
 die() { echo "FATAL: $*" >&2; exit 1; }
 say() { printf '\n==> %s\n' "$*"; }
 
+case "$EXT4_MIB" in
+	''|*[!0-9]*) die "EXT4_MIB must be a number of MiB (got '$EXT4_MIB')" ;;
+esac
+[ "$EXT4_MIB" -ge 256 ] && [ "$EXT4_MIB" -le 65536 ] || \
+	die "EXT4_MIB=$EXT4_MIB is outside the supported 256..65536 MiB"
+
 [ -f "$OUT/zImage" ] || die "$OUT/zImage is missing (run build-kernel.sh)"
 [ -f "$INITRAMFS" ] || die "$INITRAMFS is missing (run mkinitramfs.sh)"
-[ -f "$REPO/out/android/system.img" ] || \
-	die "$REPO/out/android/system.img is missing (build the CM7 system image)"
+[ -f "$SYSTEM_IMG" ] || die "$SYSTEM_IMG is missing ($SYSTEM_HINT)"
 [ -f "$PORT/installer/init.sh" ] || die "port/installer/init.sh is missing"
 [ -f "$PORT/installer/ctr-part.c" ] || die "port/installer/ctr-part.c is missing"
 [ -f "$PORT/installer/install-progress.c" ] || \
@@ -54,7 +92,13 @@ mkdir -p "$ROOT/bin" "$ROOT/dev" "$ROOT/proc" "$ROOT/sys" \
 	 "$ROOT/mnt/system" "$ROOT/mnt/data"
 
 say "installer initramfs"
-install -m 0755 "$PORT/installer/init.sh" "$ROOT/init"
+# The installer /init is shared by both flavors; the partition size is the
+# one thing build-installer.sh substitutes (the same value it uses for
+# ext4.img.gz, so the image and the partition can never disagree).
+sed -e "s/@@EXT4_MIB@@/$EXT4_MIB/g" "$PORT/installer/init.sh" > "$ROOT/init"
+chmod 0755 "$ROOT/init"
+grep -q '@@EXT4_MIB@@' "$ROOT/init" && die "installer init.sh still has @@EXT4_MIB@@"
+grep -q "EXT4_MIB=$EXT4_MIB" "$ROOT/init" || die "installer init.sh has the wrong EXT4_MIB"
 install -m 0755 "$PORT/../tools/busybox-armel" "$ROOT/bin/busybox"
 # busybox is a multi-call binary; the installer needs these applets.  Keep the
 # list explicit: a symlink to a missing applet fails at the worst moment.
@@ -89,8 +133,7 @@ rm -f "$INST/ext4.img"
 cp "$INITRAMFS" "$INST/production-initramfs.cpio.gz"
 
 say "installer FIRM"
-LOADER="$SRC/firm_linux_loader"
-[ -d "$LOADER" ] || die "$LOADER is missing (run build-loader.sh once)"
+[ -d "$LOADER" ] || die "$LOADER is missing ($LOADER_HINT)"
 export PATH="$SRC/.venv-firmtool/bin:$HOME/p3ds/local/usr/bin:$PATH"
 command -v firmtool >/dev/null || die "firmtool is not on PATH (run build-loader.sh)"
 command -v arm-none-eabi-gcc >/dev/null || die "arm-none-eabi-gcc is not on PATH"
@@ -100,7 +143,6 @@ CCDIR="$(dirname "$(command -v arm-none-eabi-gcc)")"
 NEWLIB="$CCDIR/../lib/arm-none-eabi/newlib"
 [ -f "$NEWLIB/nano.specs" ] || die "cannot find nano.specs under $NEWLIB"
 export CC="arm-none-eabi-gcc -B$NEWLIB"
-BUILD="$SRC/firm_linux_loader-installer"
 rm -rf "$BUILD"
 cp -a "$LOADER" "$BUILD"
 sed -i 's|^#define INITRAMFS_FILENAME.*|#define INITRAMFS_FILENAME   "installer/initramfs.cpio.gz"|' \
@@ -111,36 +153,40 @@ make -C "$BUILD" clean >/dev/null 2>&1 || true
 make -C "$BUILD"
 [ -f "$BUILD/firm_linux_loader.firm" ] || die "installer FIRM was not produced"
 cp "$BUILD/firm_linux_loader.firm" "$INST/Cyano3DS-Install.firm"
-cp "$INST/Cyano3DS-Install.firm" "$OUT/Cyano3DS-Install.firm"
+cp "$INST/Cyano3DS-Install.firm" "$INSTALL_FIRM"
 
-cat > "$INST/README.txt" <<'TXT'
-Cyano3DS SD-card installer
-==========================
+cat > "$INST/README.txt" <<TXT
+Cyano3DS SD-card installer - $ANDROID_NAME
+==========================================================
 
-Copy this whole `installer/` directory and `Cyano3DS-Install.firm` to the root
-of the SD card's FAT32 partition.  Keep the normal `Cyano3DS.firm`, `linux/`
-and `android/` directories in place.
+Copy this whole directory to the root of the SD card's FAT32 partition as
+\`installer/\` (rename it if your build output called it cm6-installer), and
+copy the installer FIRM next to it.  Keep the normal Cyano3DS FIRM, \`linux/\`
+and \`android/\` directories in place.
 
-Boot `Cyano3DS-Install.firm` once from fastboot3DS (Boot from file..., or make
-a temporary boot slot).  The top screen shows the installer log.
+  CM7 (New 3DS):  \`Cyano3DS-Install.firm\`
+  CM6 (Old 3DS):  \`Cyano3DS-Install-CM6.firm\`
+
+Boot that installer FIRM once from fastboot3DS (Boot from file..., or make a
+temporary boot slot).  The top screen shows the installer log.
 
 The top screen shows step 1/5 .. 5/5 and a live line for the two long steps
-(`ext4 42% 861M/2048M 8M/s eta 2m10s`, then `system 61% 37/61M eta 12s`), so a
+(\`ext4 42% 161M/${EXT4_MIB}M 8M/s eta 2m10s\`, then \`system 61% 37/61M eta 12s\`), so a
 silent screen means
 a real hang, and the eta is measured from the average rate.  The whole thing
 takes a few minutes, not half an hour.
 
 The installer:
   * shrinks the FAT32 partition in place (it never moves file data) and adds
-    a 2 GiB ext4 partition after it;
-  * writes an empty ext4 filesystem there (only the ~8 MiB that is not zero;
+    a ${EXT4_MIB} MiB ext4 partition after it;
+  * writes an empty ext4 filesystem there (only the blocks that are not zero;
     create CYANO3DS/install-full-write on the card to write every byte);
   * copies android/system.img into /system and creates /data;
   * installs this directory's production-initramfs.cpio.gz as
     linux/initramfs.cpio.gz;
   * powers off.
 
-Then boot the normal `Cyano3DS.firm`.  On later boots /data is the ext4
+Then boot the normal Cyano3DS FIRM.  On later boots /data is the ext4
 partition, so settings and installed apps survive a power cut.  The FAT
 partition stays first, so the 3DS and fastboot3DS still see it as the SD card.
 

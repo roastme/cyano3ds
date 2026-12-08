@@ -23,6 +23,24 @@ family, which has 128 MB of RAM and one core at 268 MHz. It also boots on a New
    tree (`nintendo3ds_ctr.dtb`) and `Cyano3DS-CM6.firm` by flavor; `--dist=`
    points it at the CM6 initramfs, which is built into its own directory
    because the flavor is baked into `/init`.
+4. Optional: a persistent ext4 `/data` (no RAM tar).  Build the CM6 installer
+   after the initramfs and stage it on the CM6 card:
+
+   ```bash
+   ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+   # -> out/cm6-installer/, out/Cyano3DS-Install-CM6.firm
+   ```
+
+   Copy `out/cm6-installer/` to the card as `installer/`, copy
+   `out/Cyano3DS-Install-CM6.firm` to the card root, and boot it once.  It
+   creates the ext4 partition (384 MiB by default; `EXT4_MIB=<MiB>` overrides),
+   copies the CM6 `android/system.img` into `/system`, and installs the CM6
+   initramfs.  Afterwards boot `Cyano3DS-CM6.firm` (`Cyano3DS.firm` on the
+   card) as usual.
+
+   The CM6 source build ships `installd` with the dexopt-child-keeps-root
+   patch and the `cyano3ds-installd-dexopt-root` marker, so on ext4 the boot
+   stage skips its root pre-dexopt and Android only optimises changed apps.
 
 The device tree is in `port/userland/device-cm6/ctr/`.
 
