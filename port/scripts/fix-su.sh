@@ -60,6 +60,17 @@ VARIANTS = {
                 sha_new="ada23dbbcd9115fa0130a1705424ab0defae03a2351dd33f9476d75f5816faff"),
 }
 
+# A from-source CM6 build compiles the source fix in activity.cpp
+# (`if (sdk_version < 7) sdk_version = 10;`), so the `blx atoi` at 0x1288 is
+# still there but the instructions after it differ and the bytes must NOT be
+# patched again.  Recognised so only the mode/owner is repaired.
+SRCFIX = {
+    "CM6-srcfix": dict(size=26276,
+                       before=bytes.fromhex("3019fff706ef281c"),
+                       after=bytes.fromhex("2da8fff7a6ee2d9c"),
+                       sha="2835c8ccf230835f1de172a75c6351c69c573034225a243112be51eb432514d7"),
+}
+
 
 def run(*args):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE,
@@ -88,6 +99,14 @@ def stat(image):
 
 
 def identify(data):
+    for name, v in SRCFIX.items():
+        if len(data) != v["size"]:
+            continue
+        off = 0x1288
+        if data[off - 8:off] != v["before"] or data[off + 4:off + 12] != v["after"]:
+            continue
+        if hashlib.sha256(data).hexdigest() == v["sha"]:
+            return name, v, False
     for name, v in VARIANTS.items():
         if len(data) != v["size"]:
             continue

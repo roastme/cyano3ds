@@ -68,9 +68,10 @@ fi
 
 say "5/8  modules that need projects the manifest drops"
 # Host-side modules that need jars (ddmlib, kxml2, layoutlib_api, ninepatch)
-# from the dropped sdk project: framework host tests, Eclipse layoutlib.  And
-# external/openvpn, which needs the external/lzo project (not in the manifest).
-for m in frameworks/base/core/tests/hosttests frameworks/base/tools/layoutlib/bridge external/openvpn; do
+# from the dropped sdk project: framework host tests, Eclipse layoutlib,
+# development/tools/hosttestlib.  And external/openvpn, which needs the
+# external/lzo project (not in the manifest).
+for m in frameworks/base/core/tests/hosttests frameworks/base/tools/layoutlib/bridge development/tools/hosttestlib external/openvpn; do
 	if [ -f "$CM6_DIR/$m/Android.mk" ]; then
 		mv "$CM6_DIR/$m/Android.mk" "$CM6_DIR/$m/Android.mk.disabled"
 		echo "    disabled $m/Android.mk"
