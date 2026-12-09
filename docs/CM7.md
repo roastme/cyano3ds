@@ -161,6 +161,9 @@ one YUYV frame per `read()`). CM7 was built with the stub camera, so
 Gingerbread) in place of the stub, against CM7's libraries from `system.img`.
 Copy the result to `CYANO3DS/libcameraservice.so`: the boot stage installs card
 `.so` files over `/system/lib`, and deleting the file brings the stub back.
+The release zips do **not** contain that file — a freshly installed card
+starts with the stub camera, whose NV21 preview is white/grey in libagl and
+whose video mode crashes.
 Camera id 0 is the outer right sensor (back), id 1 the inner one (front).
 Preview is RGB565 (without copybit, libagl shows NV21 as grey).
 

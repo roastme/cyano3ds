@@ -2745,7 +2745,7 @@ SD
 		# above only covers the FAT /data case, so do this for both.
 		# The installer copies /system with `cp -a`, which keeps the files'
 		# own timestamps, so name+size+mtime alone can be identical across two
-		# *different* builds (the 2026-11-24 reinstall did exactly that: new
+		# *different* builds (a reinstall with a fresh image did exactly that: new
 		# system.img, same signature, stale VM-build-19 odex left in place ->
 		# the boot loop below).  So also pin the card image itself (size+mtime
 		# change whenever the user drops a new android/system.img) and the

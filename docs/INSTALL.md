@@ -6,6 +6,13 @@ bootloader) and **fastboot3DS** or **Luma3DS** installed.
 Android runs on the **bottom screen**; the top screen stays the Linux console,
 where the kernel messages appear.
 
+> **Old 3DS / CM6.** The v0.2.0 release also ships a CyanogenMod 6 card for
+> Old 3DS / 2DS. The steps below are the same with different names:
+> `Cyano3DS-CM6.firm` and `linux/nintendo3ds_ctr.dtb`. Stage it with
+> `ANDROID_FLAVOR=cm6 bash port/scripts/mksd.sh --with-android`; see
+> [CM6.md](CM6.md). This release has no ext4 installer — the card keeps the
+> FAT `/data` seed behavior.
+
 > **Read this first.** Cyano3DS boots a FIRM payload from the SD card and does
 > not write to the NAND. Even so, before you start:
 >

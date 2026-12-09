@@ -9,18 +9,14 @@ linux-3ds kernel, and Android's own init, Dalvik, SurfaceFlinger and framework
 run on top of it. The Android UI is on the bottom screen; the top screen is the
 kernel console.
 
-```
-        CyanogenMod 7.2 userspace  (bionic · dalvik · surfaceflinger · software GLES)
-        ───────────────────────────────────────────────────────────────────────
-        linux-3ds kernel 5.11  +  ashmem  +  mainline binder  +  ctr_lcd_fb
-        ───────────────────────────────────────────────────────────────────────
-        firm_linux_loader.firm (ARM11)   ·   arm9linuxfw.bin (ARM9, SD + PXI)
-        ───────────────────────────────────────────────────────────────────────
-        fastboot3DS  →  boot9  →  Nintendo New 3DS hardware
-```
-
 It boots as a **FIRM payload** from the SD card (`Cyano3DS.firm`), launched
 from fastboot3DS or Luma3DS; nothing on the NAND is written.
+
+## Releases
+
+Release zips are attached on the
+[releases page](https://github.com/roastme/cyano3ds/releases); unzip one into
+the root of the SD card.
 
 ## What works
 
@@ -29,14 +25,14 @@ from fastboot3DS or Luma3DS; nothing on the NAND is written.
 | Boot | fastboot3DS → FIRM payload → Linux → CM7.2 → ADWLauncher + SystemUI on the bottom screen |
 | Display | bottom screen 320x240 RGB565, rotated in the kernel (`ctr_lcd_fb`); software GLES (`libGLES_android`) |
 | Input | resistive touchscreen (direct-touch evdev) and the full button set |
-| Sensors | accelerometer (MCU/LIS331DLH) and the New 3DS gyroscope (ITG-1010 on the XL, L3GD20H on the small New 3DS) through `sensors.nintendo3ds.so` |
-| Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono), microphone |
+| Sensors | accelerometer (MCU/LIS331DLH) and the New 3DS gyroscope (ITG-1010 on the XL, L3GD20H on the small New 3DS) through `sensors.nintendo3ds.so` on CM7; CM6 has no sensors HAL |
+| Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono); microphone capture is unreliable |
 | Storage | read-only `/system` image; `/data` seeded from the card at boot |
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
 | CPU | 804 MHz, all four cores (New 3DS) |
-| Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware |
+| Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware; WPA2 handshake works, DHCP link stability on hardware is unverified |
 | Sleep | closing the lid turns the screens off; opening it wakes the console |
-| Camera | both outer and inner sensors, with a separately built camera HAL ([docs/CM7.md](docs/CM7.md#camera)) |
+| Camera | the MT9V113 driver probes all sensors, but the release zip does not bundle the camera HAL ([docs/CM7.md](docs/CM7.md#camera)) |
 
 ## Not working
 
@@ -47,6 +43,16 @@ from fastboot3DS or Luma3DS; nothing on the NAND is written.
 - **No full-system suspend.** Lid sleep only turns the screens off and idles
   the CPU; the deeper sleep (`ctr_deep_sleep=1`) does not wake up.
 - No Bluetooth, GPS or telephony.
+- **No camera HAL in the release zip.** Without a separately built
+  `CYANO3DS/libcameraservice.so` the preview is the white/grey Android stub;
+  CM6's Camera app crashes on it ([docs/CM6.md](docs/CM6.md)).
+- **Wi-Fi link stability is unverified on hardware.** The WPA2 handshake
+  completes, but a hardware run lost the link ~2 s later before DHCP finished.
+- **Microphone capture is unreliable** (~40 % rate, then silent after ~0.4 s
+  in one hardware run).
+- **CM6 gaps:** no lights HAL (brightness sliders do nothing), no sensors HAL,
+  and no landscape IME (the keyboard does not open). See
+  [docs/CM6.md](docs/CM6.md).
 
 The hard limits of the platform are collected in
 [docs/SCOPE.md](docs/SCOPE.md).
@@ -109,13 +115,6 @@ bash port/scripts/mksd.sh --with-android    # -> out/sd/
 
 See [docs/BUILD.md](docs/BUILD.md) for host setup, the CM7 source build and the
 firmware the build needs.
-
-### Firmware
-
-Cyano3DS ships no Nintendo firmware. A build needs the four Wi-Fi blobs from
-your own console's **NWM** system module; they are dumped with GodMode9 and
-carved with `port/scripts/nwm-extract.py`. See [docs/BUILD.md](docs/BUILD.md)
-and [docs/WIFI.md](docs/WIFI.md).
 
 ## AI disclosure
 
