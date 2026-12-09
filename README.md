@@ -40,14 +40,14 @@ the root of the SD card.
 | Boot | fastboot3DS → FIRM payload → Linux → CM7.2 → ADWLauncher + SystemUI on the bottom screen |
 | Display | bottom screen 320x240 RGB565, rotated in the kernel (`ctr_lcd_fb`); software GLES (`libGLES_android`) |
 | Input | resistive touchscreen (direct-touch evdev) and the full button set |
-| Sensors | accelerometer (MCU/LIS331DLH) and the New 3DS gyroscope (ITG-1010 on the XL, L3GD20H on the small New 3DS) through `sensors.nintendo3ds.so` |
-| Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono), microphone |
+| Sensors | accelerometer (MCU/LIS331DLH) and the New 3DS gyroscope (ITG-1010 on the XL, L3GD20H on the small New 3DS) through `sensors.nintendo3ds.so` on CM7; CM6 has no sensors HAL |
+| Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono); microphone capture is unreliable |
 | Storage | read-only `/system`; `/data` on an ext4 partition if the card was set up with the bundled installer, otherwise a RAM tar snapshot seeded from the card |
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
 | CPU | 804 MHz, all four cores (New 3DS) |
-| Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware |
+| Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware; WPA2 handshake works, DHCP link stability on hardware is unverified |
 | Sleep | closing the lid turns the screens off; opening it wakes the console |
-| Camera | both outer and inner sensors, with a separately built camera HAL ([docs/CM7.md](docs/CM7.md#camera)) |
+| Camera | the MT9V113 driver probes all sensors, but the release zip does not bundle the camera HAL ([docs/CM7.md](docs/CM7.md#camera)) |
 
 ## Not working
 
@@ -58,6 +58,16 @@ the root of the SD card.
 - **No full-system suspend.** Lid sleep only turns the screens off and idles
   the CPU; the deeper sleep (`ctr_deep_sleep=1`) does not wake up.
 - No Bluetooth, GPS or telephony.
+- **No camera HAL in the release zip.** Without a separately built
+  `CYANO3DS/libcameraservice.so` the preview is the white/grey Android stub;
+  CM6's Camera app crashes on it ([docs/CM6.md](docs/CM6.md)).
+- **Wi-Fi link stability is unverified on hardware.** The WPA2 handshake
+  completes, but a hardware run lost the link ~2 s later before DHCP finished.
+- **Microphone capture is unreliable** (~40 % rate, then silent after ~0.4 s
+  in one hardware run).
+- **CM6 gaps:** no lights HAL (brightness sliders do nothing), no sensors HAL,
+  and no landscape IME (the keyboard does not open). See
+  [docs/CM6.md](docs/CM6.md).
 
 The hard limits of the platform are collected in
 [docs/SCOPE.md](docs/SCOPE.md).

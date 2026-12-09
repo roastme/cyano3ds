@@ -52,3 +52,17 @@ The device tree is in `port/userland/device-cm6/ctr/`.
   `qwerty.kcm` install name does not match what Froyo's `BUILD_KEY_CHAR_MAP`
   expects.
 - The microphone is silent.
+- **No camera HAL.** `/system/lib/hw` has only `gralloc.default.so`, and the
+  stub camera returns null focus modes, so the Camera app dies with a
+  `NullPointerException` in `CameraSettings.initPreference`. Do not copy the
+  CM7 `libcameraservice.so` to CM6 — it breaks `libsystem_server`.
+- **No lights HAL.** Settings → Display brightness sliders do nothing; the
+  kernel backlight devices exist, but nothing in Froyo drives them.
+- **No sensors HAL.** Accelerometer and gyroscope are unavailable to apps
+  even though the drivers probe, and `handheld_core_hardware.xml` wrongly
+  advertises them.
+- **Landscape keyboard.** Froyo treats an implicit soft-keyboard request in
+  fullscreen landscape as denied, so the IME never starts in Term or Contacts;
+  the bundled CM7 `build-ate.sh` patch only covers CM7's AndroidTerm.
+- `dbus-daemon` restarts about every 5 s (no `/etc/dbus.conf`), which adds
+  CPU load and console noise on the first minutes after boot.
