@@ -17,13 +17,20 @@
 # so this stays small: Android's /system lives on the SD card.
 #
 # Boot log: init writes it to the SD card when the card is writable
-# (SD:/CYANO3DS/*.log) and always renders it on the bottom screen.
+# (SD:/CYANO3DS/*.log) and prints it on the TOP-screen console.  The bottom
+# screen stays black until Android draws; diag boots (CYANO3DS/diag) also page
+# the log onto the bottom screen with fbsay.
 #
 # Usage: mkinitramfs.sh [out-dir]        (default $HOME/p3ds/dist)
 
 set -euo pipefail
 
 OUT="${1:-$HOME/p3ds/dist}"
+# Absolute, because the verification at the end extracts the artefact from a
+# scratch directory; a relative out-dir would make it gzip the wrong path and
+# report a missing file after a successful build.
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
 MINIMAL_DIAGNOSTICS="${MINIMAL_DIAGNOSTICS:-0}"
 # ---------------------------------------------------------------------------
 # Android flavor.  The kernel and the bring-up machinery are shared; only the
@@ -148,7 +155,8 @@ INIT_APPLETS="sh mount umount ln ls cat echo sleep dmesg tee sync mkdir mknod
              chmod chown rm mv cp df stat true false
              grep tail head cut tr hexdump dd wc ps free kill pidof poweroff
              reboot basename dirname readlink sed test awk date sort nice
-             tar timeout unzip mkfifo mkswap swapon"
+             tar timeout unzip mkfifo mkswap swapon
+             i2cget i2cdetect i2ctransfer"
 for a in $INIT_APPLETS; do
 	ln -sf busybox "$ROOT/bin/$a"
 done
@@ -742,6 +750,10 @@ arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/logwrap" "$PORT/userland/tests/logwrap.c"
 arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/rt" "$PORT/userland/tests/rt.c"
+# gyrocal: measures the gyroscope's zero-rate offset at boot and writes it to
+# the driver's calibbias, so a console on the table reports no rotation
+arm-linux-gnueabi-gcc -static -O2 -Wall \
+	-o "$ROOT/bin/gyrocal" "$PORT/userland/tests/gyrocal.c"
 # selftest: on-device subsystem checks, run by the init after boot
 install -m 755 "$PORT/userland/tests/selftest.sh" "$ROOT/bin/selftest"
 # fakevold: answers MountService in place of vold (the card is ours)
@@ -880,6 +892,43 @@ PY
 	sed -i 's|^service vold /system/bin/vold|service vold /bin/fakevold|' "$ROOT/init.rc"
 	grep -q "^service vold /bin/fakevold" "$ROOT/init.rc" && echo "    init.rc: vold -> /bin/fakevold"
 	grep -q "^service media /bin/logwrap " "$ROOT/init.rc" && echo "    init.rc: media wrapped in logwrap"
+	# Media scanner: Android indexes the card only when MountService
+	# broadcasts ACTION_MEDIA_MOUNTED, and that broadcast comes from vold's
+	# "volume state change" event.  The card is mounted by the bring-up init
+	# before Android starts, so vold (fakevold) only reports it in "volume
+	# list": MountService stores the state and sends no broadcast, and one
+	# sent that early would be refused anyway ("Attempt to launch receivers
+	# of broadcast intent ... before boot completion",
+	# ActivityManagerService.verifyBroadcastLocked).  The external media
+	# database stayed empty, so the Music app had no library and the Gallery
+	# showed nothing although /mnt/sdcard was mounted and writable.  Ask for
+	# the scan once the framework reports boot completion (init answers the
+	# property trigger itself; a getprop poll from the bring-up init does not
+	# see the property area, so it cannot do this).
+	# Also in build-cm7-source.sh, so a boot stage built from scratch has it.
+	# The service name must be alphanumeric/underscore only: init's
+	# parse_service() rejects a hyphen ("invalid service name") and skips the
+	# whole line.  Keep it short too, so "init.svc.<name>" fits PROP_NAME_MAX
+	# and the service state is visible.
+	if ! grep -q "media_mounted" "$ROOT/init.rc"; then
+		cat >> "$ROOT/init.rc" <<'MEDIA_RC'
+
+# ---------------------------------------------------------------------------
+# External media scan of the SD card (see mkinitramfs.sh)
+# ---------------------------------------------------------------------------
+on property:sys.boot_completed=1
+    start media_mounted
+
+# /system/bin/am is a shell script, and init execve()s the program directly
+# ("cannot execve('/system/bin/am'): Exec format error"), so go through sh.
+service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard
+    user root
+    group root
+    oneshot
+    disabled
+MEDIA_RC
+		echo "    init.rc: media_mounted after boot completes"
+	fi
 	# ---------------------------------------------------------------------
 	# N3DS_CM7_DHCP_PROPERTY_PUBLISHER
 	#
@@ -1357,6 +1406,11 @@ kill_one() {
 		read -r S < "$D/oom_score_adj" 2>/dev/null || continue
 		[ "$S" -ge "$1" ] 2>/dev/null || continue
 		read -r SZ RSS REST < "$D/statm" 2>/dev/null || continue
+		# RSS 0: already past exit_mm (killed, waiting to be reaped).  A kill
+		# frees nothing and the next pass picks the same pid again, so the
+		# live victims wait.  The CM6 log showed this as the same pid killed
+		# 2-3 times in a row with rss=0kB while MemAvailable sat near 10 MB.
+		[ "${RSS:-0}" -gt 0 ] || continue
 		if [ "$S" -gt "$BESTS" ] || { [ "$S" -eq "$BESTS" ] && [ "${RSS:-0}" -gt "$BESTR" ]; }; then
 			BESTP=$P
 			BESTS=$S
@@ -1623,6 +1677,19 @@ dump() {
 
 mount -t proc none /proc 2>/dev/null
 mount -t sysfs none /sys 2>/dev/null
+
+# Android's /system/bin/* are old non-PIE ARM executables linked at 0x8000,
+# i.e. below this kernel's CONFIG_DEFAULT_MMAP_MIN_ADDR (64 KiB).  mmap() of
+# an address below mmap_min_addr needs CAP_SYS_RAWIO, so root can load them
+# but *every non-root process* fails to map its own first page and dies with
+# SIGSEGV right after exec.  Zygote-forked apps never exec, so only
+#   * the terminal's /system/bin/sh child      -> "Subprocess exited: 0",
+#   * `su -c ...` spawned from an app          -> Superuser never asks,
+#   * file managers that run sh/su             -> crash on open,
+# were hit.  Android's own kernels use 4096 here for exactly this reason;
+# keep the runtime value at the Android default until the defconfig default
+# (CONFIG_DEFAULT_MMAP_MIN_ADDR) is rebuilt.
+echo 4096 > /proc/sys/vm/mmap_min_addr 2>/dev/null
 
 # The top screen *is* the log for a normal boot: this script's whole stdout
 # is the fbcon console there, and the default printk level lets warnings and
@@ -2077,9 +2144,9 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				# CYANO3DS/*.apk into /system/app so PackageManager installs
 				# it and the root pre-dexopt below optimizes it.  (Boot keeps the
 				# card's .apk files; only *.log/*.txt/*.bin are rotated away.)
-				for apk in /mnt/sd/CYANO3DS/*.apk; do
+				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
 					[ -f "$apk" ] || continue
-					bn=$(basename "$apk")
+					bn=$(basename "$apk"); bn=${bn%.*}.apk	# PackageManager scans *.apk only
 					sz=$(stat -c %s "$apk" 2>/dev/null || echo 0)
 					# /system is a tmpfs whose default limit is half of RAM
 					# (~120 MiB) and the base image already uses ~60 MiB, so
@@ -2195,9 +2262,9 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 							cp -f "$f" "/system/app/$bn" 2>/dev/null
 					fi
 				done
-				for apk in /mnt/sd/CYANO3DS/*.apk; do
+				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
 					[ -f "$apk" ] || continue
-					bn=$(basename "$apk")
+					bn=$(basename "$apk"); bn=${bn%.*}.apk	# PackageManager scans *.apk only
 					umount "/system/app/$bn" 2>/dev/null
 					: > "/system/app/$bn" 2>/dev/null
 					if mount --bind "$apk" "/system/app/$bn" 2>/dev/null; then
@@ -2230,26 +2297,42 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 							cp -f "$f" "/system/lib/$bn" 2>/dev/null
 					fi
 				done
-				# 1. native libs bundled in the card APKs (armeabi)
-				for apk in /mnt/sd/CYANO3DS/*.apk; do
+				# 1. native libs bundled in the card APKs (armeabi).  They are
+				#    extracted onto the card and bind-mounted over the tmpfs
+				#    /system/lib entries, so they cost no RAM.  Copying them into
+				#    the tmpfs made every installed APK's libraries (5 MiB for
+				#    Jetpack Joyride) permanently smaller RAM for the games.  A
+				#    card that cannot take the extraction falls back to /tmp, and
+				#    a failed bind falls back to a RAM copy.
+				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
 					[ -f "$apk" ] || continue
-					rm -rf /tmp/apk-lib 2>/dev/null
-					mkdir -p /tmp/apk-lib 2>/dev/null
-					if unzip -o -j "$apk" 'lib/armeabi/*.so' \
-							-d /tmp/apk-lib >/dev/null 2>&1; then
-						for so in /tmp/apk-lib/*.so; do
-							[ -f "$so" ] || continue
-							son=$(basename "$so")
-							case "$son" in
-								libEGL.so|libGLESv1_CM.so|libGLESv2.so) continue ;;
-							esac
-							umount "/system/lib/$son" 2>/dev/null
-							cp -f "$so" "/system/lib/$son" 2>/dev/null && \
-								chmod 0644 "/system/lib/$son" 2>/dev/null
-						done
-						say "  libs from $(basename "$apk"): $(ls /tmp/apk-lib 2>/dev/null | tr '\n' ' ')"
+					bn=$(basename "$apk"); bn=${bn%.*}
+					ldir=/mnt/sd/android/apklib/$bn
+					rm -rf "$ldir" 2>/dev/null
+					mkdir -p "$ldir" 2>/dev/null
+					if ! unzip -o -j "$apk" 'lib/armeabi/*.so' \
+							-d "$ldir" >/dev/null 2>&1; then
+						ldir=/tmp/apk-lib
+						rm -rf "$ldir" 2>/dev/null
+						mkdir -p "$ldir" 2>/dev/null
+						unzip -o -j "$apk" 'lib/armeabi/*.so' \
+							-d "$ldir" >/dev/null 2>&1 || continue
 					fi
+					for so in "$ldir"/*.so; do
+						[ -f "$so" ] || continue
+						son=$(basename "$so")
+						case "$son" in
+							libEGL.so|libGLESv1_CM.so|libGLESv2.so) continue ;;
+						esac
+						umount "/system/lib/$son" 2>/dev/null
+						: > "/system/lib/$son" 2>/dev/null
+						mount --bind "$so" "/system/lib/$son" 2>/dev/null || \
+							cp -f "$so" "/system/lib/$son" 2>/dev/null
+						chmod 0644 "/system/lib/$son" 2>/dev/null
+					done
+					say "  libs from $bn -> $ldir: $(ls "$ldir" | tr '\n' ' ')"
 				done
+				say "  free RAM after card libs: $(grep MemAvailable /proc/meminfo)"
 				rm -rf /tmp/apk-lib 2>/dev/null
 				# 2. explicit card .so overrides (patched libraries win).
 				#    The graphics/EGL libraries are deliberately NOT overridden:
@@ -2278,7 +2361,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		return 0
 	}
 	if [ "$ANDROID" = 1 ] && \
-	   { ls /mnt/sd/CYANO3DS/*.apk >/dev/null 2>&1 || \
+	   { ls /mnt/sd/CYANO3DS/*.[aA][pP][kK] >/dev/null 2>&1 || \
 	     ls /mnt/sd/CYANO3DS/*.so  >/dev/null 2>&1; }; then
 		say "--- installing card apps/libs into /system (no image rebuild) ---"
 		install_card_apps
@@ -2650,6 +2733,51 @@ SD
 				say "dalvik.tar restore FAILED; pre-dexopt will rebuild"
 			fi
 		fi
+		# On ext4 /data/dalvik-cache survives across boots, but /system does not
+		# necessarily: the installer can replace system.img and re-copy /system
+		# while leaving /data (and its odex files) untouched.  A stale-but-valid
+		# odex is skipped by the pre-dexopt below (magic byte only), so
+		# PackageManager asks installd to re-dexopt it as the app uid, which
+		# SIGSEGVs on this port; SettingsProvider then never registers and
+		# PowerManagerService NPEs -> system_server boot loop, bottom screen
+		# black.  Fingerprint the actual /system jars/APKs (name, size, mtime)
+		# and drop all framework/app odexes when it changes.  The tar check
+		# above only covers the FAT /data case, so do this for both.
+		# The installer copies /system with `cp -a`, which keeps the files'
+		# own timestamps, so name+size+mtime alone can be identical across two
+		# *different* builds (a reinstall with a fresh image did exactly that: new
+		# system.img, same signature, stale VM-build-19 odex left in place ->
+		# the boot loop below).  So also pin the card image itself (size+mtime
+		# change whenever the user drops a new android/system.img) and the
+		# build config, which is hashed by content.
+		SYSTEM_ODEX_SIG=/data/dalvik-cache/.system-odex.sig
+		SYSTEM_ODEX_SIG_NEW=/tmp/system-odex.sig
+		{
+			echo "image $(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)"
+			[ -f /system/build.prop ] && busybox md5sum /system/build.prop
+			# -s: /system/app is a tmpfs that holds empty placeholders which are
+			# then bind-mounted over from the ext4 tree or the card.  A failed
+			# bind leaves a 0-byte file whose mtime is this boot's clock, which
+			# would make the signature differ on every boot and re-dexopt the
+			# whole system each time.  Such files never have an odex anyway.
+			for f in /system/framework/*.jar /system/app/*.apk; do
+				[ -s "$f" ] || continue
+				echo "$(basename "$f") $(stat -c '%s %Y' "$f" 2>/dev/null)"
+			done
+		} > "$SYSTEM_ODEX_SIG_NEW" 2>/dev/null
+		if [ -s "$SYSTEM_ODEX_SIG_NEW" ] && \
+		   [ "$(cat "$SYSTEM_ODEX_SIG_NEW")" != "$(cat "$SYSTEM_ODEX_SIG" 2>/dev/null)" ]; then
+			n=0
+			for c in /data/dalvik-cache/system@app@*@classes.dex \
+				  /data/dalvik-cache/system@framework@*@classes.dex; do
+				[ -f "$c" ] || continue
+				rm -f "$c" 2>/dev/null
+				n=$((n+1))
+			done
+			cp -f "$SYSTEM_ODEX_SIG_NEW" "$SYSTEM_ODEX_SIG" 2>/dev/null
+			DALVIK_DIRTY=1
+			say "  /system jars/apps changed -> dropped $n stale odex cache(s) for re-dexopt"
+		fi
 		# The card APKs override the baked-in ones, so a restored odex for such
 		# an app can belong to a *different* APK version.  The pre-dexopt only
 		# checks the cache's magic byte, so a stale-but-valid odex is skipped and
@@ -2661,7 +2789,7 @@ SD
 		CARD_SIG_FILE=/data/dalvik-cache/.card-apps.sig
 		CARD_SIG_NEW=/tmp/card-apps.sig
 		: > "$CARD_SIG_NEW" 2>/dev/null
-		for apk in /mnt/sd/CYANO3DS/*.apk; do
+		for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
 			[ -f "$apk" ] || continue
 			echo "$(basename "$apk") $(stat -c %s "$apk" 2>/dev/null) $(stat -c %Y "$apk" 2>/dev/null)" >> "$CARD_SIG_NEW"
 		done
@@ -2669,7 +2797,11 @@ SD
 		   [ "$(cat "$CARD_SIG_NEW")" != "$(cat "$CARD_SIG_FILE" 2>/dev/null)" ]; then
 			n=0
 			while read -r bn _rest; do
-				rm -f "/data/dalvik-cache/system@app@$bn@classes.dex" 2>/dev/null
+				# normalize like install_card_apps: the dalvik-cache key uses
+				# the installed name (extension forced to lower-case .apk),
+				# not the card's original case (GLTEST.APK -> GLTEST.apk)
+				obn=${bn}; obn=${obn%.*}.apk
+				rm -f "/data/dalvik-cache/system@app@$obn@classes.dex" 2>/dev/null
 				n=$((n+1))
 			done < "$CARD_SIG_NEW"
 			cp -f "$CARD_SIG_NEW" "$CARD_SIG_FILE" 2>/dev/null
@@ -2847,6 +2979,37 @@ GBCXML
 		say "--- preparing /dev (tmpfs, populated by hand) ---"
 		mount -t tmpfs none /dev 2>/dev/null || say "  tmpfs mount on /dev FAILED"
 		mkdir -p /dev/pts /dev/socket /dev/graphics /dev/input /dev/block 2>/dev/null
+		# Mount devpts before Android's init does: this 2.6.35 kernel takes the
+		# slave uid/gid/mode from the MOUNT options (no per-opener grantpt), so
+		# 0620/gid=5 would leave pty slaves unopenable by app uids.  This is a
+		# single-user port; make slaves and ptmx world readable/writable so
+		# AndroidTerm can open both.  Android's init does NOT get EBUSY here:
+		# it stacks a second devpts mount with mode=600,ptmxmode=000 on top of
+		# ours.  This watcher re-applies our options to whichever mount is on
+		# top (that is what /dev/pts resolves to) and only reports success once
+		# /dev/pts/ptmx is really 0666 on a stack of >= 2 mounts, so it also
+		# heals the case where our own mount failed or the order flipped.
+		mount -t devpts devpts /dev/pts -o mode=0666,ptmxmode=0666 || true
+		chmod 0666 /dev/pts/ptmx 2>/dev/null
+		(
+			n=0
+			while [ "$n" -lt 180 ]; do
+				c=$(grep -c 'devpts /dev/pts devpts' /proc/mounts 2>/dev/null)
+				c=${c:-0}
+				m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				if [ "$m" != "666" ]; then
+					mount -o remount,mode=0666,ptmxmode=0666 devpts /dev/pts 2>/dev/null
+					chmod 0666 /dev/pts/ptmx 2>/dev/null
+					m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				fi
+				if [ "$m" = "666" ] && [ "$c" -ge 2 ]; then
+					say "devpts: $c mounts on /dev/pts, top one mode=666,ptmxmode=666"
+					break
+				fi
+				n=$((n+1))
+				sleep 1
+			done
+		) &
 		# the static "mem" devices: they announce no uevent, so nothing else
 		# would create them
 		mknod /dev/null    c 1 3  2>/dev/null
@@ -2859,6 +3022,10 @@ GBCXML
 		mknod /dev/console c 5 1  2>/dev/null
 		mknod /dev/tty0    c 4 0  2>/dev/null
 		mknod /dev/ptmx    c 5 2  2>/dev/null
+		# Apps open /dev/ptmx to make a terminal; with the default 0644 root only
+		# the root shell could, so every app's pty open failed.  ueventd would set
+		# this on stock Android, and the port has no ueventd.
+		chmod 0666 /dev/ptmx 2>/dev/null
 		# Gingerbread's init blocks up to COMMAND_RETRY_TIMEOUT (5 s) waiting for
 		# /dev/.coldboot_done, which stock ueventd creates.  The port disables
 		# ueventd (it hand-builds /dev), so provide the file to skip the wait.
@@ -2942,6 +3109,26 @@ GBCXML
 			# button's event4 ("Permission denied" in the EventHub log).
 			chmod 0666 "/dev/input/event$i" 2>/dev/null
 		done
+		# The sensors HAL runs in system_server (uid system).  IIO's raw and
+		# scale attributes are world-readable, but the enable attribute is
+		# 0644 root, so system_server could not switch the accelerometer or
+		# gyroscope on.  ueventd would normally do this and the port has no
+		# ueventd, so open both enable attributes up here.
+		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
+			[ -e "$f" ] || continue
+			chmod 0666 "$f" 2>/dev/null
+		done
+		# The gyroscope does not read zero while sitting still (this unit
+		# shows about (-29, +10, -31) LSB, i.e. 2 deg/s), and Android would
+		# integrate that offset forever: a game's aim walks across the screen
+		# with the console on the table.  /bin/gyrocal averages a still
+		# period, writes the offset into in_anglvel_*_calibbias - which the
+		# driver subtracts from every read - and keeps it on the card, so a
+		# boot where the console is being handled still starts from the last
+		# known-good offset instead of none.
+		if [ -x /bin/gyrocal ]; then
+			/bin/gyrocal 2>&1 | while IFS= read -r line; do say "$line"; done
+		fi
 		# ALSA sound nodes.  ctr_snd.c registers an ALSA PCM card, but the
 		# Android ueventd is disabled (the port hand-builds /dev), so nothing
 		# would otherwise create /dev/snd/*.  Enumerate the sound class:
@@ -3053,6 +3240,20 @@ GBCXML
 				# Dalvik VM starting on the single core at the same time just
 				# makes the boot slower.
 				sleep 20
+				# wait until servicemanager is registered AND "window" is
+				# published before the first getService: one early call gets
+				# BR_DEAD_REPLY and libbinder permanently poisons this VM's
+				# servicemanager BpBinder (mAlive=0), so PortHelper would
+				# otherwise spin in :wait_window on DeadObjectException forever.
+				# `service check` runs in its own app_process, so an early
+				# failure there cannot poison PortHelper's proxy.
+				i=0
+				while [ $i -lt 60 ]; do
+					/system/bin/service check window 2>/dev/null | grep -q found && break
+					i=$((i+1))
+					sleep 5
+				done
+				sleep 1
 				while true; do
 					PATH=/system/bin:$PATH BOOTCLASSPATH="$BCP" \
 						CLASSPATH=/bin/porthelper.jar \
@@ -3460,6 +3661,32 @@ GBCXML
 		export ANDROID_CACHE=/data
 		export ANDROID_DATA=/data
 		say "dalvik-cache: /data (dexopt-data-only=1); ANDROID_CACHE=/data"
+		# Hardware dump while Android was still not running: after a change
+		# to the i2c controller, a sensor driver or a DT address, one boot
+		# says which addresses answer on which bus and which IIO devices
+		# exist, without waiting for the five-minute self-test.  Written
+		# once to a small file, so a wedged card cannot hang the boot.
+		if [ -x /bin/i2cdetect ]; then
+			(
+				echo "== i2c buses =="
+				for d in /dev/i2c-*; do
+					[ -e "$d" ] || continue
+					echo
+					echo "-- ${d##*/} --"
+					/bin/i2cdetect -y -r "${d##*i2c-}" 2>&1
+				done
+				echo
+				echo "== iio devices =="
+				for f in /sys/bus/iio/devices/iio:device*/name; do
+					[ -e "$f" ] && echo "${f%*/name}: $(cat "$f")"
+				done
+				echo
+				echo "== dmesg (i2c, sensors, ir) =="
+				dmesg | grep -iE "i2c|gyro|accel|itg|sc16|3ds-" | tail -50
+			) > "$LOGDIR/i2c-boot.txt" 2>&1
+			sync
+			say "i2c/IIO dump: CYANO3DS/i2c-boot.txt"
+		fi
 		# Run Android's init as a CHILD instead of exec'ing it.  As PID 1 a
 		# segfault in it panics the kernel ("Attempted to kill init!
 		# exitcode=0x0000000b" - exactly what the first Android attempt did).
@@ -3477,17 +3704,20 @@ GBCXML
 		# and stops the init dead (it is the parent of every service).  The
 		# late-diag flusher mirrors the file to the SD every few seconds.
 		# On-device self-test (port/userland/tests/selftest.sh): once Android
-		# has had five minutes, check lid sleep, Wi-Fi, audio, cameras,
+		# has had two minutes, check lid sleep, Wi-Fi, audio, cameras,
 		# storage, /data saving and the console log, and leave the report in
 		# CYANO3DS/selftest.txt.  CYANO3DS/noselftest turns it off.
+		# The report is written straight to the card, section by section, so
+		# pulling the card mid-run keeps what has already been checked
+		# instead of losing the whole run (it is a background subshell: if
+		# the card wedges, only this waits, never the init).
 		if [ -x /bin/selftest ] && [ ! -e "$LOGDIR/noselftest" ]; then
 			(
-				sleep 300
-				/bin/selftest > /mnt/probe/selftest.txt 2>&1
-				cp /mnt/probe/selftest.txt "$LOGDIR/selftest.txt" 2>/dev/null
+				sleep 120
+				/bin/selftest > "$LOGDIR/selftest.txt" 2>&1
 				sync
 			) &
-			say "self-test armed (CYANO3DS/selftest.txt about 5 min after Android starts)"
+			say "self-test armed (CYANO3DS/selftest.txt about 2 min after Android starts)"
 		fi
 		# External storage: Android's EXTERNAL_STORAGE is /mnt/sdcard.  Bind
 		# the card there; /bin/fakevold (in place of vold, see init.rc) then

@@ -173,13 +173,39 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# The sensors HAL is a device-product module (device/nintendo3ds/sensors).  If
+# it is not in the tree, the image boots with no accelerometer or gyroscope and
+# nothing in the UI says why, so stop before packing instead.
+missing=""
+for f in lib/hw/sensors.nintendo3ds.so \
+	etc/permissions/android.hardware.sensor.accelerometer.xml \
+	etc/permissions/android.hardware.sensor.gyroscope.xml; do
+	[ -e "$SYSDIR/$f" ] || missing="$missing $f"
+done
+if [ -n "$missing" ]; then
+	echo "error: the system tree is missing:$missing" >&2
+	echo "  the device product is not applied (or was not rebuilt):" >&2
+	echo "    port/scripts/apply-cm7-device.sh" >&2
+	echo "    cd $CM7_DIR && . build/envsetup.sh && make droidcore -j2" >&2
+	exit 1
+fi
+echo "    sensors HAL + feature files present"
+
+# ---------------------------------------------------------------------------
 say "3/6  packing /system and /data"
 # ---------------------------------------------------------------------------
 mkdir -p "$OUT/android"
 rm -f "$OUT/android/system.img" "$OUT/android/data.img"
 
-mke2fs -q -t ext4 -O ^has_journal -b 4096 -L system -d "$SYSDIR" \
-	"$OUT/android/system.img" "${SYSTEM_IMG_MB}M"
+# mke2fs -d copies each file's owner and mode from the tree, which is the build
+# user (uid 1001) with no setuid bit, so su could never become root. Android's
+# own image step applies fs_config for that; here fakeroot makes the tree look
+# root-owned to mke2fs (the tree itself is not changed) and su is set 06755.
+fakeroot -- sh -c '
+	chown -R 0:0 "$1"
+	chmod 06755 "$1/xbin/su"
+	mke2fs -q -t ext4 -O ^has_journal -b 4096 -L system -d "$1" "$2" "$3"
+' sh "$SYSDIR" "$OUT/android/system.img" "${SYSTEM_IMG_MB}M"
 printf '%-40s %s\n' "system.img" "$(du -h "$OUT/android/system.img" | cut -f1)"
 
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L data -F \
@@ -382,6 +408,23 @@ service dhcpcd_wlan0 /system/bin/dhcpcd -dd -f /system/etc/dhcpcd/dhcpcd.conf wl
 service iprenew_wlan0 /system/bin/dhcpcd -n
     disabled
     oneshot
+
+# The card is mounted by the bring-up init before Android starts, so vold
+# reports it in "volume list" and MountService never broadcasts
+# ACTION_MEDIA_MOUNTED; the external media database would stay empty (no Music
+# library, empty Gallery).  Ask for the scan once the framework is up.  Kept
+# in sync with the copy mkinitramfs.sh appends to a prebuilt init.rc.  The
+# service name must be alphanumeric/underscore only (init rejects a hyphen).
+on property:sys.boot_completed=1
+    start media_mounted
+
+# /system/bin/am is a shell script, and init execve()s the program directly
+# ("cannot execve('/system/bin/am'): Exec format error"), so go through sh.
+service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard
+    user root
+    group root
+    oneshot
+    disabled
 '''
 dst.write_text(s)
 print("    init.rc: mounts disabled, services fixed, 3DS section added")

@@ -6,6 +6,13 @@ bootloader) and **fastboot3DS** or **Luma3DS** installed.
 Android runs on the **bottom screen**; the top screen stays the Linux console,
 where the kernel messages appear.
 
+> **Old 3DS / CM6.** The v0.2.0 release also ships a CyanogenMod 6 card for
+> Old 3DS / 2DS. The steps below are the same with different names:
+> `Cyano3DS-CM6.firm` and `linux/nintendo3ds_ctr.dtb`. Stage it with
+> `ANDROID_FLAVOR=cm6 bash port/scripts/mksd.sh --with-android`; see
+> [CM6.md](CM6.md). This release has no ext4 installer — the card keeps the
+> FAT `/data` seed behavior.
+
 > **Read this first.** Cyano3DS boots a FIRM payload from the SD card and does
 > not write to the NAND. Even so, before you start:
 >
@@ -111,7 +118,9 @@ system: power off, power on holding **HOME**, and pick the slot that points at
 Drop an APK into `CYANO3DS/` on the card and reboot. The boot stage:
 
 1. binds every `CYANO3DS/*.apk` over `/system/app/NAME.apk`;
-2. extracts the APK's own bundled `lib/armeabi/*.so` into `/system/lib`;
+2. extracts the APK's own bundled `lib/armeabi/*.so` onto the card
+   (`android/apklib/NAME/`) and bind-mounts them into `/system/lib`, so the
+   libraries take no RAM;
 3. pre-optimises the app so it is ready when the launcher lists it.
 
 A separate `.so` on the card is not needed (a card `.so` still overrides the
@@ -140,9 +149,10 @@ on the kernel command line) is experimental: on hardware it did not wake up.
 is a clean shutdown here, so nothing could turn them back on). For a timeout,
 put it in milliseconds in `CYANO3DS/screen-timeout`, e.g. `120000`.
 
-**Diagnostics:** about five minutes after Android starts, the boot stage writes
+**Diagnostics:** about two minutes after Android starts, the boot stage writes
 `CYANO3DS/selftest.txt`, a PASS/FAIL report on lid sleep, Wi-Fi, audio,
-cameras, storage and `/data` saving. The top screen shows Android's warnings
+cameras, storage and `/data` saving. It is written section by section, so
+pulling the card early keeps whatever had been checked by then. The top screen shows Android's warnings
 and errors live; put a logcat level letter (`V D I W E F`) in
 `CYANO3DS/console-log` to change it, or create `CYANO3DS/noconsolelog` to turn
 it off.

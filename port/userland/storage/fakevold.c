@@ -25,6 +25,13 @@
  *   anything that would unmount, format or share the card: 405 refused
  *   anything else         200
  *
+ * No 605 "volume state change" event: MountService would turn it into
+ * ACTION_MEDIA_MOUNTED, but any broadcast sent this early is refused
+ * ("Attempt to launch receivers ... before boot completion"), so the media
+ * scan of the card is triggered from Android's init.rc once sys.boot_completed
+ * is set instead (see mkinitramfs.sh).  When MountService connects it learns
+ * the state from "volume list" either way.
+ *
  * The listening socket comes from Android's init ("socket vold stream 0660
  * root mount" in init.rc, ANDROID_SOCKET_vold); run by hand it binds
  * /dev/socket/vold itself.
