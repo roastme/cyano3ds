@@ -2,7 +2,7 @@
 """Push an APK into the running guest and install it WITHOUT wedging the
 console shell.
 
-Session 2026-11-13c (and again this session): *any* foreground `pm ...` over
+*Any* foreground `pm ...` over
 conwrite permanently kills the console (no echo, no recovery but an emulator
 restart), and `pm` silently prints nothing unless the full Android env is
 exported.  So:

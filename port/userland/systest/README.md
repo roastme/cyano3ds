@@ -22,17 +22,20 @@ BUILD CPU MEM DISPLAY SENSORS STORAGE POWER AUDIO INPUT GL CAMNET
 
 ```bash
 port/userland/systest/build.sh                      # -> port/userland/systest/out/SysTest.apk
-port/userland/systest/build.sh --check ../work/tmp/cm7-framework.jar
+port/userland/systest/build.sh --check /path/to/cm7-framework.jar
 ```
+
+`JDK_DIR` points at a JDK when `javac` is not on PATH; `FRAMEWORK_JAR_DIR`
+points at the `*-framework.jar` files that `dexcheck.py` checks against.
 
 No aapt/android.jar on the host, so the pipeline is javac (against hand-written
 compile-only stubs) → d8 → hand-built binary AXML manifest → zip → SHA-1 v1
 signature with an attribute-free PKCS#7 (Gingerbread's verifier rejects JDK
 21's SignerInfo). `tools/dexcheck.py` then checks every framework member the
-dex references against each `work/tmp/*-framework.jar` it can find, which is
+dex references against each `*-framework.jar` it can find, which is
 the cheap replacement for a 6-minute boot per `NoSuchMethodError`.
 
-Two traps that cost a hardware boot each (details in the session notes):
+Two traps that cost a hardware boot each:
 
 * **`static final` in a stub gets inlined** — a stub field the image supplies at
   runtime must be plain `static`, or the dex carries the placeholder instead of

@@ -24,10 +24,10 @@ D8_JAR="${D8_JAR:-$HERE/../systest/build/tools/r8.jar}"
 
 mkdir -p "$B" "$OUT"
 
-# There may be no javac on the system PATH (only a JRE); systest falls back to
-# the unpacked JDK in work/tmp/jdk.
+# There may be no javac on the system PATH (only a JRE); fall back to
+# JDK_DIR/bin or ~/.local/lib/jdk/jdk-*/bin.
 if ! command -v javac >/dev/null 2>&1; then
-	for j in "$HERE"/../../../../work/tmp/jdk/jdk-*/bin; do
+	for j in "${JDK_DIR:-}/bin" "$HOME/.local/lib/jdk"/jdk-*/bin; do
 		[ -x "$j/javac" ] && PATH="$j:$PATH" && export PATH && break
 	done
 fi

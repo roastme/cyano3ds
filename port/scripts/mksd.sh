@@ -91,7 +91,7 @@ need "$FIRM"
 # Flavor self-check.  A mix-up here is invisible until boot: the CM6 loader
 # patch forces linux/nintendo3ds_ctr.dtb (128 MB, one 268 MHz core) even on a
 # New 3DS, so a CM7 card staged with Cyano3DS-CM6.firm boots, crawls and looks
-# frozen (see work/2026-11-26b).  The flavor is recorded in two places, so both
+# frozen on a real console.  The flavor is recorded in two places, so both
 # are compared against the request instead of trusting the file names.
 if grep -aq 'linux/nintendo3ds_ktr.dtb' "$FIRM"; then
 	FIRM_FLAVOR=cm7

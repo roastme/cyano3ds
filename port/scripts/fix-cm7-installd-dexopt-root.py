@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # fix-cm7-installd-dexopt-root.py - let installd's dexopt child stay root
 #
-# Why: on this port every *non-root* dexopt dies with SIGSEGV (see
-# work/2026-11-14d-dexopt-sigsegv-no-gltest.md), so installing an APK from
+# Why: on this port every *non-root* dexopt dies with SIGSEGV, so installing
+# an APK from
 # inside Android fails with
 #
 #     installd: DexInv: --- END '/data/app/...apk' --- status=0x000b

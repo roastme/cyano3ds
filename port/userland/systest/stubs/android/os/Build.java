@@ -6,7 +6,7 @@ package android.os;
  * NOTE: the fields are deliberately NOT `final`.  javac inlines
  * `static final String X = "";` / `static final int X = 0;` into the caller,
  * so a final placeholder stub made every Build field read as ""/0 in the dex
- * (SysTest printed an empty release and sdk 0 on CM6, 2026-11-28).  Non-final
+ * (SysTest printed an empty release and sdk 0 on CM6).  Non-final
  * fields compile to a real getstatic, which resolves against the image at
  * runtime.  Same rule for Typeface.MONOSPACE and every other value the image
  * supplies - only true API constants (KeyEvent.KEYCODE_*, Sensor.TYPE_*,

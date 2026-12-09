@@ -65,7 +65,7 @@ def value_of(name, text):
 def build_node(elem):
     """ElementTree element -> (ns, name, attrs, children), recursively.
 
-    Nesting matters: 2026-11-13d found that a flat chunk stream installs but
+    Nesting matters: a flat chunk stream installs but
     leaves <application>/<activity> as siblings of <manifest>, so PMS parses no
     components at all.  Keep this recursive.
     """

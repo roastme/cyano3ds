@@ -29,16 +29,14 @@ SRC="$REPO/port/userland/device/nintendo3ds/sensors/sensors_nintendo3ds.c"
 OUT="$REPO/out/sensors-hal"
 SYSTEM_IMG="${SYSTEM_IMG:-/mnt/sdcard/android/system.img}"
 
-# The CM7.2 source tree.  /mnt/Movies/cc/cm7 is the rootless build's fuse2fs
-# mount of cm7.img (see /mnt/Movies/cc/build-cm7.sh); ~/p3ds/cm7 is the older
-# plain-tree location.
-for d in "${CM7_DIR:-}" /mnt/Movies/cc/cm7/cm7-src "$HOME/p3ds/cm7"; do
+# The CM7.2 source tree.  Set CM7_DIR to the checked-out cm7-src (or to a
+# mount of cm7.img); ~/p3ds/cm7 and ~/p3ds/cm7/cm7-src are fallback guesses.
+for d in "${CM7_DIR:-}" "$HOME/p3ds/cm7" "$HOME/p3ds/cm7/cm7-src"; do
 	[ -n "$d" ] || continue
 	[ -d "$d/hardware/libhardware/include/hardware" ] && CM7_DIR="$d" && break
 done
 [ -n "${CM7_DIR:-}" ] || {
-	echo "error: no CM7 source tree found" >&2
-	echo "  set CM7_DIR= (see AGENTS.md: /mnt/Movies/cc)" >&2
+	echo "error: no CM7 source tree found (set CM7_DIR=)" >&2
 	exit 1; }
 
 TC="$CM7_DIR/prebuilt/linux-x86/toolchain/arm-eabi-4.4.3"

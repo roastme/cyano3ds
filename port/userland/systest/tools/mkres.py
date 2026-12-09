@@ -22,7 +22,7 @@ Layout (all little-endian):
     ResStringPool  (0x0001, 1 string)            <- keyStrings
   (no ResTable_type chunks: zero resources, but the header/cookie exist)
 
-Two bugs fixed 2026-11-13 (g14), both found by re-parsing with the real
+Two bugs fixed while re-parsing with the real
 Gingerbread frameworks/base sources (libs/utils/ResourceTypes.cpp, checked
 out from the cm7-src tree the guest was built from):
   1. string entries were written WITHOUT the leading uint16 character-length

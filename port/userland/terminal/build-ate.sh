@@ -15,7 +15,7 @@
 # or any key with --key/--cert) or PackageManager drops the package with
 # "signatures do not match"/"has no certificates".  Android 2.3's verifier
 # only accepts attribute-free PKCS#7 signatures, which is why the signer here
-# is signapk_lite.py and not jarsigner (see 2026-12-06a-issue4-term-signature.md).
+# is signapk_lite.py and not jarsigner.
 #
 # Usage:
 #   port/userland/terminal/build-ate.sh                 # out/AndroidTerm.apk from out/android/system.img
@@ -24,7 +24,7 @@
 #   port/userland/terminal/build-ate.sh --source-apk APK --out APK
 # Env:
 #   CM7_IMAGE   ext4 image of the CM7 source tree, for the default testkey
-#               (default /mnt/Movies/cc/cm7.img)
+#               (default ~/p3ds/cm7.img)
 #   JAVA        java binary (default: java on PATH)
 set -euo pipefail
 
@@ -37,7 +37,7 @@ OUT_APK="$OUT_DIR/AndroidTerm.apk"
 BAKE=0
 KEY=""
 CERT=""
-CM7_IMAGE="${CM7_IMAGE:-/mnt/Movies/cc/cm7.img}"
+CM7_IMAGE="${CM7_IMAGE:-$HOME/p3ds/cm7.img}"
 JAVA="${JAVA:-java}"
 
 while [ $# -gt 0 ]; do

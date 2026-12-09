@@ -2,7 +2,7 @@
 # fix-installd.sh - make installd's dexopt child run as root
 #
 # Why: on this port a dexopt launched as a non-root uid dies with SIGSEGV
-# (installd logs "status=0x000b"; see work/2026-11-14d).  The boot init
+# (installd logs "status=0x000b").  The boot init
 # works around it by pre-dexopting /system as root, but every real install
 # still goes through installd's fork -> setgid(uid)/setuid(uid) -> dexopt and
 # fails.  That makes installing an APK from inside Android impossible.
@@ -39,7 +39,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-SCRATCH="${FIX_INSTALLD_SCRATCH:-$REPO/../work/tmp}"
+SCRATCH="${FIX_INSTALLD_SCRATCH:-$REPO/.scratch}"
 if [ "$#" -lt 1 ]; then
 	echo "usage: $(basename "$0") <image> [<image> ...]" >&2
 	exit 2

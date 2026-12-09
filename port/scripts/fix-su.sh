@@ -22,7 +22,7 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-SCRATCH="${FIX_SU_SCRATCH:-$REPO/../work/tmp}"
+SCRATCH="${FIX_SU_SCRATCH:-$REPO/.scratch}"
 if [ "$#" -lt 1 ]; then
 	echo "usage: $(basename "$0") <system.img> [<system.img> ...]" >&2
 	exit 2

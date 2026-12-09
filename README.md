@@ -22,6 +22,17 @@ kernel console.
 It boots as a **FIRM payload** from the SD card (`Cyano3DS.firm`), launched
 from fastboot3DS or Luma3DS; nothing on the NAND is written.
 
+## Releases
+
+| Version | Branch | What is in it |
+| --- | --- | --- |
+| v0.2.0 | `main` | CyanogenMod 7.2 for New 3DS and CyanogenMod 6 for Old 3DS; FAT card only |
+| v0.3.0-beta1 | `patch` | the same two cards plus the optional ext4 `/data` installer |
+
+Release zips are attached on the
+[releases page](https://github.com/roastme/cyano3ds/releases); unzip one into
+the root of the SD card.
+
 ## What works
 
 | Area | Status |

@@ -34,7 +34,7 @@ port/userland/terminal/build-ate.sh --bake   # ...and replace /app/AndroidTerm.a
 
 `--system-img IMG`, `--source-apk APK`, `-o OUT.apk`, `--key PEM --cert PEM`
 override the defaults. The signing key defaults to CM7's **testkey** dumped
-out of `$CM7_IMAGE` (`/mnt/Movies/cc/cm7.img` by default), because
+out of `$CM7_IMAGE` (`~/p3ds/cm7.img` by default), because
 `PackageManager` compares the certificate of the replacement with the installed
 package: a different key is ignored ("signatures do not match") and the
 package's data is wiped.
@@ -58,6 +58,6 @@ wrapping) and signs `CERT.SF` with `openssl smime -sign -binary -noattr`.
 
 ## Evidence
 
-See `work/2026-12-06a-issue4-term-signature.md`: the card with the
-`jarsigner`-signed APK lost the package entirely in
-`CYANO3DS/android-log.txt`, and the boot with this build shows the keyboard.
+A `jarsigner`-signed APK lost the package entirely in
+`CYANO3DS/android-log.txt`; a signature made with this script keeps the
+keyboard after boot.

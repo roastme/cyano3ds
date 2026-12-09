@@ -131,7 +131,7 @@ def parse(buf):
 def parse_tree(buf):
     """Returns the nested element tree: [{"name", "ns", "attrs", "children"}].
 
-    2026-11-13d: this exists because the flat `parse()` output cannot tell
+    This exists because the flat `parse()` output cannot tell
     whether the writer emitted real nesting -- and it did not (every
     END_ELEMENT followed its own START_ELEMENT, so <application> was a sibling
     of <manifest> and PackageManager found no components).

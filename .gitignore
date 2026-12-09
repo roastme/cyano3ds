@@ -46,7 +46,9 @@
 # --- session scratch: development notes + throwaway scripts (never public) -
 /work/
 /scratch/
+/.scratch/
 /AGENTS.md
+/run.pid
 # --- binaries / archives / images / media ----------------------------------
 *.apk
 *.apks

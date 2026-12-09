@@ -6,7 +6,7 @@ the SD card cannot be written from the host while the guest has it mounted (the
 guest's FAT cache rewrites the sectors), so the UART console is the transfer
 path: run `head -c N > /data/x` in the guest, then stream N bytes on port 4902.
 
-Rules that came out of 2026-11-13c:
+Rules for the console transfer path:
   * never run `pm`/`am` in the FOREGROUND over the console - it wedges the shell
     permanently; background them into a file and poll with `cat`;
   * export the Android env block first or `pm` prints nothing;

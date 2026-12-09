@@ -12,7 +12,7 @@ import android.util.Log;
  *
  * Package-private statics only: a *private* member of one class touched from a
  * nested/inner class makes javac emit `access$` bridges, and dexopt on this
- * port SIGSEGV'd on exactly that (2026-11-14).
+ * port SIGSEGV'd on exactly that.
  */
 final class Report {
 

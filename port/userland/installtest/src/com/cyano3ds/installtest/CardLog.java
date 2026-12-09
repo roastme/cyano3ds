@@ -8,7 +8,7 @@ import android.util.Log;
 /**
  * Card + logcat logger.  Package-private statics only: a private member
  * touched from another class makes javac emit an access$ bridge, and dexopt
- * on this port has crashed on exactly that shape before (2026-11-14d).
+ * on this port has crashed on exactly that shape before.
  */
 final class CardLog {
 
