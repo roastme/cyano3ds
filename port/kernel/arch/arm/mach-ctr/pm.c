@@ -32,6 +32,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/device.h>	/* pulls in pm_wakeup.h: pm_wakelocks_active() */
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
@@ -398,6 +399,23 @@ static int ctr_pm_enter_light(void)
 static int ctr_pm_enter(suspend_state_t state)
 {
 	u32 wake_enable, reason;
+
+	/*
+	 * Android wakelocks.  CM7's native partial locks (EventHub, audio,
+	 * RIL) hold a /sys/power/wake_lock while they need the console and
+	 * release it when idle; its screen state is a separate Java-level
+	 * lock.  An active kernel lock means userspace still needs us up.
+	 * mainline's
+	 * pm_wakeup_pending() only checks these when wakeup_count was used,
+	 * which GB does not, so ask the compat sysfs wakelock core directly.
+	 * Refusing here leaves the screens and backlights exactly as the
+	 * suspend callbacks (ctr_lid.c) left them; the resume callbacks undo
+	 * that on the error path.  The lid driver retries after a second.
+	 */
+	if (pm_wakelocks_active()) {
+		pr_info("ctr-pm: Android wakelock held, not sleeping\n");
+		return -EBUSY;
+	}
 
 	/* an MCU event (lid opened, button) raced with the suspend: stay up */
 	if (!(readw(ctr_gpio3) & GPIO3_MCU_IRQ)) {

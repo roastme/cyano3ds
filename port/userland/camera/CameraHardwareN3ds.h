@@ -169,6 +169,13 @@ private:
     int                 mOrderCand, mOrderVotes;
     bool                mSwapUV;
 
+    /* Sensor mounting: the Old 3DS/2DS cameras are upside down relative to
+     * the New 3DS and the outer pair is also mirrored; their chroma order is
+     * the opposite, which the luma test cannot see.  AuroraOS measured this
+     * on an Old 3DS (src/os/Cam11.c, flip_v/flip_h/swap_uv by model). */
+    bool                mOldModel;
+    bool                mFlipV, mFlipH;
+
     /* counters, preview thread only */
     unsigned            mFramesOk, mTimeouts, mBadSize;
     unsigned            mConsecTimeouts;

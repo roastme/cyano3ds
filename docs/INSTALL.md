@@ -6,12 +6,11 @@ bootloader) and **fastboot3DS** or **Luma3DS** installed.
 Android runs on the **bottom screen**; the top screen stays the Linux console,
 where the kernel messages appear.
 
-> **Old 3DS / CM6.** The v0.2.0 release also ships a CyanogenMod 6 card for
-> Old 3DS / 2DS. The steps below are the same with different names:
-> `Cyano3DS-CM6.firm` and `linux/nintendo3ds_ctr.dtb`. Stage it with
-> `ANDROID_FLAVOR=cm6 bash port/scripts/mksd.sh --with-android`; see
-> [CM6.md](CM6.md). This release has no ext4 installer — the card keeps the
-> FAT `/data` seed behavior.
+> **Old 3DS / CM6.** This guide describes the CM7.2 (New 3DS) card.  The
+> CyanogenMod 6 (Android 2.2) card uses the same steps with different names:
+> `Cyano3DS-CM6.firm`, `linux/nintendo3ds_ctr.dtb`, `out/cm6-installer/` and
+> `Cyano3DS-Install-CM6.firm`.  Build/stage it with `ANDROID_FLAVOR=cm6`; see
+> [CM6.md](CM6.md).
 
 > **Read this first.** Cyano3DS boots a FIRM payload from the SD card and does
 > not write to the NAND. Even so, before you start:
@@ -59,6 +58,97 @@ SD root/
     └── initramfs.cpio.gz
 ```
 
+### Required: the ext4 partition
+
+0.3.0 boots Android only from a real ext4 partition on the card.  It holds
+`/system` and `/data`; the FAT32 partition stays first and keeps what the 3DS
+itself needs (and Android's external storage), so games, photos and the
+`linux/` + `android/` files are untouched.  CM6 on the Old 3DS needs less
+space than CM7 on the New 3DS.
+
+Build the installer after the normal build:
+
+```bash
+bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+# -> out/installer/, out/Cyano3DS-Install.firm
+
+# Old 3DS / CM6:
+ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+# -> out/cm6-installer/, out/Cyano3DS-Install-CM6.firm
+```
+
+Copy the `installer/` directory (for CM6: `cm6-installer/`, renamed to
+`installer/` on the card) and the installer FIRM to the root of the SD card's
+FAT32 partition, next to the normal FIRM and `linux/`.  Then boot the
+installer FIRM **once** (fastboot3DS: *Boot from file…*).  On the top screen:
+
+1. it asks how much space Android should get: 192, 256, 320, 384, 512, 768 or
+   1024 MiB (the default — 512 on CM7, 384 on CM6 — is marked).  D-pad
+   UP/DOWN choose, A uses the highlighted size, B keeps the default, and with
+   no key press the default is used after 30 seconds.  More space means more
+   room for apps and settings; less leaves more FAT32 space for games and
+   photos.  A card file `CYANO3DS/install-size` holding a number skips the
+   question (automation);
+2. it asks whether to install at all: `Install Android on this card?` with
+   A = install, B = cancel.  **Nothing on the card is changed when it is
+   cancelled**, and a timeout also cancels, so booting the installer FIRM by
+   accident cannot repartition the card.  On a re-run (the partition already
+   exists) the same question names the existing size and says that `/system`
+   is refreshed while `/data` is kept.  A card file `CYANO3DS/install-yes`
+   skips the question for automation;
+3. it asks whether to check the card against `installer/SHA256SUMS` (A
+   checks, B skips, and no key press checks after 30 seconds).  The check
+   reads the chosen ext4 image, `production-initramfs.cpio.gz`,
+   `android/system.img` and, when present, `android/data.img`, `linux/zImage`
+   and the device tree.  A mismatch stops it before anything is written, and
+   usually means the card mixes two releases.  Hashing `system.img` on the
+   268 MHz ARM11 is the slowest step, which is why it is asked; a card file
+   `CYANO3DS/install-skip-verify` skips the question for automation or
+   deliberately modified bring-up cards;
+4. it shrinks the FAT32 partition in place and adds the chosen ext4 partition
+   after it (no file is moved, and it refuses if a file would be cut off);
+5. it writes the matching ext4 filesystem and copies `android/system.img`
+   into `/system`;
+6. it creates `/data`, then installs the normal initramfs as
+   `linux/initramfs.cpio.gz`;
+7. it powers off.
+
+After that, boot the normal `Cyano3DS.firm`.  `/data` is now persistent: a
+power cut or a yanked card loses only unflushed writes, not the last minute of
+settings.  The FAT partition is still Android's external storage
+(`/mnt/sdcard`), so the Camera, Gallery and Music apps behave as before.
+
+A card **without** the ext4 partition boots only as far as a top-screen
+message telling you to run the installer, then powers off.  The old FAT-only
+boot (`/system` a loop image, `/data` a RAM tar) still exists for bring-up: a
+card file `CYANO3DS/allow-fat-boot` selects it, and the log says so.  Losing
+up to a minute of settings on a power cut is why 0.3.0 does not use it by
+default.
+
+Timing: the installer decompresses the whole ext4 image straight onto the new
+partition, which is the slow part (a minute or two for CM7's 512 MiB; CM6's
+384 MiB image is similar).  The top screen shows `writing ext4 image`.
+The *first* Android boot afterwards re-optimises the system apps into the empty
+`/data/dalvik-cache` and is slow as well; from the second boot on the odex
+cache and all settings are read from the card, so the boot is much shorter
+and nothing is re-run.
+
+The installer is re-runnable.  It keeps an existing `/data` and refreshes
+`/system`; it never moves FAT file data.  It needs roughly the chosen ext4
+size plus 512 MiB of free card space (~1.1 GiB for the CM7 default, ~0.9 GiB
+for CM6) and leaves at least 512 MiB free in FAT.  On a re-run the existing
+partition keeps its size.  If it cannot satisfy that, it changes nothing and
+writes the reason to `CYANO3DS/install.log`.
+If it stops after writing the partition table but before creating
+`/dev/vda2`, reboot and run it again: the second run skips the partitioning
+step.
+
+**Installing APKs.**  The image ships a patched `installd` whose dexopt child
+keeps root, so an APK opened in the file manager or PackageInstaller installs
+normally.  On an ext4 card the app and its odex survive reboots; on a FAT-only
+bring-up card `/data` is the RAM snapshot.  Dropping APKs in `CYANO3DS/` and
+rebooting still works.
+
 ## 3. Boot it
 
 1. Power off, insert the card, then power on **while holding HOME** to enter
@@ -84,9 +174,10 @@ hold **START** at power-on to use Luma3DS' chainloader.
    console and shows the boot log as it happens. The **bottom screen** stays
    on the display self-test only on diagnostic boots (a file named `diag`
    in `CYANO3DS/` on the card), which also page the boot log there.
-2. The boot stage installs any APKs in `CYANO3DS/`, mounts `/system` from
-   the image, seeds `/data`, pre-optimises the system apps and starts Android's
-   `init` as a child (not PID 1, so a crash cannot panic the kernel).
+2. The boot stage installs any APKs in `CYANO3DS/`, mounts `/system` (from the
+   image, or from the ext4 partition if the installer was used), seeds
+   `/data`, pre-optimises the system apps and starts Android's `init` as a
+   child (not PID 1, so a crash cannot panic the kernel).
 3. The **bottom screen** becomes the Android UI: ADWLauncher, the status bar
    and the notification shade.
 
@@ -129,12 +220,15 @@ not run on the ARM11.
 
 Apps are installed, not auto-launched: open them from the launcher.
 
-**`/data` is saved to the card.** `/data` runs in RAM, and the boot stage
-saves it as `android/data-cm7.tar` (settings, accounts, Wi-Fi networks, app
-data) and `android/data-cm7-apps.tar` (apps installed from inside Android).
-It saves every 60 s when something changed, before the console sleeps on lid
-close, and on a power-button shutdown, and restores both at boot. Holding the
-power button to force the console off loses at most the last minute.
+**`/data` persistence.** On the ext4 card made by the installer, `/data` is a
+normal ext4 directory: settings, accounts, Wi-Fi networks and installed apps
+survive a reboot or a power cut, and there is no tar snapshot to save. The RAM
+`/data` path (a FAT-only bring-up card with `CYANO3DS/allow-fat-boot`) still
+saves `android/data-cm7.tar` (settings, accounts, Wi-Fi networks, app data) and
+`android/data-cm7-apps.tar` (apps installed from inside Android) every 60 s
+when something changed, before the console sleeps on lid close, and on a
+power-button shutdown, and restores both at boot; a forced power-off loses at
+most the last minute.
 
 The card is also Android's external storage (`/mnt/sdcard`): the Camera saves
 to `DCIM/Camera`, and the Gallery and Music apps find files there.
@@ -144,6 +238,17 @@ This is a screen-off sleep: the backlights go off, the power LED breathes
 and the CPU idles until the lid opens. Wi-Fi stays powered and reconnects if
 the access point dropped it. The deeper whole-system sleep (`ctr_deep_sleep=1`
 on the kernel command line) is experimental: on hardware it did not wake up.
+
+**Android wakelocks are real.** The kernel provides `/sys/power/wake_lock`,
+`/sys/power/wake_unlock` (the mainline wakeup-source interface, configured for
+Android's millisecond timeout unit) and a truthful `/sys/power/state`; the
+initramfs no longer overlays them with a tmpfs. A held lock blocks suspend:
+closing the lid with a lock held turns the screens off but leaves the CPU up,
+and the console suspends on the next lid close after the lock is released or
+times out. Reading `state` lists `freeze mem`; writing `mem` requests a real
+suspend, which a held lock also refuses. `wake_unlock` of an unknown name is
+a no-op. `wait_for_fb_sleep`/`wait_for_fb_wake` remain the kernel's
+early-suspend handshake with SurfaceFlinger.
 
 **Screen timeout:** the screens never turn off on their own (the POWER button
 is a clean shutdown here, so nothing could turn them back on). For a timeout,

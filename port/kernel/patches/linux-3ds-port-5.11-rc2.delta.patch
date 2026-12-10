@@ -1,0 +1,6025 @@
+# linux-3ds platform port delta, applied on top of vanilla Linux 5.11.22
+#
+# Provenance
+#   upstream tree : linux-3ds/linux, master 7071ec29fd3ebd55d00a70cb6482e98d4702c5f2
+#                   ("Do not hardcode rootfs image name to allow automatic
+#                   usage", 2024-05-20).  It is one squashed snapshot, not a
+#                   history, and its Makefile claims 5.11.0-rc1 -- the tree is
+#                   actually v5.11-rc2 (8abc7aa5d310) plus this delta.
+#   base          : Linux v5.11-rc2, 8abc7aa5d31067372903fb523ed96e8470b92d50
+#   target        : Linux v5.11.22, b12253cf37981fd8e9c5bbd787683debc5070d4d
+#   generated     : git diff --no-renames v5.11-rc2 7071ec29f
+#                   -- . ':(exclude)Makefile' ':(exclude).github' ':(exclude).gitignore'
+#   size          : 43 files, 5703 insertions(+), 1 deletion(-), 156469 bytes
+#   md5           : the raw diff this header was prepended to is
+#                   d998a112d990d6867f6908b71d21dfdb (153076 bytes);
+#                   docs/BUILD.md records the checksums of this file.
+#
+# Excluded from the delta on purpose:
+#   Makefile                 linux-3ds sets EXTRAVERSION = -rc1 (stale); the
+#                            base must stay 5.11.22
+#   .github/workflows/       linux-3ds' own CI
+#   .gitignore               only ignores .github (see above)
+#
+# Applies to pristine 5.11.22 with a single fuzz-free offset (MAINTAINERS,
+# -8 lines); see port/scripts/apply-linux3ds-delta.sh.
+#
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 6eff4f720..1d24c79ec 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -12570,6 +12570,18 @@ W:	http://www.netlab.is.tsukuba.ac.jp/~yokota/izumi/ninja/
+ F:	Documentation/scsi/NinjaSCSI.rst
+ F:	drivers/scsi/nsp32*
+ 
++NINTENDO 3DS
++M:	Santiago Herrera <soherrera1@hotmail.com>
++M:	Sergi Granell <xerpi.g.12@gmail.com>
++M:	Nick Desaulniers <nick.desaulniers@gmail.com>
++S:	Maintained
++W:	https://github.com/linux-3ds
++T:	git git://github.com/linux-3ds/linux
++F:	arch/arm/boot/dts/nintendo3ds*
++F:	arch/arm/mach-ctr/
++F:	arch/arm/configs/nintendo3ds_defconfig
++F:	drivers/platform/nintendo3ds/
++
+ NIOS2 ARCHITECTURE
+ M:	Ley Foon Tan <ley.foon.tan@intel.com>
+ S:	Maintained
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index 138248999..f15982d69 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -655,6 +655,8 @@ source "arch/arm/mach-mvebu/Kconfig"
+ 
+ source "arch/arm/mach-mxs/Kconfig"
+ 
++source "arch/arm/mach-ctr/Kconfig"
++
+ source "arch/arm/mach-nomadik/Kconfig"
+ 
+ source "arch/arm/mach-npcm/Kconfig"
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index 4aaec9599..db8e1a6e7 100644
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -165,6 +165,7 @@ machine-$(CONFIG_ARCH_BCM)		+= bcm
+ machine-$(CONFIG_ARCH_BERLIN)		+= berlin
+ machine-$(CONFIG_ARCH_CLPS711X)		+= clps711x
+ machine-$(CONFIG_ARCH_CNS3XXX)		+= cns3xxx
++machine-$(CONFIG_ARCH_CTR)	+= ctr
+ machine-$(CONFIG_ARCH_DAVINCI)		+= davinci
+ machine-$(CONFIG_ARCH_DIGICOLOR)	+= digicolor
+ machine-$(CONFIG_ARCH_DOVE)		+= dove
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+index 3d1ea0b25..dcc88e5dd 100644
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0
+ dtb-$(CONFIG_ARCH_ALPINE) += \
+ 	alpine-db.dtb
++dtb-$(CONFIG_ARCH_CTR) += \
++	nintendo3ds_ctr.dtb nintendo3ds_ktr.dtb
+ dtb-$(CONFIG_MACH_ARTPEC6) += \
+ 	artpec6-devboard.dtb
+ dtb-$(CONFIG_MACH_ASM9260) += \
+diff --git a/arch/arm/boot/dts/nintendo3ds.dtsi b/arch/arm/boot/dts/nintendo3ds.dtsi
+new file mode 100755
+index 000000000..1b30e3045
+--- /dev/null
++++ b/arch/arm/boot/dts/nintendo3ds.dtsi
+@@ -0,0 +1,511 @@
++/dts-v1/;
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++
++/ {
++	compatible = "nintendo,3ds";
++	#address-cells = <1>;
++	#size-cells = <1>;
++
++	display: framebuffer@18000000 {
++		compatible = "simple-framebuffer";
++		reg = <0x18000000 (400*240*3)>;
++		width = <240>;
++		height = <400>;
++		stride = <(240*3)>;
++		format = "r8g8b8";
++	};
++
++	soc {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		compatible = "simple-bus";
++
++		interrupt-parent = <&gic>;
++
++		/* Main syscon blocks */
++		cfg: syscon@10140000 {
++			compatible = "nintendo,3ds-cfg-syscon", "syscon";
++			reg = <0x10140000 0x1000>;
++		};
++
++		pdn: syscon@10141000 {
++			compatible = "nintendo,3ds-pdn-syscon", "syscon";
++			reg = <0x10141000 0x1000>;
++		};
++
++		/* GPIO blocks */
++		hid: hid-controller@10146000 {
++			compatible = "nintendo,3ds-gpio";
++			reg = <0x10146000 0x02>;
++			ngpios = <16>;
++
++			gpio-controller;
++			#gpio-cells = <2>;
++
++			no-output;
++		};
++
++		nwm: sdhc-controller@10122000 {
++			compatible = "nintendo,3ds-sdhc";
++			reg = <0x10122000 0x200>;
++
++			interrupts =
++				<GIC_SPI 0x20 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x21 IRQ_TYPE_EDGE_RISING>;
++
++			clocks = <&sdclk>;
++
++			cap-sdio-irq;
++			cap-sd-highspeed;
++		};
++
++		gpio0: gpio-controller@10147000 {
++			compatible = "nintendo,3ds-gpio";
++			reg = <0x10147000 0x02>;
++			ngpios = <16>;
++
++			gpio-controller;
++			#gpio-cells = <2>;
++
++			no-output;
++		};
++
++		gpio1: gpio-controller@10147010 {
++			compatible = "nintendo,3ds-gpio";
++			reg = <0x10147010 0x04>;
++			ngpios = <8>;
++
++			gpio-controller;
++			#gpio-cells = <2>;
++
++			interrupt-controller;
++			#interrupt-cells = <2>;
++
++			interrupt-parent = <&gic>;
++			interrupts =
++				<GIC_SPI 0x44 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x46 IRQ_TYPE_EDGE_RISING>;
++		};
++
++		gpio2: gpio-controller@10147014 {
++			compatible = "nintendo,3ds-gpio";
++			reg = <0x10147014 0x02>;
++			ngpios = <16>;
++
++			gpio-controller;
++			#gpio-cells = <2>;
++		};
++
++		gpio3: gpio-controller@10147020 {
++			compatible = "nintendo,3ds-gpio";
++			reg = <0x10147020 0x08>;
++			ngpios = <16>;
++
++			gpio-controller;
++			#gpio-cells = <2>;
++
++			interrupt-parent = <&gic>;
++			interrupts =
++				<GIC_SPI 0x48 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x49 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x4A IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x4B IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x4C IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x4D IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x4E IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x4F IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x50 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x51 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x52 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x53 IRQ_TYPE_EDGE_RISING>;
++
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++
++		gpio4: gpio-controller@10147028 {
++			compatible = "nintendo,3ds-gpio";
++			reg = <0x10147028 0x02>;
++			ngpios = <16>;
++
++			gpio-controller;
++			#gpio-cells = <2>;
++		};
++
++		/* I2C blocks */
++		i2c1: i2c@10161000 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compatible = "nintendo,3ds-i2c";
++			reg = <0x10161000 0x1000>;
++
++			interrupts = <GIC_SPI 0x34 IRQ_TYPE_EDGE_RISING>;
++		};
++
++		i2c2: i2c@10144000 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compatible = "nintendo,3ds-i2c";
++			reg = <0x10144000 0x1000>;
++
++			interrupts = <GIC_SPI 0x35 IRQ_TYPE_EDGE_RISING>;
++
++			mcu: mcu@25 {
++				#address-cells = <1>;
++				#size-cells = <0>;
++
++				compatible = "nintendo,3ds-mcu";
++				reg = <0x25>;
++
++				mcuintc: interrupt-controller@10 {
++					compatible = "nintendo,3dsmcu-intc";
++					reg = <0x10>;
++
++					interrupt-controller;
++					#address-cells = <1>;
++					#interrupt-cells = <2>;
++
++					interrupts-extended = <&gpio3 9 IRQ_TYPE_EDGE_FALLING>;
++				};
++
++				mcu-charger@a {
++					compatible = "nintendo,3dsmcu-charger";
++					reg = <0x0A>;
++				};
++
++				mcu-led@2d {
++					compatible = "nintendo,3dsmcu-led";
++					reg = <0x2D>;
++				};
++
++				mcu-rtc@30 {
++					compatible = "nintendo,3dsmcu-rtc";
++					reg = <0x30>;
++				};
++
++				mcu-accel@40 {
++					compatible = "nintendo,3dsmcu-accel";
++					reg = <0x40>;
++				};
++
++				pwroff_reg: poweroff-regulator@20 {
++					compatible = "nintendo,3dsmcu-regulator";
++					regulator-name = "Power off";
++
++					reg = <0x20>;
++					on = <0x00>;
++					off = <0x01>;
++				};
++
++				reboot_reg: reset-regulator@20 {
++					compatible = "nintendo,3dsmcu-regulator";
++					regulator-name = "Reboot";
++
++					reg = <0x20>;
++					on = <0x00>;
++					off = <0x04>;
++				};
++
++				panel_reg: panel-regulator@22 {
++					compatible = "nintendo,3dsmcu-regulator";
++					regulator-name = "Panel power";
++
++					reg = <0x22>;
++					on = <0x02>;
++					off = <0x01>;
++				};
++
++				backlight_reg: backlight-regulator@22 {
++					compatible = "nintendo,3dsmcu-regulator";
++					regulator-name = "Backlight power";
++
++					reg = <0x22>;
++					on = <0x28>;
++					off = <0x14>;
++				};
++			};
++		};
++
++		i2c3: i2c@10148000 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compatible = "nintendo,3ds-i2c";
++			reg = <0x10148000 0x1000>;
++
++			interrupts = <GIC_SPI 0x3C IRQ_TYPE_EDGE_RISING>;
++
++			sc16is750: infrared@4d {
++				compatible = "nxp,sc16is750";
++				reg = <0x4d>;
++				clocks = <&irclk>;
++
++				interrupts-extended = <&gpio3 1 IRQ_TYPE_EDGE_FALLING>;
++
++				gpio-controller;
++				#gpio-cells = <2>;
++			};
++		};
++
++		/* SPI blocks */
++		spi1: spi@10142800 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compatible = "nintendo,3ds-spi";
++			reg = <0x10142800 0x800>;
++
++			interrupts = <GIC_SPI 0x37 IRQ_TYPE_EDGE_RISING>;
++
++			tsc: tsc@0 {
++				compatible = "nintendo,3ds-tsc";
++				reg = <0>;
++
++				/* TSC can actually go up to 50MHz */
++				spi-max-frequency = <16777216>;
++
++				touch: touchscreen {
++					compatible = "nintendo,3dstsc-touch";
++					touchscreen-size-x = <4096>;
++					touchscreen-size-y = <4096>;
++					touchscreen-inverted-y;
++					touchscreen-swapped-x-y;
++				};
++			};
++		};
++
++		spi2: spi@10143800 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compatible = "nintendo,3ds-spi";
++			reg = <0x10143800 0x800>;
++
++			interrupts = <GIC_SPI 0x04 IRQ_TYPE_EDGE_RISING>;
++		};
++
++		spi3: spi@10160800 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			compatible = "nintendo,3ds-spi";
++			reg = <0x10160800 0x800>;
++
++			interrupts = <GIC_SPI 0x36 IRQ_TYPE_EDGE_RISING>;
++
++			flash: nvram@1 {
++				compatible = "jedec,spi-nor";
++				reg = <1>;
++
++				spi-max-frequency = <524288>;
++			};
++		};
++
++		pxi: virtio-bridge@10163000 {
++			compatible = "nintendo,3ds-pxi";
++			reg = <0x10163000 0x10>;
++
++			interrupts =
++				<GIC_SPI 0x30 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x32 IRQ_TYPE_EDGE_RISING>,
++				<GIC_SPI 0x33 IRQ_TYPE_EDGE_RISING>;
++		};
++
++		timer: twd-timer@17e00600 {
++			compatible = "arm,arm11mp-twd-timer";
++			reg = <0x17E00600 0x20>;
++			interrupts = <GIC_PPI 13 (GIC_CPU_MASK_RAW(0xF) | IRQ_TYPE_EDGE_RISING)>;
++			clocks = <&refclk>;
++		};
++
++		watchdog: twd-watchdog@17e00620 {
++			compatible = "arm,arm11mp-twd-wdt";
++			reg = <0x17E00620 0x20>;
++			interrupts = <GIC_PPI 14 (GIC_CPU_MASK_RAW(0xF) | IRQ_TYPE_EDGE_RISING)>;
++		};
++
++		gic: interrupt-controller@17e01000 {
++			compatible = "arm,arm11mp-gic";
++			#interrupt-cells = <3>;
++			#address-cells = <1>;
++			interrupt-controller;
++			reg = <0x17E01000 0x1000>,
++			      <0x17E00100 0x100>;
++		};
++
++		scu: scu@17e00000 {
++			compatible = "arm,arm11mp-scu";
++			reg = <0x17E00000 0x100>;
++		};
++	};
++
++	amba {
++		compatible = "arm,amba-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		interrupt-parent = <&gic>;
++
++		cdma: dma@10200000 {
++			compatible = "arm,pl330", "arm,primecell";
++			reg = <0x10200000 0x1000>;
++
++			clocks = <&refclk>;
++			clock-names = "apb_pclk";
++
++			interrupts =
++				<GIC_SPI 0x19 IRQ_TYPE_LEVEL_HIGH>,
++				<GIC_SPI 0x1A IRQ_TYPE_LEVEL_HIGH>,
++				<GIC_SPI 0x1B IRQ_TYPE_LEVEL_HIGH>;
++
++			#dma-cells = <1>;
++			#dma-channels = <8>;
++			#dma-requests = <32>;
++		};
++	};
++
++	refclk: refclk134mhz {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <134055928>;
++		clock-accuracy = <100>; /* wishful thinking */
++		clock-output-names = "3ds:refclk134mhz";
++	};
++
++	irclk: xtal18mhz {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <18432000>;
++		clock-output-names = "3ds:xtal18mhz";
++	};
++
++	sdclk: refclk67mhz {
++		compatible = "fixed-factor-clock";
++		clocks = <&refclk>;
++		#clock-cells = <0>;
++		clock-div = <2>;
++		clock-mult = <1>;
++		clock-output-names = "3ds:refclk67mhz";
++	};
++
++	cpuclk: refclk268mhz {
++		compatible = "fixed-factor-clock";
++		clocks = <&refclk>;
++		#clock-cells = <0>;
++		clock-div = <1>;
++		clock-mult = <2>;
++		clock-output-names = "3ds:refclk268mhz";
++	};
++
++	poweroff: poweroff {
++		compatible = "regulator-poweroff";
++		cpu-supply = <&pwroff_reg>;
++	};
++
++	mcu_buttons {
++		compatible = "gpio-keys";
++		interrupt-parent = <&mcuintc>;
++
++		power {
++			linux,code = <KEY_POWER>;
++			interrupts = <0 IRQ_TYPE_LEVEL_HIGH>;
++			label = "Power";
++		};
++
++		home {
++			linux,code = <KEY_HOME>;
++			interrupts = <2 IRQ_TYPE_LEVEL_HIGH>;
++			label = "Home";
++		};
++
++		wifi {
++			linux,code = <KEY_WWAN>;
++			interrupts = <4 IRQ_TYPE_LEVEL_HIGH>;
++			label = "Wireless";
++		};
++	};
++
++	hid_buttons {
++		compatible = "gpio-keys-polled";
++		poll-interval = <10>;
++
++		a {
++			linux,code = <BTN_A>;
++			gpios = <&hid 0 GPIO_ACTIVE_LOW>;
++			label = "A";
++		};
++
++		b {
++			linux,code = <BTN_B>;
++			gpios = <&hid 1 GPIO_ACTIVE_LOW>;
++			label = "B";
++		};
++
++		select {
++			linux,code = <BTN_SELECT>;
++			gpios = <&hid 2 GPIO_ACTIVE_LOW>;
++			label = "Select";
++		};
++
++		start {
++			linux,code = <BTN_START>;
++			gpios = <&hid 3 GPIO_ACTIVE_LOW>;
++			label = "Start";
++		};
++
++		right {
++			linux,code = <KEY_RIGHT>;
++			gpios = <&hid 4 GPIO_ACTIVE_LOW>;
++			label = "Right";
++		};
++
++		left {
++			linux,code = <KEY_LEFT>;
++			gpios = <&hid 5 GPIO_ACTIVE_LOW>;
++			label = "Left";
++		};
++
++		up {
++			linux,code = <KEY_UP>;
++			gpios = <&hid 6 GPIO_ACTIVE_LOW>;
++			label = "Up";
++		};
++
++		down {
++			linux,code = <KEY_DOWN>;
++			gpios = <&hid 7 GPIO_ACTIVE_LOW>;
++			label = "Down";
++		};
++
++		trig_right {
++			linux,code = <BTN_TR>;
++			gpios = <&hid 8 GPIO_ACTIVE_LOW>;
++			label = "Right trigger";
++		};
++
++		trig_left {
++			linux,code = <BTN_TL>;
++			gpios = <&hid 9 GPIO_ACTIVE_LOW>;
++			label = "Left trigger";
++		};
++
++		x {
++			linux,code = <BTN_X>;
++			gpios = <&hid 10 GPIO_ACTIVE_LOW>;
++			label = "X";
++		};
++
++		y {
++			linux,code = <BTN_Y>;
++			gpios = <&hid 11 GPIO_ACTIVE_LOW>;
++			label = "Y";
++		};
++	};
++};
+diff --git a/arch/arm/boot/dts/nintendo3ds_ctr.dts b/arch/arm/boot/dts/nintendo3ds_ctr.dts
+new file mode 100644
+index 000000000..283751c11
+--- /dev/null
++++ b/arch/arm/boot/dts/nintendo3ds_ctr.dts
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Support for:
++ *   - Nintendo 3DS    (CTR-001)
++ *   - Nintendo 3DS XL (SPR-001)
++ *   - Nintendo 2DS    (FTR-001)
++ */
++/dts-v1/;
++
++#include "nintendo3ds.dtsi"
++
++/ {
++	model = "Nintendo 3DS (CTR)";
++	compatible = "nintendo,ctr", "nintendo,3ds";
++
++	fcram: memory@20000000 {
++		device_type = "memory";
++		reg = <0x20000000 0x08000000>;
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		enable-method = "nintendo,3ds-smp";
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,arm11mpcore";
++			reg = <0>;
++		};
++
++		cpu@1 {
++			device_type = "cpu";
++			compatible = "arm,arm11mpcore";
++			reg = <1>;
++		};
++	};
++
++	chosen {
++		bootargs = "keep_bootcon fbcon=rotate:1 fbcon=font:VGA8x8";
++		// At the end of the fcram
++		linux,initrd-start = <0x27800000>;
++		linux,initrd-end = <0x28000000>; // 8 MiB
++	};
++};
++
++&i2c3 {
++	itg3200: gyroscope@68 {
++		compatible = "invensense,itg3200";
++		reg = <0x68>;
++	};
++};
+diff --git a/arch/arm/boot/dts/nintendo3ds_ktr.dts b/arch/arm/boot/dts/nintendo3ds_ktr.dts
+new file mode 100644
+index 000000000..ee5677c8f
+--- /dev/null
++++ b/arch/arm/boot/dts/nintendo3ds_ktr.dts
+@@ -0,0 +1,57 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Support for:
++ *   - New Nintendo 3DS    (KTR-001)
++ *   - New Nintendo 3DS XL (RED-001)
++ *   - New Nintendo 2DS XL (JAN-001)
++ */
++/dts-v1/;
++
++#include "nintendo3ds.dtsi"
++
++/ {
++	model = "Nintendo New 3DS (KTR)";
++	compatible = "nintendo,ktr", "nintendo,3ds";
++
++	fcram: memory@20000000 {
++		device_type = "memory";
++		reg = <0x20000000 0x10000000>;
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		enable-method = "nintendo,3ds-smp";
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,arm11mpcore";
++			reg = <0>;
++		};
++
++		cpu@1 {
++			device_type = "cpu";
++			compatible = "arm,arm11mpcore";
++			reg = <1>;
++		};
++
++		cpu@2 {
++			device_type = "cpu";
++			compatible = "arm,arm11mpcore";
++			reg = <2>;
++		};
++
++		cpu@3 {
++			device_type = "cpu";
++			compatible = "arm,arm11mpcore";
++			reg = <3>;
++		};
++	};
++
++	chosen {
++		bootargs = "keep_bootcon fbcon=rotate:1 fbcon=font:VGA8x8";
++		// At the end of the CTR fcram
++		linux,initrd-start = <0x27800000>;
++		linux,initrd-end = <0x28000000>; // 8 MiB
++	};
++};
+diff --git a/arch/arm/configs/nintendo3ds_defconfig b/arch/arm/configs/nintendo3ds_defconfig
+new file mode 100644
+index 000000000..fc32ad229
+--- /dev/null
++++ b/arch/arm/configs/nintendo3ds_defconfig
+@@ -0,0 +1,285 @@
++CONFIG_DEFAULT_HOSTNAME="nintendo3ds"
++CONFIG_SYSVIPC=y
++CONFIG_USELIB=y
++CONFIG_PREEMPT_VOLUNTARY=y
++CONFIG_BSD_PROCESS_ACCT=y
++CONFIG_BSD_PROCESS_ACCT_V3=y
++CONFIG_LOG_BUF_SHIFT=18
++CONFIG_MEMCG=y
++CONFIG_BLK_CGROUP=y
++CONFIG_CFS_BANDWIDTH=y
++CONFIG_CGROUP_FREEZER=y
++CONFIG_CPUSETS=y
++CONFIG_CGROUP_DEVICE=y
++CONFIG_CGROUP_CPUACCT=y
++CONFIG_CGROUP_PERF=y
++CONFIG_NAMESPACES=y
++CONFIG_USER_NS=y
++CONFIG_CHECKPOINT_RESTORE=y
++CONFIG_SCHED_AUTOGROUP=y
++CONFIG_RELAY=y
++CONFIG_BLK_DEV_INITRD=y
++# CONFIG_RD_BZIP2 is not set
++# CONFIG_RD_LZMA is not set
++# CONFIG_RD_XZ is not set
++# CONFIG_RD_LZO is not set
++# CONFIG_RD_LZ4 is not set
++# CONFIG_RD_ZSTD is not set
++CONFIG_CC_OPTIMIZE_FOR_SIZE=y
++CONFIG_KALLSYMS_ALL=y
++CONFIG_EMBEDDED=y
++CONFIG_PERF_EVENTS=y
++# CONFIG_COMPAT_BRK is not set
++CONFIG_ARCH_MULTI_V6=y
++# CONFIG_ARCH_MULTI_V7 is not set
++CONFIG_ARCH_CTR=y
++# CONFIG_CACHE_L2X0 is not set
++CONFIG_SMP=y
++# CONFIG_SMP_ON_UP is not set
++CONFIG_HZ_250=y
++# CONFIG_ATAGS is not set
++CONFIG_ZBOOT_ROM_TEXT=0
++CONFIG_ZBOOT_ROM_BSS=0
++CONFIG_CPU_FREQ=y
++CONFIG_CPU_FREQ_STAT=y
++CONFIG_CPU_FREQ_DEFAULT_GOV_PERFORMANCE=y
++CONFIG_CPU_FREQ_GOV_POWERSAVE=y
++CONFIG_CPU_FREQ_GOV_USERSPACE=y
++CONFIG_CPU_FREQ_GOV_ONDEMAND=y
++CONFIG_CPU_FREQ_GOV_CONSERVATIVE=y
++CONFIG_CPU_IDLE=y
++CONFIG_CPU_IDLE_GOV_MENU=y
++CONFIG_ARM_CPUIDLE=y
++CONFIG_VFP=y
++CONFIG_PM_AUTOSLEEP=y
++CONFIG_JUMP_LABEL=y
++# CONFIG_SECCOMP is not set
++# CONFIG_STACKPROTECTOR_STRONG is not set
++CONFIG_STRICT_KERNEL_RWX=y
++# CONFIG_GCC_PLUGINS is not set
++CONFIG_BLK_DEV_BSGLIB=y
++CONFIG_BLK_DEV_INTEGRITY=y
++CONFIG_BLK_DEV_THROTTLING=y
++CONFIG_BLK_CMDLINE_PARSER=y
++CONFIG_PARTITION_ADVANCED=y
++CONFIG_MAC_PARTITION=y
++CONFIG_LDM_PARTITION=y
++CONFIG_BINFMT_MISC=y
++CONFIG_KSM=y
++CONFIG_DEFAULT_MMAP_MIN_ADDR=65536
++CONFIG_ZPOOL=y
++CONFIG_ZBUD=y
++CONFIG_Z3FOLD=y
++CONFIG_ZSMALLOC=y
++CONFIG_UEVENT_HELPER=y
++CONFIG_DEVTMPFS=y
++CONFIG_DEVTMPFS_MOUNT=y
++# CONFIG_STANDALONE is not set
++CONFIG_MTD=y
++# CONFIG_MTD_OF_PARTS is not set
++CONFIG_MTD_SST25L=y
++CONFIG_MTD_SPI_NOR=y
++CONFIG_BLK_DEV_NULL_BLK=y
++CONFIG_BLK_DEV_LOOP=y
++CONFIG_BLK_DEV_CRYPTOLOOP=y
++CONFIG_BLK_DEV_RAM=y
++CONFIG_BLK_DEV_RAM_SIZE=65536
++CONFIG_VIRTIO_BLK=y
++CONFIG_SCSI=y
++CONFIG_BLK_DEV_SD=y
++CONFIG_CHR_DEV_SG=y
++CONFIG_INPUT_FF_MEMLESS=y
++CONFIG_INPUT_SPARSEKMAP=y
++CONFIG_INPUT_MATRIXKMAP=y
++CONFIG_INPUT_MOUSEDEV=y
++CONFIG_INPUT_JOYDEV=y
++CONFIG_INPUT_EVDEV=y
++# CONFIG_KEYBOARD_ATKBD is not set
++CONFIG_KEYBOARD_GPIO=y
++CONFIG_KEYBOARD_GPIO_POLLED=y
++# CONFIG_INPUT_MOUSE is not set
++CONFIG_INPUT_TOUCHSCREEN=y
++CONFIG_INPUT_MISC=y
++CONFIG_INPUT_UINPUT=y
++# CONFIG_SERIO is not set
++CONFIG_LEGACY_PTY_COUNT=0
++CONFIG_SERIAL_SC16IS7XX=y
++CONFIG_SERIAL_NONSTANDARD=y
++CONFIG_TTY_PRINTK=y
++CONFIG_HW_RANDOM_VIRTIO=y
++CONFIG_RAW_DRIVER=y
++CONFIG_I2C_CHARDEV=y
++CONFIG_I2C_MUX=y
++CONFIG_SPI=y
++CONFIG_PINCTRL=y
++CONFIG_DEBUG_GPIO=y
++CONFIG_GPIO_SYSFS=y
++CONFIG_GPIO_GENERIC_PLATFORM=y
++CONFIG_POWER_RESET=y
++CONFIG_POWER_RESET_REGULATOR=y
++CONFIG_POWER_RESET_SYSCON=y
++CONFIG_POWER_RESET_SYSCON_POWEROFF=y
++# CONFIG_HWMON is not set
++CONFIG_DRM=y
++CONFIG_DRM_FBDEV_LEAK_PHYS_SMEM=y
++CONFIG_FB_MODE_HELPERS=y
++CONFIG_FB_SIMPLE=y
++CONFIG_LCD_CLASS_DEVICE=y
++CONFIG_BACKLIGHT_CLASS_DEVICE=y
++CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
++# CONFIG_HID is not set
++# CONFIG_USB_SUPPORT is not set
++CONFIG_MMC_DEBUG=y
++CONFIG_DMADEVICES=y
++CONFIG_PL330_DMA=y
++CONFIG_UIO=y
++CONFIG_UIO_PDRV_GENIRQ=y
++CONFIG_UIO_DMEM_GENIRQ=y
++# CONFIG_VIRTIO_MENU is not set
++# CONFIG_VHOST_MENU is not set
++# CONFIG_IOMMU_SUPPORT is not set
++CONFIG_ITG3200=y
++CONFIG_RESET_CONTROLLER=y
++CONFIG_EXT4_FS=y
++CONFIG_EXT4_FS_POSIX_ACL=y
++CONFIG_EXT4_FS_SECURITY=y
++CONFIG_F2FS_FS=y
++CONFIG_FS_ENCRYPTION=y
++CONFIG_FANOTIFY=y
++CONFIG_FANOTIFY_ACCESS_PERMISSIONS=y
++CONFIG_AUTOFS4_FS=y
++CONFIG_FUSE_FS=y
++CONFIG_CUSE=y
++CONFIG_FSCACHE=y
++CONFIG_FSCACHE_STATS=y
++CONFIG_CACHEFILES=y
++CONFIG_MSDOS_FS=y
++CONFIG_VFAT_FS=y
++CONFIG_TMPFS=y
++CONFIG_TMPFS_POSIX_ACL=y
++# CONFIG_MISC_FILESYSTEMS is not set
++CONFIG_NLS_DEFAULT="utf8"
++CONFIG_NLS_CODEPAGE_437=y
++CONFIG_NLS_CODEPAGE_737=y
++CONFIG_NLS_CODEPAGE_775=y
++CONFIG_NLS_CODEPAGE_850=y
++CONFIG_NLS_CODEPAGE_852=y
++CONFIG_NLS_CODEPAGE_855=y
++CONFIG_NLS_CODEPAGE_857=y
++CONFIG_NLS_CODEPAGE_860=y
++CONFIG_NLS_CODEPAGE_861=y
++CONFIG_NLS_CODEPAGE_862=y
++CONFIG_NLS_CODEPAGE_863=y
++CONFIG_NLS_CODEPAGE_864=y
++CONFIG_NLS_CODEPAGE_865=y
++CONFIG_NLS_CODEPAGE_866=y
++CONFIG_NLS_CODEPAGE_869=y
++CONFIG_NLS_CODEPAGE_936=y
++CONFIG_NLS_CODEPAGE_950=y
++CONFIG_NLS_CODEPAGE_932=y
++CONFIG_NLS_CODEPAGE_949=y
++CONFIG_NLS_CODEPAGE_874=y
++CONFIG_NLS_ISO8859_8=y
++CONFIG_NLS_CODEPAGE_1250=y
++CONFIG_NLS_CODEPAGE_1251=y
++CONFIG_NLS_ASCII=y
++CONFIG_NLS_ISO8859_1=y
++CONFIG_NLS_ISO8859_2=y
++CONFIG_NLS_ISO8859_3=y
++CONFIG_NLS_ISO8859_4=y
++CONFIG_NLS_ISO8859_5=y
++CONFIG_NLS_ISO8859_6=y
++CONFIG_NLS_ISO8859_7=y
++CONFIG_NLS_ISO8859_9=y
++CONFIG_NLS_ISO8859_13=y
++CONFIG_NLS_ISO8859_14=y
++CONFIG_NLS_ISO8859_15=y
++CONFIG_NLS_KOI8_R=y
++CONFIG_NLS_KOI8_U=y
++CONFIG_NLS_MAC_ROMAN=y
++CONFIG_NLS_MAC_CELTIC=y
++CONFIG_NLS_MAC_CENTEURO=y
++CONFIG_NLS_MAC_CROATIAN=y
++CONFIG_NLS_MAC_CYRILLIC=y
++CONFIG_NLS_MAC_GAELIC=y
++CONFIG_NLS_MAC_GREEK=y
++CONFIG_NLS_MAC_ICELAND=y
++CONFIG_NLS_MAC_INUIT=y
++CONFIG_NLS_MAC_ROMANIAN=y
++CONFIG_NLS_MAC_TURKISH=y
++CONFIG_NLS_UTF8=y
++CONFIG_PERSISTENT_KEYRINGS=y
++CONFIG_ENCRYPTED_KEYS=y
++CONFIG_SECURITY=y
++CONFIG_SECURITYFS=y
++CONFIG_SECURITY_PATH=y
++# CONFIG_INTEGRITY is not set
++CONFIG_LSM="lockdown,yama,loadpin,safesetid,integrity"
++CONFIG_CRYPTO_CRYPTD=y
++CONFIG_CRYPTO_AUTHENC=y
++CONFIG_CRYPTO_RSA=y
++CONFIG_CRYPTO_CCM=y
++CONFIG_CRYPTO_GCM=y
++CONFIG_CRYPTO_CHACHA20POLY1305=y
++CONFIG_CRYPTO_SEQIV=y
++CONFIG_CRYPTO_LRW=y
++CONFIG_CRYPTO_PCBC=y
++CONFIG_CRYPTO_CMAC=y
++CONFIG_CRYPTO_XCBC=y
++CONFIG_CRYPTO_VMAC=y
++CONFIG_CRYPTO_MD4=y
++CONFIG_CRYPTO_MD5=y
++CONFIG_CRYPTO_MICHAEL_MIC=y
++CONFIG_CRYPTO_RMD128=y
++CONFIG_CRYPTO_RMD160=y
++CONFIG_CRYPTO_RMD256=y
++CONFIG_CRYPTO_RMD320=y
++CONFIG_CRYPTO_SHA1=y
++CONFIG_CRYPTO_TGR192=y
++CONFIG_CRYPTO_WP512=y
++CONFIG_CRYPTO_BLOWFISH=y
++CONFIG_CRYPTO_CAMELLIA=y
++CONFIG_CRYPTO_CAST5=y
++CONFIG_CRYPTO_CAST6=y
++CONFIG_CRYPTO_DES=y
++CONFIG_CRYPTO_FCRYPT=y
++CONFIG_CRYPTO_SALSA20=y
++CONFIG_CRYPTO_SERPENT=y
++CONFIG_CRYPTO_TWOFISH=y
++CONFIG_CRYPTO_DEFLATE=y
++CONFIG_CRYPTO_LZO=y
++CONFIG_CRYPTO_842=y
++CONFIG_CRYPTO_LZ4=y
++CONFIG_CRYPTO_LZ4HC=y
++CONFIG_CRYPTO_ANSI_CPRNG=y
++CONFIG_ASYMMETRIC_KEY_TYPE=y
++CONFIG_ASYMMETRIC_PUBLIC_KEY_SUBTYPE=y
++CONFIG_X509_CERTIFICATE_PARSER=y
++CONFIG_PKCS7_MESSAGE_PARSER=y
++CONFIG_SYSTEM_TRUSTED_KEYRING=y
++CONFIG_CORDIC=y
++CONFIG_CRC_CCITT=y
++CONFIG_CRC_ITU_T=y
++CONFIG_CRC7=y
++CONFIG_LIBCRC32C=y
++CONFIG_CRC8=y
++CONFIG_XZ_DEC=y
++CONFIG_FONT_8x8=y
++CONFIG_PRINTK_TIME=y
++CONFIG_BOOT_PRINTK_DELAY=y
++CONFIG_DYNAMIC_DEBUG=y
++CONFIG_DEBUG_INFO=y
++# CONFIG_ENABLE_MUST_CHECK is not set
++CONFIG_DEBUG_SECTION_MISMATCH=y
++CONFIG_MAGIC_SYSRQ=y
++CONFIG_DEBUG_FS=y
++CONFIG_UBSAN=y
++CONFIG_PAGE_POISONING=y
++CONFIG_SOFTLOCKUP_DETECTOR=y
++# CONFIG_DETECT_HUNG_TASK is not set
++CONFIG_STACKTRACE=y
++CONFIG_BUG_ON_DATA_CORRUPTION=y
++# CONFIG_RCU_TRACE is not set
++# CONFIG_FTRACE is not set
++CONFIG_STRICT_DEVMEM=y
++# CONFIG_RUNTIME_TESTING_MENU is not set
+diff --git a/arch/arm/kernel/smp.c b/arch/arm/kernel/smp.c
+index 5c48eb4fd..a14339352 100644
+--- a/arch/arm/kernel/smp.c
++++ b/arch/arm/kernel/smp.c
+@@ -704,7 +704,7 @@ static irqreturn_t ipi_handler(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void smp_cross_call(const struct cpumask *target, unsigned int ipinr)
++void smp_cross_call(const struct cpumask *target, unsigned int ipinr)
+ {
+ 	trace_ipi_raise_rcuidle(target, ipi_types[ipinr]);
+ 	__ipi_send_mask(ipi_desc[ipinr], target);
+diff --git a/arch/arm/mach-ctr/Kconfig b/arch/arm/mach-ctr/Kconfig
+new file mode 100644
+index 000000000..577691d03
+--- /dev/null
++++ b/arch/arm/mach-ctr/Kconfig
+@@ -0,0 +1,19 @@
++config ARCH_CTR
++	bool "CTR (Nintendo 3DS family)"
++	select ARM_GIC
++	select ARM_AMBA
++	select CPU_V6K
++	select HAVE_SMP
++	select HAVE_ARM_SCU
++	select HAVE_ARM_TWD
++	select GENERIC_IRQ_CHIP
++	select GENERIC_CLOCKEVENTS
++	select CLKDEV_LOOKUP
++	select COMMON_CLK
++	select GENERIC_CLOCKEVENTS
++	select SOC_BUS
++	select USE_OF
++	help
++	  Support for the Nintendo 3DS game console.
++	  Runs on all (old3DS, new3DS, old2DS and new2DS)
++	  & XL models.
+diff --git a/arch/arm/mach-ctr/Makefile b/arch/arm/mach-ctr/Makefile
+new file mode 100644
+index 000000000..c0783ea62
+--- /dev/null
++++ b/arch/arm/mach-ctr/Makefile
+@@ -0,0 +1,7 @@
++
++ccflags-$(CONFIG_ARCH_MULTIPLATFORM) := -I$(srctree)/$(src)/include
++
++obj-$(CONFIG_ARCH_CTR) += main_ctr.o
++obj-$(CONFIG_ARCH_CTR) += bottom_lcd.o
++obj-$(CONFIG_SMP) += platsmp.o
++obj-$(CONFIG_SMP) += headsmp.o
+diff --git a/arch/arm/mach-ctr/bottom_lcd.c b/arch/arm/mach-ctr/bottom_lcd.c
+new file mode 100644
+index 000000000..ff6559fe7
+--- /dev/null
++++ b/arch/arm/mach-ctr/bottom_lcd.c
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ *  Nintendo 3DS bottom_lcd.c
++ *
++ *  Copyright (C) 2016 Sergi Granell
++ *  Copyright (C) 2017 Paul LaMendola (paulguy)
++ */
++
++#include <linux/ioport.h>
++
++#include <mach/platform.h>
++#include <mach/bottom_lcd.h>
++
++static u8 __iomem *bottom_lcd_fb = NULL;
++
++void nintendo3ds_bottom_setup_fb(void)
++{
++	u8 __iomem *lcd_fb_pdc1_base;
++
++	if (request_mem_region(NINTENDO3DS_GPU_REG_LCD_FB_PDC1, NINTENDO3DS_GPU_REG_LCD_FB_PDC_SIZE, "N3DS_LCD_FB_PDC1")) {
++		lcd_fb_pdc1_base = ioremap(NINTENDO3DS_GPU_REG_LCD_FB_PDC1, NINTENDO3DS_GPU_REG_LCD_FB_PDC_SIZE);
++
++		printk("LCD_FB_PDC1 mapped to: %p - %p\n", lcd_fb_pdc1_base,
++			lcd_fb_pdc1_base +
++			NINTENDO3DS_GPU_REG_LCD_FB_PDC_SIZE);
++	} else {
++		printk("LCD_FB_PDC1 region not available.\n");
++		return;
++	}
++
++	iowrite32((NINTENDO3DS_LCD_BOT_HEIGHT << 16)
++		| NINTENDO3DS_LCD_TOP_WIDTH, lcd_fb_pdc1_base + 0x5C);
++	iowrite32(NINTENDO3DS_FB_BOT_1, lcd_fb_pdc1_base + 0x68);
++	iowrite32(NINTENDO3DS_FB_BOT_2, lcd_fb_pdc1_base + 0x6C);
++	iowrite32(0b000001, lcd_fb_pdc1_base + 0x70);
++	iowrite32(0, lcd_fb_pdc1_base + 0x78);
++	iowrite32(NINTENDO3DS_LCD_BOT_HEIGHT * 3, lcd_fb_pdc1_base + 0x90);
++
++	iounmap(lcd_fb_pdc1_base);
++	release_mem_region(NINTENDO3DS_GPU_REG_LCD_FB_PDC1,
++		NINTENDO3DS_GPU_REG_LCD_FB_PDC_SIZE);
++}
++
++void nintendo3ds_bottom_lcd_map_fb(void)
++{
++	/* Map bottom screen framebuffer (VRAM) */
++	if (request_mem_region(NINTENDO3DS_FB_BOT_1, NINTENDO3DS_FB_BOT_SIZE, "N3DS_BOT_FB")) {
++		bottom_lcd_fb = ioremap(NINTENDO3DS_FB_BOT_1, NINTENDO3DS_FB_BOT_SIZE);
++
++		printk("Nintendo 3DS: Bottom LCD FB mapped to: %p - %p\n",
++			bottom_lcd_fb, bottom_lcd_fb + NINTENDO3DS_FB_BOT_SIZE);
++	} else {
++		printk("Nintendo 3DS: Bottom LCD FB region not available.\n");
++	}
++}
++
++void nintendo3ds_bottom_lcd_unmap_fb(void)
++{
++	if (bottom_lcd_fb) {
++		iounmap(bottom_lcd_fb);
++		release_mem_region(NINTENDO3DS_FB_BOT_1, NINTENDO3DS_FB_BOT_SIZE);
++	}
++}
++
++void nintendo3ds_bottom_lcd_draw_pixel(int x, int y, unsigned int color)
++{
++	u8 __iomem *dst;
++
++	if (x < 0 || y < 0)
++		return;
++
++	dst = bottom_lcd_fb + ((NINTENDO3DS_LCD_BOT_HEIGHT - y - 1) +
++		x * NINTENDO3DS_LCD_BOT_HEIGHT) * 3;
++	iowrite8((color >> 0 ) & 0xFF, dst + 0);
++	iowrite8((color >> 8 ) & 0xFF, dst + 1);
++	iowrite8((color >> 16) & 0xFF, dst + 2);
++}
++
++void nintendo3ds_bottom_lcd_draw_fillrect(int x, int y, int w, int h, unsigned int color)
++{
++	int i, j;
++	for (i = 0; i < h; i++)
++		for (j = 0; j < w; j++)
++			nintendo3ds_bottom_lcd_draw_pixel(x + j, y + i, color);
++}
++
++void nintendo3ds_bottom_lcd_clear_screen(unsigned int color)
++{
++	nintendo3ds_bottom_lcd_draw_fillrect(0, 0, NINTENDO3DS_LCD_BOT_WIDTH, NINTENDO3DS_LCD_BOT_HEIGHT, color);
++}
++
++void nintendo3ds_bottom_lcd_draw_char(const struct font_desc *font, int x, int y, unsigned int color, char c)
++{
++    int i, j, k;
++    int bytes_per_char = DIV_ROUND_UP(font->width, 8) * font->height;
++    const u8 *src = (u8 *)font->data + c * bytes_per_char;
++
++    for (i = 0; i < font->height; i++) {
++        for (j = 0; j < font->width;) {
++            for (k = 0; j < font->width && k < 8; j++, k++) {
++                if (*src & BIT(7 - k))
++                    nintendo3ds_bottom_lcd_draw_pixel(x + j, y + i, color);
++            }
++            src++;
++        }
++    }
++}
++
++int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text)
++{
++	char c;
++	int sx = x;
++
++	if (!text)
++		return 0;
++
++	while ((c = *text++)) {
++		if (c == '\n') {
++			x = sx;
++			y += font->height;
++		} else if (c == ' ') {
++			nintendo3ds_bottom_lcd_draw_fillrect(x, y, font->width, font->height, bgcolor);
++			x += font->width;
++		} else if(c == '\t') {
++			nintendo3ds_bottom_lcd_draw_fillrect(x, y, font->width * 4, font->height, bgcolor);
++			x += 4 * font->width;
++		} else {
++			nintendo3ds_bottom_lcd_draw_fillrect(x, y, font->width, font->height, bgcolor);
++			nintendo3ds_bottom_lcd_draw_char(font, x, y, fgcolor, c);
++			x += font->width;
++		}
++	}
++
++	return x - sx;
++}
++
++void nintendo3ds_bottom_lcd_draw_textf(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text, ...)
++{
++	char buffer[256];
++	va_list args;
++	va_start(args, text);
++	vsnprintf(buffer, 256, text, args);
++	nintendo3ds_bottom_lcd_draw_text(font, x, y, bgcolor, fgcolor, buffer);
++	va_end(args);
++}
+diff --git a/arch/arm/mach-ctr/headsmp.S b/arch/arm/mach-ctr/headsmp.S
+new file mode 100644
+index 000000000..94360da41
+--- /dev/null
++++ b/arch/arm/mach-ctr/headsmp.S
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ *  linux/arch/arm/mach-nintendo3ds/headsmp.S
++ *
++ *  Cloned from linux/arch/arm/plat-versatile/headsmp.S
++ *
++ *  Copyright (c) 2016 Sergi Granell <xerpi.g.12@gmail.com>
++ */
++#include <linux/linkage.h>
++#include <linux/init.h>
++
++/*
++ * CPU1 comes with the cache dirty from the bootrom,
++ * so clean the cache before jumping to the kernel.
++ */
++
++ENTRY(ctr_secondary_startup)
++	cpsid aif
++
++	mov r0, #0
++
++	/* Invalidate Both Caches & flush the branch target cache */
++	mcr p15, 0, r0, c7, c7, 0
++
++	/* Flush Prefetch Buffer */
++	mcr p15, 0, r0, c7, c5, 4
++
++	/* Flush Entire Branch Target Cache */
++	mcr p15, 0, r0, c7, c5, 6
++
++	/* Data Synchronization Barrier */
++	mcr p15, 0, r0, c7, c10, 4
++
++	b secondary_startup
++ENDPROC(ctr_secondary_startup)
+diff --git a/arch/arm/mach-ctr/include/mach/bottom_lcd.h b/arch/arm/mach-ctr/include/mach/bottom_lcd.h
+new file mode 100644
+index 000000000..51fa039c3
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/bottom_lcd.h
+@@ -0,0 +1,39 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ *  Nintendo 3DS bottom_lcd.h
++ *
++ *  Copyright (C) 2016 Sergi Granell
++ *  Copyright (C) 2017 Paul LaMendola (paulguy)
++ */
++
++#ifndef __NINTENDO3DS_BOTTOM_LCD_H
++#define __NINTENDO3DS_BOTTOM_LCD_H
++
++#include <linux/font.h>
++#include <asm/io.h>
++
++#define COLOR_RED		0xFF0000
++#define COLOR_GREEN		0x00FF00
++#define COLOR_BLUE		0x0000FF
++#define COLOR_CYAN		0x00FFFF
++#define COLOR_PINK		0xFF00FF
++#define COLOR_YELLOW		0xFFFF00
++#define COLOR_BLACK		0x000000
++#define COLOR_GREY		0x808080
++#define COLOR_WHITE		0xFFFFFF
++#define COLOR_ORANGE		0xFF9900
++#define COLOR_LIGHT_GREEN	0x00CC00
++#define COLOR_PURPLE		0x660033
++
++void nintendo3ds_bottom_setup_fb(void);
++void nintendo3ds_bottom_lcd_map_fb(void);
++void nintendo3ds_bottom_lcd_unmap_fb(void);
++
++void nintendo3ds_bottom_lcd_draw_pixel(int x, int y, unsigned int color);
++void nintendo3ds_bottom_lcd_draw_fillrect(int x, int y, int w, int h, unsigned int color);
++void nintendo3ds_bottom_lcd_clear_screen(unsigned int color);
++void nintendo3ds_bottom_lcd_draw_char(const struct font_desc *font, int x, int y, unsigned int color, char c);
++int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text);
++void nintendo3ds_bottom_lcd_draw_textf(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text, ...);
++
++#endif
+diff --git a/arch/arm/mach-ctr/include/mach/debug-macro.S b/arch/arm/mach-ctr/include/mach/debug-macro.S
+new file mode 100644
+index 000000000..486f76d99
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/debug-macro.S
+@@ -0,0 +1,47 @@
++#ifdef CONFIG_DEBUG_LL_NINTENDO3DS_ARM9
++
++#define EARLY_SHARED_BUF_PA (0x20000000)
++
++.macro	addruart,rp,rv,tmp
++	mov	\rp, #EARLY_SHARED_BUF_PA
++	mov	\rv, #(EARLY_SHARED_BUF_PA - CONFIG_PHYS_OFFSET + CONFIG_PAGE_OFFSET)
++.endm
++
++.macro	senduart,rd,rx
++	strb	\rd, [\rx]
++	# Clean and Invalidate Entire Data Cache
++	# Data Synchronization Barrier
++	mov	\rd, #0
++	mcr	p15, 0, \rd, c7, c14, 0
++	mcr 	p15, 0, \rd, c7, c10, 4
++.endm
++
++.macro	busyuart,rd,rx
++99:
++	# Invalidate Entire Data Cache
++	mov	\rd, #0
++	mcr	p15, 0, \rd, c7, c6, 0
++
++	ldrb	\rd, [\rx]
++	cmp	\rd, #0
++	bne	99b
++.endm
++
++.macro	waituart,rd,rx
++.endm
++
++#else
++
++.macro	addruart,rp,rv,tmp
++.endm
++
++.macro	senduart,rd,rx
++.endm
++
++.macro	busyuart,rd,rx
++.endm
++
++.macro	waituart,rd,rx
++.endm
++
++#endif
+diff --git a/arch/arm/mach-ctr/include/mach/entry-macro.S b/arch/arm/mach-ctr/include/mach/entry-macro.S
+new file mode 100644
+index 000000000..25c9395d8
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/entry-macro.S
+@@ -0,0 +1,12 @@
++
++
++.macro  get_irqnr_preamble, base, tmp
++ldr	\base, =0
++.endm
++
++.macro	get_irqnr_and_base, irqnr, irqstat, base, tmp
++ldr	\irqstat, [\base, #0]
++clz	\irqnr, \irqstat
++rsb	\irqnr, \irqnr, #31
++teq	\irqstat, #0
++.endm
+diff --git a/arch/arm/mach-ctr/include/mach/hardware.h b/arch/arm/mach-ctr/include/mach/hardware.h
+new file mode 100644
+index 000000000..f974274ec
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/hardware.h
+@@ -0,0 +1,19 @@
++#ifndef __ASM_ARCH_HARDWARE_H
++#define __ASM_ARCH_HARDWARE_H
++
++/* macro to get at IO space when running virtually */
++#ifdef CONFIG_MMU
++/*
++ * Statically mapped addresses:
++ *
++ * 10xx xxxx -> fbxx xxxx
++ * 1exx xxxx -> fdxx xxxx
++ * 1fxx xxxx -> fexx xxxx
++ */
++#define IO_ADDRESS(x)		(((x) & 0x03ffffff) + 0xfb000000)
++#else
++#define IO_ADDRESS(x)		(x)
++#endif
++#define __io_address(n)		IOMEM(IO_ADDRESS(n))
++
++#endif
+diff --git a/arch/arm/mach-ctr/include/mach/irqs.h b/arch/arm/mach-ctr/include/mach/irqs.h
+new file mode 100644
+index 000000000..c426b091a
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/irqs.h
+@@ -0,0 +1,8 @@
++#ifndef __ASM_ARCH_IRQS_H
++#define __ASM_ARCH_IRQS_H
++
++
++#define NR_IRQS 128
++
++
++#endif
+diff --git a/arch/arm/mach-ctr/include/mach/platform.h b/arch/arm/mach-ctr/include/mach/platform.h
+new file mode 100644
+index 000000000..faa434786
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/platform.h
+@@ -0,0 +1,44 @@
++#ifndef __ASM_ARCH_PLATFORM_H
++#define __ASM_ARCH_PLATFORM_H
++
++
++/* Memory layout */
++
++#define NINTENDO3DS_CTR_VRAM_BASE	(0x18000000)
++#define NINTENDO3DS_CTR_VRAM_SIZE	(0x00600000)
++#define NINTENDO3DS_CTR_AXI_WRAM_BASE	(0x1FF80000)
++#define NINTENDO3DS_CTR_AXI_WRAM_SIZE	(0x00080000)
++#define NINTENDO3DS_CTR_FCRAM_BASE	(0x20000000)
++#define NINTENDO3DS_CTR_FCRAM_SIZE	(0x08000000)
++
++/* PDN Registers */
++
++#define NINTENDO3DS_REG_PDN_SPI_CNT	(0x101401C0)
++
++/* GPU External registers */
++
++#define NINTENDO3DS_LCD_TOP_WIDTH	(400)
++#define NINTENDO3DS_LCD_BOT_WIDTH	(320)
++#define NINTENDO3DS_LCD_TOP_HEIGHT	(240)
++#define NINTENDO3DS_LCD_BOT_HEIGHT	(240)
++
++#define NINTENDO3DS_GPU_REG_LCD_FB_PDC0		(0x10400400)
++#define NINTENDO3DS_GPU_REG_LCD_FB_PDC1		(0x10400500)
++
++#define NINTENDO3DS_GPU_REG_LCD_FB_PDC_SIZE		(0x100)
++
++#define NINTENDO3DS_GPU_REG_LCD_FB_A_ADDR_OFFSET	(0x68)
++#define NINTENDO3DS_GPU_REG_LCD_FB_B_ADDR_OFFSET 	(0x94)
++
++/* Framebuffer setup */
++
++#define NINTENDO3DS_FB_TOP_SIZE		(NINTENDO3DS_LCD_TOP_WIDTH * NINTENDO3DS_LCD_TOP_HEIGHT * 3)
++#define NINTENDO3DS_FB_BOT_SIZE		(NINTENDO3DS_LCD_TOP_WIDTH * NINTENDO3DS_LCD_TOP_HEIGHT * 3)
++#define NINTENDO3DS_FB_TOP_LEFT1	(NINTENDO3DS_CTR_VRAM_BASE)
++#define NINTENDO3DS_FB_TOP_LEFT2	(NINTENDO3DS_FB_TOP_LEFT1  + NINTENDO3DS_FB_TOP_SIZE)
++#define NINTENDO3DS_FB_TOP_RIGHT1	(NINTENDO3DS_FB_TOP_LEFT2  + NINTENDO3DS_FB_TOP_SIZE)
++#define NINTENDO3DS_FB_TOP_RIGHT2	(NINTENDO3DS_FB_TOP_RIGHT1 + NINTENDO3DS_FB_TOP_SIZE)
++#define NINTENDO3DS_FB_BOT_1		(NINTENDO3DS_FB_TOP_RIGHT2 + NINTENDO3DS_FB_TOP_SIZE)
++#define NINTENDO3DS_FB_BOT_2		(NINTENDO3DS_FB_BOT_1      + NINTENDO3DS_FB_BOT_SIZE)
++
++#endif	/* __ASM_ARCH_PLATFORM_H */
+diff --git a/arch/arm/mach-ctr/include/mach/platsmp.h b/arch/arm/mach-ctr/include/mach/platsmp.h
+new file mode 100644
+index 000000000..57bdd83de
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/platsmp.h
+@@ -0,0 +1,8 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ *  linux/arch/arm/mach-nintendo3ds/include/mach/platsmp.h
++ *
++ *  Copyright (c) 2016 Sergi Granell <xerpi.g.12@gmail.com>
++ */
++
++extern void ctr_secondary_startup(void);
+diff --git a/arch/arm/mach-ctr/include/mach/uncompress.h b/arch/arm/mach-ctr/include/mach/uncompress.h
+new file mode 100644
+index 000000000..c9cff08d7
+--- /dev/null
++++ b/arch/arm/mach-ctr/include/mach/uncompress.h
+@@ -0,0 +1,208 @@
++//#include <mach/nintendo3ds.h>
++
++#define VRAM_BASE             (0x18000000)
++#define FB_BASE_PA            (VRAM_BASE)
++#define FB_TOP_SIZE           (400*240*3)
++#define FB_BOT_SIZE           (320*240*3)
++#define FB_TOP_LEFT1          (FB_BASE_PA)
++#define FB_TOP_LEFT2          (FB_TOP_LEFT1  + FB_TOP_SIZE)
++#define FB_TOP_RIGHT1         (FB_TOP_LEFT2  + FB_TOP_SIZE)
++#define FB_TOP_RIGHT2         (FB_TOP_RIGHT1 + FB_TOP_SIZE)
++#define FB_BOT_1              (FB_TOP_RIGHT2 + FB_TOP_SIZE)
++#define FB_BOT_2              (FB_BOT_1      + FB_BOT_SIZE)
++#define SCREEN_TOP_W  (400)
++#define SCREEN_BOT_W  (320)
++#define SCREEN_TOP_H  (240)
++#define SCREEN_BOT_H  (240)
++
++#define RED	   0xFF0000
++#define GREEN  0x00FF00
++#define BLUE   0x0000FF
++#define CYAN   0x00FFFF
++#define BLACK  0x000000
++#define WHITE  0xFFFFFF
++
++static const unsigned char msx_font[] __attribute((aligned(4))) =
++"\x00\x00\x00\x00\x00\x00\x00\x00\x3c\x42\xa5\x81\xa5\x99\x42\x3c"
++"\x3c\x7e\xdb\xff\xff\xdb\x66\x3c\x6c\xfe\xfe\xfe\x7c\x38\x10\x00"
++"\x10\x38\x7c\xfe\x7c\x38\x10\x00\x10\x38\x54\xfe\x54\x10\x38\x00"
++"\x10\x38\x7c\xfe\xfe\x10\x38\x00\x00\x00\x00\x30\x30\x00\x00\x00"
++"\xff\xff\xff\xe7\xe7\xff\xff\xff\x38\x44\x82\x82\x82\x44\x38\x00"
++"\xc7\xbb\x7d\x7d\x7d\xbb\xc7\xff\x0f\x03\x05\x79\x88\x88\x88\x70"
++"\x38\x44\x44\x44\x38\x10\x7c\x10\x30\x28\x24\x24\x28\x20\xe0\xc0"
++"\x3c\x24\x3c\x24\x24\xe4\xdc\x18\x10\x54\x38\xee\x38\x54\x10\x00"
++"\x10\x10\x10\x7c\x10\x10\x10\x10\x10\x10\x10\xff\x00\x00\x00\x00"
++"\x00\x00\x00\xff\x10\x10\x10\x10\x10\x10\x10\xf0\x10\x10\x10\x10"
++"\x10\x10\x10\x1f\x10\x10\x10\x10\x10\x10\x10\xff\x10\x10\x10\x10"
++"\x10\x10\x10\x10\x10\x10\x10\x10\x00\x00\x00\xff\x00\x00\x00\x00"
++"\x00\x00\x00\x1f\x10\x10\x10\x10\x00\x00\x00\xf0\x10\x10\x10\x10"
++"\x10\x10\x10\x1f\x00\x00\x00\x00\x10\x10\x10\xf0\x00\x00\x00\x00"
++"\x81\x42\x24\x18\x18\x24\x42\x81\x01\x02\x04\x08\x10\x20\x40\x80"
++"\x80\x40\x20\x10\x08\x04\x02\x01\x00\x10\x10\xff\x10\x10\x00\x00"
++"\x00\x00\x00\x00\x00\x00\x00\x00\x20\x20\x20\x20\x00\x00\x20\x00"
++"\x50\x50\x50\x00\x00\x00\x00\x00\x50\x50\xf8\x50\xf8\x50\x50\x00"
++"\x20\x78\xa0\x70\x28\xf0\x20\x00\xc0\xc8\x10\x20\x40\x98\x18\x00"
++"\x40\xa0\x40\xa8\x90\x98\x60\x00\x10\x20\x40\x00\x00\x00\x00\x00"
++"\x10\x20\x40\x40\x40\x20\x10\x00\x40\x20\x10\x10\x10\x20\x40\x00"
++"\x20\xa8\x70\x20\x70\xa8\x20\x00\x00\x20\x20\xf8\x20\x20\x00\x00"
++"\x00\x00\x00\x00\x00\x20\x20\x40\x00\x00\x00\x78\x00\x00\x00\x00"
++"\x00\x00\x00\x00\x00\x60\x60\x00\x00\x00\x08\x10\x20\x40\x80\x00"
++"\x70\x88\x98\xa8\xc8\x88\x70\x00\x20\x60\xa0\x20\x20\x20\xf8\x00"
++"\x70\x88\x08\x10\x60\x80\xf8\x00\x70\x88\x08\x30\x08\x88\x70\x00"
++"\x10\x30\x50\x90\xf8\x10\x10\x00\xf8\x80\xe0\x10\x08\x10\xe0\x00"
++"\x30\x40\x80\xf0\x88\x88\x70\x00\xf8\x88\x10\x20\x20\x20\x20\x00"
++"\x70\x88\x88\x70\x88\x88\x70\x00\x70\x88\x88\x78\x08\x10\x60\x00"
++"\x00\x00\x20\x00\x00\x20\x00\x00\x00\x00\x20\x00\x00\x20\x20\x40"
++"\x18\x30\x60\xc0\x60\x30\x18\x00\x00\x00\xf8\x00\xf8\x00\x00\x00"
++"\xc0\x60\x30\x18\x30\x60\xc0\x00\x70\x88\x08\x10\x20\x00\x20\x00"
++"\x70\x88\x08\x68\xa8\xa8\x70\x00\x20\x50\x88\x88\xf8\x88\x88\x00"
++"\xf0\x48\x48\x70\x48\x48\xf0\x00\x30\x48\x80\x80\x80\x48\x30\x00"
++"\xe0\x50\x48\x48\x48\x50\xe0\x00\xf8\x80\x80\xf0\x80\x80\xf8\x00"
++"\xf8\x80\x80\xf0\x80\x80\x80\x00\x70\x88\x80\xb8\x88\x88\x70\x00"
++"\x88\x88\x88\xf8\x88\x88\x88\x00\x70\x20\x20\x20\x20\x20\x70\x00"
++"\x38\x10\x10\x10\x90\x90\x60\x00\x88\x90\xa0\xc0\xa0\x90\x88\x00"
++"\x80\x80\x80\x80\x80\x80\xf8\x00\x88\xd8\xa8\xa8\x88\x88\x88\x00"
++"\x88\xc8\xc8\xa8\x98\x98\x88\x00\x70\x88\x88\x88\x88\x88\x70\x00"
++"\xf0\x88\x88\xf0\x80\x80\x80\x00\x70\x88\x88\x88\xa8\x90\x68\x00"
++"\xf0\x88\x88\xf0\xa0\x90\x88\x00\x70\x88\x80\x70\x08\x88\x70\x00"
++"\xf8\x20\x20\x20\x20\x20\x20\x00\x88\x88\x88\x88\x88\x88\x70\x00"
++"\x88\x88\x88\x88\x50\x50\x20\x00\x88\x88\x88\xa8\xa8\xd8\x88\x00"
++"\x88\x88\x50\x20\x50\x88\x88\x00\x88\x88\x88\x70\x20\x20\x20\x00"
++"\xf8\x08\x10\x20\x40\x80\xf8\x00\x70\x40\x40\x40\x40\x40\x70\x00"
++"\x00\x00\x80\x40\x20\x10\x08\x00\x70\x10\x10\x10\x10\x10\x70\x00"
++"\x20\x50\x88\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf8\x00"
++"\x40\x20\x10\x00\x00\x00\x00\x00\x00\x00\x70\x08\x78\x88\x78\x00"
++"\x80\x80\xb0\xc8\x88\xc8\xb0\x00\x00\x00\x70\x88\x80\x88\x70\x00"
++"\x08\x08\x68\x98\x88\x98\x68\x00\x00\x00\x70\x88\xf8\x80\x70\x00"
++"\x10\x28\x20\xf8\x20\x20\x20\x00\x00\x00\x68\x98\x98\x68\x08\x70"
++"\x80\x80\xf0\x88\x88\x88\x88\x00\x20\x00\x60\x20\x20\x20\x70\x00"
++"\x10\x00\x30\x10\x10\x10\x90\x60\x40\x40\x48\x50\x60\x50\x48\x00"
++"\x60\x20\x20\x20\x20\x20\x70\x00\x00\x00\xd0\xa8\xa8\xa8\xa8\x00"
++"\x00\x00\xb0\xc8\x88\x88\x88\x00\x00\x00\x70\x88\x88\x88\x70\x00"
++"\x00\x00\xb0\xc8\xc8\xb0\x80\x80\x00\x00\x68\x98\x98\x68\x08\x08"
++"\x00\x00\xb0\xc8\x80\x80\x80\x00\x00\x00\x78\x80\xf0\x08\xf0\x00"
++"\x40\x40\xf0\x40\x40\x48\x30\x00\x00\x00\x90\x90\x90\x90\x68\x00"
++"\x00\x00\x88\x88\x88\x50\x20\x00\x00\x00\x88\xa8\xa8\xa8\x50\x00"
++"\x00\x00\x88\x50\x20\x50\x88\x00\x00\x00\x88\x88\x98\x68\x08\x70"
++"\x00\x00\xf8\x10\x20\x40\xf8\x00\x18\x20\x20\x40\x20\x20\x18\x00"
++"\x20\x20\x20\x00\x20\x20\x20\x00\xc0\x20\x20\x10\x20\x20\xc0\x00"
++"\x40\xa8\x10\x00\x00\x00\x00\x00\x00\x00\x20\x50\xf8\x00\x00\x00"
++"\x70\x88\x80\x80\x88\x70\x20\x60\x90\x00\x00\x90\x90\x90\x68\x00"
++"\x10\x20\x70\x88\xf8\x80\x70\x00\x20\x50\x70\x08\x78\x88\x78\x00"
++"\x48\x00\x70\x08\x78\x88\x78\x00\x20\x10\x70\x08\x78\x88\x78\x00"
++"\x20\x00\x70\x08\x78\x88\x78\x00\x00\x70\x80\x80\x80\x70\x10\x60"
++"\x20\x50\x70\x88\xf8\x80\x70\x00\x50\x00\x70\x88\xf8\x80\x70\x00"
++"\x20\x10\x70\x88\xf8\x80\x70\x00\x50\x00\x00\x60\x20\x20\x70\x00"
++"\x20\x50\x00\x60\x20\x20\x70\x00\x40\x20\x00\x60\x20\x20\x70\x00"
++"\x50\x00\x20\x50\x88\xf8\x88\x00\x20\x00\x20\x50\x88\xf8\x88\x00"
++"\x10\x20\xf8\x80\xf0\x80\xf8\x00\x00\x00\x6c\x12\x7e\x90\x6e\x00"
++"\x3e\x50\x90\x9c\xf0\x90\x9e\x00\x60\x90\x00\x60\x90\x90\x60\x00"
++"\x90\x00\x00\x60\x90\x90\x60\x00\x40\x20\x00\x60\x90\x90\x60\x00"
++"\x40\xa0\x00\xa0\xa0\xa0\x50\x00\x40\x20\x00\xa0\xa0\xa0\x50\x00"
++"\x90\x00\x90\x90\xb0\x50\x10\xe0\x50\x00\x70\x88\x88\x88\x70\x00"
++"\x50\x00\x88\x88\x88\x88\x70\x00\x20\x20\x78\x80\x80\x78\x20\x20"
++"\x18\x24\x20\xf8\x20\xe2\x5c\x00\x88\x50\x20\xf8\x20\xf8\x20\x00"
++"\xc0\xa0\xa0\xc8\x9c\x88\x88\x8c\x18\x20\x20\xf8\x20\x20\x20\x40"
++"\x10\x20\x70\x08\x78\x88\x78\x00\x10\x20\x00\x60\x20\x20\x70\x00"
++"\x20\x40\x00\x60\x90\x90\x60\x00\x20\x40\x00\x90\x90\x90\x68\x00"
++"\x50\xa0\x00\xa0\xd0\x90\x90\x00\x28\x50\x00\xc8\xa8\x98\x88\x00"
++"\x00\x70\x08\x78\x88\x78\x00\xf8\x00\x60\x90\x90\x90\x60\x00\xf0"
++"\x20\x00\x20\x40\x80\x88\x70\x00\x00\x00\x00\xf8\x80\x80\x00\x00"
++"\x00\x00\x00\xf8\x08\x08\x00\x00\x84\x88\x90\xa8\x54\x84\x08\x1c"
++"\x84\x88\x90\xa8\x58\xa8\x3c\x08\x20\x00\x00\x20\x20\x20\x20\x00"
++"\x00\x00\x24\x48\x90\x48\x24\x00\x00\x00\x90\x48\x24\x48\x90\x00"
++"\x28\x50\x20\x50\x88\xf8\x88\x00\x28\x50\x70\x08\x78\x88\x78\x00"
++"\x28\x50\x00\x70\x20\x20\x70\x00\x28\x50\x00\x20\x20\x20\x70\x00"
++"\x28\x50\x00\x70\x88\x88\x70\x00\x50\xa0\x00\x60\x90\x90\x60\x00"
++"\x28\x50\x00\x88\x88\x88\x70\x00\x50\xa0\x00\xa0\xa0\xa0\x50\x00"
++"\xfc\x48\x48\x48\xe8\x08\x50\x20\x00\x50\x00\x50\x50\x50\x10\x20"
++"\xc0\x44\xc8\x54\xec\x54\x9e\x04\x10\xa8\x40\x00\x00\x00\x00\x00"
++"\x00\x20\x50\x88\x50\x20\x00\x00\x88\x10\x20\x40\x80\x28\x00\x00"
++"\x7c\xa8\xa8\x68\x28\x28\x28\x00\x38\x40\x30\x48\x48\x30\x08\x70"
++"\x00\x00\x00\x00\x00\x00\xff\xff\xf0\xf0\xf0\xf0\x0f\x0f\x0f\x0f"
++"\x00\x00\xff\xff\xff\xff\xff\xff\xff\xff\x00\x00\x00\x00\x00\x00"
++"\x00\x00\x00\x3c\x3c\x00\x00\x00\xff\xff\xff\xff\xff\xff\x00\x00"
++"\xc0\xc0\xc0\xc0\xc0\xc0\xc0\xc0\x0f\x0f\x0f\x0f\xf0\xf0\xf0\xf0"
++"\xfc\xfc\xfc\xfc\xfc\xfc\xfc\xfc\x03\x03\x03\x03\x03\x03\x03\x03"
++"\x3f\x3f\x3f\x3f\x3f\x3f\x3f\x3f\x11\x22\x44\x88\x11\x22\x44\x88"
++"\x88\x44\x22\x11\x88\x44\x22\x11\xfe\x7c\x38\x10\x00\x00\x00\x00"
++"\x00\x00\x00\x00\x10\x38\x7c\xfe\x80\xc0\xe0\xf0\xe0\xc0\x80\x00"
++"\x01\x03\x07\x0f\x07\x03\x01\x00\xff\x7e\x3c\x18\x18\x3c\x7e\xff"
++"\x81\xc3\xe7\xff\xff\xe7\xc3\x81\xf0\xf0\xf0\xf0\x00\x00\x00\x00"
++"\x00\x00\x00\x00\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x00\x00\x00\x00"
++"\x00\x00\x00\x00\xf0\xf0\xf0\xf0\x33\x33\xcc\xcc\x33\x33\xcc\xcc"
++"\x00\x20\x20\x50\x50\x88\xf8\x00\x20\x20\x70\x20\x70\x20\x20\x00"
++"\x00\x00\x00\x50\x88\xa8\x50\x00\xff\xff\xff\xff\xff\xff\xff\xff"
++"\x00\x00\x00\x00\xff\xff\xff\xff\xf0\xf0\xf0\xf0\xf0\xf0\xf0\xf0"
++"\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\xff\xff\xff\xff\x00\x00\x00\x00"
++"\x00\x00\x68\x90\x90\x90\x68\x00\x30\x48\x48\x70\x48\x48\x70\xc0"
++"\xf8\x88\x80\x80\x80\x80\x80\x00\xf8\x50\x50\x50\x50\x50\x98\x00"
++"\xf8\x88\x40\x20\x40\x88\xf8\x00\x00\x00\x78\x90\x90\x90\x60\x00"
++"\x00\x50\x50\x50\x50\x68\x80\x80\x00\x50\xa0\x20\x20\x20\x20\x00"
++"\xf8\x20\x70\xa8\xa8\x70\x20\xf8\x20\x50\x88\xf8\x88\x50\x20\x00"
++"\x70\x88\x88\x88\x50\x50\xd8\x00\x30\x40\x40\x20\x50\x50\x50\x20"
++"\x00\x00\x00\x50\xa8\xa8\x50\x00\x08\x70\xa8\xa8\xa8\x70\x80\x00"
++"\x38\x40\x80\xf8\x80\x40\x38\x00\x70\x88\x88\x88\x88\x88\x88\x00"
++"\x00\xf8\x00\xf8\x00\xf8\x00\x00\x20\x20\xf8\x20\x20\x00\xf8\x00"
++"\xc0\x30\x08\x30\xc0\x00\xf8\x00\x18\x60\x80\x60\x18\x00\xf8\x00"
++"\x10\x28\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\xa0\x40"
++"\x00\x20\x00\xf8\x00\x20\x00\x00\x00\x50\xa0\x00\x50\xa0\x00\x00"
++"\x00\x18\x24\x24\x18\x00\x00\x00\x00\x30\x78\x78\x30\x00\x00\x00"
++"\x00\x00\x00\x00\x30\x00\x00\x00\x3e\x20\x20\x20\xa0\x60\x20\x00"
++"\xa0\x50\x50\x50\x00\x00\x00\x00\x40\xa0\x20\x40\xe0\x00\x00\x00"
++"\x00\x38\x38\x38\x38\x38\x38\x00\x00\x00\x00\x00\x00\x00\x00";
++
++
++static void draw_plot(int x, int y, u32 color)
++{
++	u8 *base = (u8*)((SCREEN_TOP_H-y-1)*3 +x*3*SCREEN_TOP_H);
++	u8 *p1 = base + FB_TOP_LEFT1;
++	u8 *p2 = base + FB_TOP_LEFT2;
++	u8 *p3 = base + FB_TOP_RIGHT1;
++	u8 *p4 = base + FB_TOP_RIGHT2;
++	p1[0] = p2[0] = p3[0] = p4[0] = color & 0xFF;
++	p1[1] = p2[1] = p3[1] =	p4[1] = (color>>8) & 0xFF;
++	p1[2] = p2[2] = p3[2] =	p4[2] = (color>>16) & 0xFF;
++}
++
++static int font_draw_char(int x, int y, u32 color, char c)
++{
++	u8 *font = (u8*)(msx_font + c * 8);
++	int i, j;
++	for (i = 0; i < 8; ++i) {
++		for (j = 0; j < 8; ++j) {
++			draw_plot(x+j, y+i, BLACK);
++			if ((*font & (128 >> j))) draw_plot(x+j, y+i, color);
++		}
++		++font;
++	}
++	return x+8;
++}
++
++unsigned long cns_x, cns_y;
++
++static void putc(char c)
++{
++	if (c == '\n') {
++		cns_y += 10;
++	} else if (c == '\r'){
++		cns_x = 8;
++	} else if (c == '\t'){
++		cns_x += 8*4;
++	} else {
++		font_draw_char(cns_x, cns_y, WHITE, c);
++		cns_x += 8;
++	}
++	if (cns_x > (SCREEN_TOP_W-8)) cns_x = 8;
++	if (cns_y > (SCREEN_TOP_H-10)) cns_y = 8;
++}
++
++static void flush(void)
++{
++}
++
++static inline void arch_decomp_setup(void)
++{
++	cns_x = 8;
++	cns_y = 8;
++}
+diff --git a/arch/arm/mach-ctr/main_ctr.c b/arch/arm/mach-ctr/main_ctr.c
+new file mode 100644
+index 000000000..378552942
+--- /dev/null
++++ b/arch/arm/mach-ctr/main_ctr.c
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/irqchip/arm-gic.h>
++#include <linux/platform_device.h>
++
++#include <linux/clk-provider.h>
++#include <linux/dma-mapping.h>
++#include <linux/init.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++#include <asm/mach-types.h>
++#include <asm/mach/arch.h>
++#include <asm/mach/map.h>
++#include <asm/smp_twd.h>
++
++#include <mach/hardware.h>
++#include <mach/platform.h>
++#include <mach/bottom_lcd.h>
++
++static void __init ctr_pdn_setup(void)
++{
++	void __iomem *pdn_spi_cnt;
++
++	pdn_spi_cnt = ioremap(NINTENDO3DS_REG_PDN_SPI_CNT, 4);
++	iowrite16(ioread16(pdn_spi_cnt) | 7, pdn_spi_cnt);
++	iounmap(pdn_spi_cnt);
++}
++
++static void __init ctr_dt_init_machine(void)
++{
++	printk("ctr_dt_init_machine\n");
++
++	nintendo3ds_bottom_setup_fb();
++	nintendo3ds_bottom_lcd_map_fb();
++	ctr_pdn_setup();
++
++	of_platform_populate(NULL, of_default_bus_match_table, NULL, NULL);
++}
++
++static const char __initconst *ctr_dt_platform_compat[] = {
++	"nintendo,3ds",
++	NULL,
++};
++
++DT_MACHINE_START(CTR_DT, "Nintendo 3DS/CTR (Device Tree)")
++	.init_machine	= ctr_dt_init_machine,
++	.dt_compat	= ctr_dt_platform_compat,
++MACHINE_END
+diff --git a/arch/arm/mach-ctr/platsmp.c b/arch/arm/mach-ctr/platsmp.c
+new file mode 100644
+index 000000000..a02006fb5
+--- /dev/null
++++ b/arch/arm/mach-ctr/platsmp.c
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SMP support for the Nintendo 3DS
++ *
++ * Copyright (C) 2016 Sergi Granell
++ * Copyright (C) 2021 Santiago Herrera
++ * Copyright (C) 2021 Nick Desaulniers
++ */
++
++#include <linux/delay.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/mm.h>
++#include <linux/memory.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/smp.h>
++
++#include <asm/smp_scu.h>
++
++#include <mach/platsmp.h>
++
++/*
++ * CPUn waits for event
++ * [0x1FFFFFF0+ n*4] is where it expects the entrypoint.
++ */
++
++#define SECONDARY_STARTUP_ADDR(n)	(0x1FFFFFF0 + ((n)*4))
++
++static int ctr_smp_boot_secondary(unsigned int cpu,
++				    struct task_struct *idle)
++{
++	void __iomem *boot_addr;
++	boot_addr = ioremap((phys_addr_t)SECONDARY_STARTUP_ADDR(cpu),
++			       sizeof(phys_addr_t));
++
++	/* Set CPU boot address */
++	writel(virt_to_phys(ctr_secondary_startup),
++		boot_addr);
++
++	iounmap(boot_addr);
++
++	/* Trigger event */
++	sev();
++	return 0;
++}
++
++static void __init ctr_smp_prepare_cpus(unsigned int max_cpus)
++{
++	struct device_node *np;
++	void __iomem *scu_base;
++	unsigned int i, ncores;
++
++	np = of_find_compatible_node(NULL, NULL, "arm,arm11mp-scu");
++	if (np) {
++		scu_base = of_iomap(np, 0);
++		scu_enable(scu_base);
++		ncores = scu_get_core_count(scu_base);
++		for (i = 0; i != ncores; ++i)
++			set_cpu_possible(i, true);
++		of_node_put(np);
++	}
++}
++
++static const struct smp_operations ctr_smp_ops __initconst = {
++	.smp_prepare_cpus	= ctr_smp_prepare_cpus,
++	.smp_boot_secondary	= ctr_smp_boot_secondary,
++};
++CPU_METHOD_OF_DECLARE(ctr_smp, "nintendo,3ds-smp", &ctr_smp_ops);
+diff --git a/drivers/mfd/simple-mfd-i2c.c b/drivers/mfd/simple-mfd-i2c.c
+index 87f684cff..931796520 100644
+--- a/drivers/mfd/simple-mfd-i2c.c
++++ b/drivers/mfd/simple-mfd-i2c.c
+@@ -39,6 +39,7 @@ static int simple_mfd_i2c_probe(struct i2c_client *i2c)
+ 
+ static const struct of_device_id simple_mfd_i2c_of_match[] = {
+ 	{ .compatible = "kontron,sl28cpld" },
++	{ .compatible = "nintendo,3ds-mcu" },
+ 	{}
+ };
+ MODULE_DEVICE_TABLE(of, simple_mfd_i2c_of_match);
+diff --git a/drivers/platform/Kconfig b/drivers/platform/Kconfig
+index 18fc6a085..98179554f 100644
+--- a/drivers/platform/Kconfig
++++ b/drivers/platform/Kconfig
+@@ -6,6 +6,10 @@ if MIPS
+ source "drivers/platform/mips/Kconfig"
+ endif
+ 
++if ARM
++source "drivers/platform/nintendo3ds/Kconfig"
++endif
++
+ source "drivers/platform/goldfish/Kconfig"
+ 
+ source "drivers/platform/chrome/Kconfig"
+diff --git a/drivers/platform/Makefile b/drivers/platform/Makefile
+index 4de08ef4e..24f2bd63e 100644
+--- a/drivers/platform/Makefile
++++ b/drivers/platform/Makefile
+@@ -10,3 +10,4 @@ obj-$(CONFIG_OLPC_EC)		+= olpc/
+ obj-$(CONFIG_GOLDFISH)		+= goldfish/
+ obj-$(CONFIG_CHROME_PLATFORMS)	+= chrome/
+ obj-$(CONFIG_SURFACE_PLATFORMS)	+= surface/
++obj-$(CONFIG_ARCH_CTR)	+= nintendo3ds/
+diff --git a/drivers/platform/nintendo3ds/Kconfig b/drivers/platform/nintendo3ds/Kconfig
+new file mode 100755
+index 000000000..2847ba302
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/Kconfig
+@@ -0,0 +1,134 @@
++#
++# Nintendo 3DS Specific Drivers
++#
++
++menuconfig NINTENDO3DS_PLATFORM_DEVICES
++	bool "Nintendo 3DS specific device drivers"
++	depends on ARCH_CTR
++	default y
++	help
++	  Say Y here to get to use specific device drivers for the Nintendo 3DS
++	  port.
++
++	  It's highly recommended to enable all of them as built-in.
++
++
++if NINTENDO3DS_PLATFORM_DEVICES
++
++config CTR_GPIO
++	tristate "Nintendo 3DS GPIO driver"
++	select GPIOLIB
++	select GPIO_GENERIC
++	select GPIOLIB_IRQCHIP
++	default y
++	help
++	  Allows controlling the GPIO bits and can
++	  act as an interrupt controller.
++
++config CTR_SDHC
++	tristate "Nintendo 3DS SD Host Controller"
++	select MMC
++	default y
++	help
++	  Add support for driving the 3DS SD Host Controller.
++	  Note: the controller is only used for the wireless chip.
++
++config CTR_PXI
++	tristate "Nintendo 3DS VirtIO bridge"
++	select VIRTIO
++	default y
++	help
++	  TODO
++
++config CTR_SPI
++	tristate "Nintendo 3DS SPI driver"
++	depends on SPI_MASTER
++	default y
++	help
++	  Nintendo 3DS SPI bus driver.
++
++
++config CTR_TSC
++	tristate "Nintendo 3DS TSC driver"
++	depends on CTR_SPI
++	select REGMAP
++	default y
++	help
++	  Nintendo 3DS Touch & Sound Controller peripheral driver.
++
++config CTR_TSC_TOUCH
++	tristate "Nintendo 3DS touchscreen/circlepad driver"
++	depends on CTR_TSC
++	select INPUT_POLLDEV
++	select FB
++	select FRAMEBUFFER_CONSOLE
++	select FONTS
++	select FONT_10x18
++	default y
++	help
++	  TODO
++
++
++config CTR_I2C
++	tristate "Nintendo 3DS I2C driver"
++	select I2C
++	select I2C_ALGOBIT
++	select REGMAP_I2C
++	default y
++	help
++	  Nintendo 3DS I2C bus driver.
++
++
++config CTR_MCU
++	tristate "Nintendo 3DS MCU interface"
++	depends on CTR_I2C
++	select GPIOLIB
++	select REGULATOR
++	select RESET_REGULATOR
++	select REGMAP_IRQ
++	select MFD_SIMPLE_MFD_I2C
++	default y
++	help
++	  Nintendo 3DS MCU/PMIC driver.
++
++
++config CTR_MCURTC
++	tristate "Nintendo 3DS RTC driver"
++	depends on CTR_MCU
++	select RTC_CLASS
++	default y
++	help
++	  Nintendo 3DS real time clock driver.
++
++
++config CTR_MCULED
++	tristate "Nintendo 3DS LED driver"
++	depends on CTR_MCU
++	select NEW_LEDS
++	select LEDS_CLASS
++	select LEDS_CLASS_MULTICOLOR
++	default y
++	help
++	  Nintendo 3DS notification LED driver.
++
++
++config CTR_MCUCHARGER
++	tristate "Nintendo 3DS battery and AC driver"
++	depends on CTR_MCU
++	select POWER_SUPPLY
++	default y
++	help
++	  Exposes information about the current
++	  battery and charger status.
++
++
++config CTR_MCUACCEL
++	tristate "Nintendo 3DS accelerometer driver"
++	depends on CTR_MCU
++	select IIO
++	default y
++	help
++	  TODO
++
++
++endif # NINTENDO3DS_PLATFORM_DEVICES
+diff --git a/drivers/platform/nintendo3ds/Makefile b/drivers/platform/nintendo3ds/Makefile
+new file mode 100755
+index 000000000..a80a3c992
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/Makefile
+@@ -0,0 +1,21 @@
++obj-$(CONFIG_CTR_GPIO)	+= ctr_gpio.o
++
++obj-$(CONFIG_CTR_SDHC)	+= ctr_sdhc.o
++
++obj-$(CONFIG_CTR_PXI)	+= ctr_pxi.o
++
++obj-$(CONFIG_CTR_SPI)	+= ctr_spi.o
++obj-$(CONFIG_CTR_TSC)	+= ctr_tsc.o
++obj-$(CONFIG_CTR_TSC_TOUCH)	+= tsc/touch.o
++
++obj-$(CONFIG_CTR_I2C)	+= ctr_i2c.o
++
++# interrupt controller and regulator are
++# always enabled if the MCU is enabled
++obj-$(CONFIG_CTR_MCU)	+= mcu/intc.o
++obj-$(CONFIG_CTR_MCU)	+= mcu/regulator.o
++
++obj-$(CONFIG_CTR_MCUACCEL)	+= mcu/accel.o
++obj-$(CONFIG_CTR_MCULED)	+= mcu/led.o
++obj-$(CONFIG_CTR_MCURTC)	+= mcu/rtc.o
++obj-$(CONFIG_CTR_MCUCHARGER)	+= mcu/charger.o
+diff --git a/drivers/platform/nintendo3ds/ctr_gpio.c b/drivers/platform/nintendo3ds/ctr_gpio.c
+new file mode 100644
+index 000000000..d14ad2e70
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_gpio.c
+@@ -0,0 +1,225 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  ctr_gpio.c
++ *
++ *  Copyright (C) 2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3ds-gpio"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/init.h>
++#include <linux/slab.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/interrupt.h>
++#include <linux/gpio/driver.h>
++#include <linux/platform_device.h>
++#include <linux/mod_devicetable.h>
++#include <linux/irqchip/chained_irq.h>
++
++struct ctr_gpio {
++	struct device *dev;
++
++	unsigned ngpios;
++	void __iomem *dat;
++	void __iomem *dir;
++	void __iomem *irqedge;
++	void __iomem *irqenable;
++
++	struct gpio_chip gpioc;
++	struct irq_chip irqc;
++};
++
++static void ctr_gpio_irqhandler(struct irq_desc *desc)
++{
++	int i, irq;
++	unsigned long flags, pending;
++	struct ctr_gpio *gpio =
++		gpiochip_get_data(irq_desc_get_handler_data(desc));
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++
++	pending = 0;
++
++	spin_lock_irqsave(&gpio->gpioc.bgpio_lock, flags);
++	for (i = 0; i < (gpio->ngpios / 8); i++) {
++		u8 data, edge, enabled;
++		data = ioread8(gpio->dat + i);
++		edge = ioread8(gpio->irqedge + i);
++		enabled = ioread8(gpio->irqenable + i);
++		pending |= (~(data ^ edge) & enabled) << (8 * i);
++	}
++	spin_unlock_irqrestore(&gpio->gpioc.bgpio_lock, flags);
++
++	chained_irq_enter(chip, desc);
++	for_each_set_bit(irq, &pending, gpio->ngpios) {
++		generic_handle_irq(
++			irq_find_mapping(gpio->gpioc.irq.domain, irq));
++	}
++	chained_irq_exit(chip, desc);
++}
++
++static void ctr_gpio_irq_toggle(struct ctr_gpio *gpio, unsigned irq,
++				unsigned enable)
++{
++	u8 mask;
++	unsigned offset;
++	unsigned long flags;
++
++	offset = irq / 8;
++
++	spin_lock_irqsave(&gpio->gpioc.bgpio_lock, flags);
++	mask = ioread8(gpio->irqenable + offset);
++	mask = enable ? (mask | BIT(irq % 8)) : (mask & ~BIT(irq % 8));
++	iowrite8(mask, gpio->irqenable + offset);
++	spin_unlock_irqrestore(&gpio->gpioc.bgpio_lock, flags);
++}
++
++static void ctr_gpio_irq_mask(struct irq_data *data)
++{
++	struct ctr_gpio *gpio =
++		gpiochip_get_data(irq_data_get_irq_chip_data(data));
++	ctr_gpio_irq_toggle(gpio, data->hwirq, 0);
++}
++
++static void ctr_gpio_irq_unmask(struct irq_data *data)
++{
++	struct ctr_gpio *gpio =
++		gpiochip_get_data(irq_data_get_irq_chip_data(data));
++	ctr_gpio_irq_toggle(gpio, data->hwirq, 1);
++}
++
++static int ctr_gpio_irq_set_type(struct irq_data *data, unsigned int type)
++{
++	u8 mask;
++	unsigned long flags;
++	unsigned irq, offset;
++	struct ctr_gpio *gpio =
++		gpiochip_get_data(irq_data_get_irq_chip_data(data));
++
++	if (type != IRQ_TYPE_EDGE_RISING && type != IRQ_TYPE_EDGE_FALLING)
++		return -EINVAL;
++
++	irq = data->hwirq;
++	offset = irq / 8;
++
++	spin_lock_irqsave(&gpio->gpioc.bgpio_lock, flags);
++	mask = ioread8(gpio->irqedge + offset);
++
++	if (type == IRQ_TYPE_EDGE_RISING) {
++		mask |= BIT(irq % 8);
++	} else {
++		mask &= ~BIT(irq % 8);
++	}
++
++	iowrite8(mask, gpio->irqedge + offset);
++	spin_unlock_irqrestore(&gpio->gpioc.bgpio_lock, flags);
++	return 0;
++}
++
++static int ctr_gpiointc_probe(struct platform_device *pdev)
++{
++	u32 ngpios;
++	struct device *dev;
++	int err, i, irq_count;
++	struct ctr_gpio *gpio;
++	unsigned bgpio_flags, nregs;
++
++	dev = &pdev->dev;
++
++	gpio = devm_kzalloc(dev, sizeof(*gpio), GFP_KERNEL);
++	if (!gpio)
++		return -ENOMEM;
++
++	gpio->dev = dev;
++	gpio->dat = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(gpio->dat))
++		return PTR_ERR(gpio->dat);
++
++	err = of_property_read_u32(dev->of_node, "ngpios", &ngpios);
++	if (err)
++		return err;
++	if (ngpios < 1 || ngpios > 32)
++		return -EINVAL;
++
++	gpio->ngpios = ngpios;
++	nregs = ngpios / 8;
++
++	if (of_property_read_bool(dev->of_node, "interrupt-controller")) {
++		/* consider only IRQ capable chips have extra registers */
++		gpio->dir = gpio->dat + nregs;
++		gpio->irqedge = gpio->dir + nregs;
++		gpio->irqenable = gpio->irqedge + nregs;
++	} else {
++		gpio->dir = NULL;
++		gpio->irqedge = NULL;
++		gpio->irqenable = NULL;
++	}
++
++	if (of_property_read_bool(dev->of_node, "no-output")) {
++		bgpio_flags = BGPIOF_NO_OUTPUT;
++	} else {
++		bgpio_flags = 0;
++	}
++
++	err = bgpio_init(&gpio->gpioc, dev, nregs, gpio->dat, gpio->dat, NULL,
++			 gpio->dir, NULL, bgpio_flags);
++	if (err)
++		return err;
++
++	/* get all interrupt parents */
++	irq_count = platform_irq_count(pdev);
++	if (irq_count < 0)
++		return irq_count;
++
++	if (irq_count != 0) {
++		struct gpio_irq_chip *girq;
++
++		gpio->irqc.name = dev_name(dev);
++		gpio->irqc.irq_mask = ctr_gpio_irq_mask;
++		gpio->irqc.irq_unmask = ctr_gpio_irq_unmask;
++		gpio->irqc.irq_set_type = ctr_gpio_irq_set_type;
++
++		girq = &gpio->gpioc.irq;
++		girq->chip = &gpio->irqc;
++		girq->parent_handler = ctr_gpio_irqhandler;
++		girq->num_parents = irq_count;
++		girq->parents = devm_kcalloc(
++			dev, irq_count, sizeof(*girq->parents), GFP_KERNEL);
++		if (!girq->parents)
++			return -ENOMEM;
++
++		for (i = 0; i < irq_count; i++)
++			girq->parents[i] = platform_get_irq(pdev, i);
++
++		girq->default_type = IRQ_TYPE_NONE;
++		girq->handler = handle_simple_irq;
++	}
++
++	return devm_gpiochip_add_data(dev, &gpio->gpioc, gpio);
++}
++
++static const struct of_device_id ctr_gpiointc_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ctr_gpiointc_of_match);
++
++static struct platform_driver ctr_gpiointc_driver = {
++	.probe		= ctr_gpiointc_probe,
++
++	.driver		= {
++		.name	= DRIVER_NAME,
++		.owner	= THIS_MODULE,
++		.of_match_table = of_match_ptr(ctr_gpiointc_of_match),
++	},
++};
++
++module_platform_driver(ctr_gpiointc_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS GPIO driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/ctr_i2c.c b/drivers/platform/nintendo3ds/ctr_i2c.c
+new file mode 100644
+index 000000000..efff834e0
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_i2c.c
+@@ -0,0 +1,266 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  ctr_i2c.c
++ *
++ *  Copyright (C) 2020-2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3ds-i2c"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/io.h>
++#include <linux/i2c.h>
++#include <linux/init.h>
++#include <linux/slab.h>
++#include <linux/wait.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/interrupt.h>
++#include <linux/platform_device.h>
++
++/* CNT register bits */
++#define I2C_CNT_LAST	BIT(0)
++#define I2C_CNT_START	BIT(1)
++#define I2C_CNT_PAUSE	BIT(2)
++#define I2C_CNT_ERRACK	BIT(4)
++#define I2C_CNT_WRITE	(0)
++#define I2C_CNT_READ	BIT(5)
++#define I2C_CNT_IRQEN	BIT(6)
++#define I2C_CNT_BUSY	BIT(7)
++
++#define CTR_I2C_TIMEOUT	msecs_to_jiffies(100)
++
++struct ctr_i2c {
++	unsigned irq;
++	void __iomem *base;
++
++	wait_queue_head_t wq;
++	struct i2c_adapter adap;
++};
++
++static u8 ctr_i2c_read_data(struct ctr_i2c *i2c)
++{
++	return ioread8(i2c->base + 0x00);
++}
++
++static u8 ctr_i2c_read_cnt(struct ctr_i2c *i2c)
++{
++	return ioread8(i2c->base + 0x01);
++}
++
++static void ctr_i2c_write_data(struct ctr_i2c *i2c, u8 val)
++{
++	iowrite8(val, i2c->base + 0x00);
++}
++
++static void ctr_i2c_write_cnt(struct ctr_i2c *i2c, u8 val)
++{
++	iowrite8(val, i2c->base + 0x01);
++}
++
++static void ctr_i2c_write_cntex(struct ctr_i2c *i2c, u16 cntex)
++{
++	iowrite16(cntex, i2c->base + 0x02);
++}
++
++static void ctr_i2c_write_scl(struct ctr_i2c *i2c, u16 scl)
++{
++	iowrite16(scl, i2c->base + 0x04);
++}
++
++static int ctr_i2c_wait_busy(struct ctr_i2c *i2c)
++{
++	long res = wait_event_interruptible_timeout(
++		i2c->wq, !(ctr_i2c_read_cnt(i2c) & I2C_CNT_BUSY),
++		CTR_I2C_TIMEOUT);
++
++	if (res > 0)
++		return 0;
++	if (res == 0)
++		return -ETIMEDOUT;
++	return res;
++}
++
++static int ctr_i2c_send(struct ctr_i2c *i2c, u8 byte, unsigned flags)
++{
++	ctr_i2c_write_data(i2c, byte);
++	ctr_i2c_write_cnt(i2c,
++			  I2C_CNT_BUSY | I2C_CNT_IRQEN | I2C_CNT_WRITE | flags);
++	return ctr_i2c_wait_busy(i2c);
++}
++
++static int ctr_i2c_recv(struct ctr_i2c *i2c, u8 *byte, unsigned flags)
++{
++	int err;
++	ctr_i2c_write_cnt(i2c,
++			  I2C_CNT_BUSY | I2C_CNT_IRQEN | I2C_CNT_READ | flags);
++	err = ctr_i2c_wait_busy(i2c);
++	*byte = ctr_i2c_read_data(i2c);
++	return err;
++}
++
++static int ctr_i2c_select_device(struct ctr_i2c *i2c, struct i2c_msg *msg)
++{
++	return ctr_i2c_send(i2c, i2c_8bit_addr_from_msg(msg), I2C_CNT_START);
++}
++
++static int ctr_i2c_msg_read(struct ctr_i2c *i2c, u8 *buf, int len, bool last)
++{
++	int i;
++	for (i = 0; i < len; i++) {
++		unsigned flag = (last && (i == (len - 1))) ? I2C_CNT_LAST :
++							     I2C_CNT_ERRACK;
++		if (ctr_i2c_recv(i2c, &buf[i], flag))
++			return i;
++	}
++	return len;
++}
++
++static int ctr_i2c_msg_write(struct ctr_i2c *i2c, u8 *buf, int len, bool last)
++{
++	int i;
++	for (i = 0; i < len; i++) {
++		unsigned flag = (last && (i == (len - 1))) ? I2C_CNT_LAST : 0;
++		if (ctr_i2c_send(i2c, buf[i], flag))
++			return i;
++
++		if (!(ctr_i2c_read_cnt(i2c) & I2C_CNT_ERRACK)) {
++			ctr_i2c_write_cnt(i2c, I2C_CNT_BUSY | I2C_CNT_IRQEN |
++						       I2C_CNT_PAUSE |
++						       I2C_CNT_WRITE);
++			return i;
++		}
++	}
++	return len;
++}
++
++static int ctr_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
++			       int num)
++{
++	int i, plen;
++	struct i2c_msg *msg;
++	struct ctr_i2c *i2c = container_of(adap, struct ctr_i2c, adap);
++
++	if (!num)
++		return 0;
++
++	for (i = 0; i < num; i++) {
++		msg = &msgs[i];
++
++		if (!(msg->flags & I2C_M_NOSTART))
++			ctr_i2c_select_device(i2c, msg);
++
++		if (msg->len != 0) {
++			bool last = i == (num - 1);
++			if (msg->flags & I2C_M_RD) {
++				plen = ctr_i2c_msg_read(i2c, msg->buf, msg->len,
++							last);
++			} else {
++				plen = ctr_i2c_msg_write(i2c, msg->buf,
++							 msg->len, last);
++			}
++
++			if (plen != msg->len)
++				break;
++		}
++
++		msg++;
++	}
++
++	return i;
++}
++
++static u32 ctr_i2c_functionality(struct i2c_adapter *adap)
++{
++	return I2C_FUNC_I2C | I2C_FUNC_NOSTART;
++}
++
++static const struct i2c_algorithm ctr_i2c_algo = {
++	.master_xfer	= ctr_i2c_master_xfer,
++	.functionality	= ctr_i2c_functionality,
++};
++
++static irqreturn_t ctr_i2c_irq(int irq, void *data)
++{
++	struct ctr_i2c *i2c = data;
++	wake_up_interruptible(&i2c->wq);
++	return IRQ_HANDLED;
++}
++
++static int ctr_i2c_probe(struct platform_device *pdev)
++{
++	int err;
++	struct device *dev;
++	struct ctr_i2c *i2c;
++	struct i2c_adapter *adap;
++
++	dev = &pdev->dev;
++
++	i2c = devm_kzalloc(dev, sizeof(*i2c), GFP_KERNEL);
++	if (IS_ERR(i2c))
++		return PTR_ERR(i2c);
++
++	init_waitqueue_head(&i2c->wq);
++	adap = &i2c->adap;
++
++	i2c->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(i2c->base))
++		return PTR_ERR(i2c->base);
++
++	i2c->irq = platform_get_irq(pdev, 0);
++	if (!i2c->irq)
++		return -EINVAL;
++
++	err = devm_request_irq(dev, i2c->irq, ctr_i2c_irq, 0, dev_name(dev),
++			       i2c);
++	if (err)
++		return err;
++
++	/* hardware sanity reset */
++	ctr_i2c_write_cnt(i2c, 0);
++	ctr_i2c_write_cntex(i2c, BIT(1));
++	ctr_i2c_write_scl(i2c, 5 << 8);
++
++	/* setup the i2c_adapter */
++	adap->owner	= THIS_MODULE;
++	strlcpy(adap->name, dev_name(dev), sizeof(adap->name));
++	adap->dev.parent	= dev;
++	adap->dev.of_node	= dev->of_node;
++	adap->algo	= &ctr_i2c_algo;
++	adap->algo_data	= i2c;
++
++	dev_set_drvdata(dev, i2c);
++	return i2c_add_adapter(&i2c->adap);
++}
++
++static int ctr_i2c_remove(struct platform_device *pdev)
++{
++	struct ctr_i2c *i2c = platform_get_drvdata(pdev);
++	i2c_del_adapter(&i2c->adap);
++	return 0;
++}
++
++static const struct of_device_id ctr_i2c_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ctr_i2c_of_match);
++
++static struct platform_driver ctr_i2c_driver = {
++	.probe		= ctr_i2c_probe,
++	.remove		= ctr_i2c_remove,
++
++	.driver		= {
++		.name	= DRIVER_NAME,
++		.owner	= THIS_MODULE,
++		.of_match_table = of_match_ptr(ctr_i2c_of_match),
++	},
++};
++
++module_platform_driver(ctr_i2c_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS I2C bus driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/ctr_pxi.c b/drivers/platform/nintendo3ds/ctr_pxi.c
+new file mode 100644
+index 000000000..3b519cb57
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_pxi.c
+@@ -0,0 +1,671 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ *  ctr_pxi.c
++ *
++ *  Copyright (C) 2020-2021 Santiago Herrera
++ *
++ *  Based on virtio_mmio.c
++ */
++
++#define DRIVER_NAME "3ds-pxi"
++#define pr_fmt(str) DRIVER_NAME ": " str
++
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/list.h>
++#include <linux/delay.h>
++#include <linux/mutex.h>
++#include <linux/module.h>
++#include <linux/spinlock.h>
++#include <linux/interrupt.h>
++#include <linux/dma-mapping.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++
++#include <linux/virtio.h>
++#include <linux/virtio_config.h>
++#include <linux/virtio_ring.h>
++
++#include "ctr_pxi.h"
++
++#define REG_PXI_SYNCRX	0x00
++#define REG_PXI_SYNCTX	0x01
++#define REG_PXI_SYNCIRQ	0x03
++
++#define REG_PXI_CNT	0x04
++#define REG_PXI_TX	0x08
++#define REG_PXI_RX	0x0C
++
++#define PXI_CNT_TX_FULL	BIT(1)
++#define PXI_CNT_TX_IRQ	BIT(2)
++#define PXI_CNT_FIFO_FLUSH	BIT(3)
++#define PXI_CNT_RX_EMPTY	BIT(8)
++#define PXI_CNT_RX_IRQ	BIT(10)
++#define PXI_CNT_ERRACK	BIT(14)
++#define PXI_CNT_ENABLE	BIT(15)
++
++#define PXI_SYNCIRQ_TRIGGER	BIT(6)
++#define PXI_SYNCIRQ_ENABLE	BIT(7)
++
++#define PXI_FIFO_DEPTH	(16)
++
++#define PXI_FIFO_TIMEOUT	msecs_to_jiffies(1000)
++
++/**
++ * PXI hardware interfacing routines
++ */
++static int pxi_tx_full(struct pxi_host *pxi)
++{
++	return ioread16(pxi->regs + REG_PXI_CNT) & PXI_CNT_TX_FULL;
++}
++
++static int pxi_rx_empty(struct pxi_host *pxi)
++{
++	return ioread16(pxi->regs + REG_PXI_CNT) & PXI_CNT_RX_EMPTY;
++}
++
++static int pxi_check_err(struct pxi_host *pxi)
++{
++	if (unlikely(ioread32(pxi->regs + REG_PXI_CNT) & PXI_CNT_ERRACK)) {
++		iowrite32(PXI_CNT_FIFO_FLUSH | PXI_CNT_ERRACK | PXI_CNT_ENABLE,
++			  pxi->regs + REG_PXI_CNT);
++		return -EIO;
++	}
++	return 0;
++}
++
++static int pxi_txrx(struct pxi_host *pxi, const u32 *ww, int nw, u32 *wr,
++		    int nr)
++{
++	long err;
++
++	might_sleep();
++	mutex_lock(&pxi->fifo_lock);
++
++	while (nw > 0) { // send
++		err = wait_event_interruptible_timeout(
++			pxi->fifo_wq, !(pxi_tx_full(pxi)), PXI_FIFO_TIMEOUT);
++		if (unlikely(err <= 0)) {
++			err = -ETIMEDOUT;
++			goto fifo_err;
++		}
++
++		iowrite32(*(ww++), pxi->regs + REG_PXI_TX);
++
++		err = pxi_check_err(pxi);
++		if (err)
++			goto fifo_err;
++		nw--;
++	}
++
++	while (nr > 0) { // recv
++		err = wait_event_interruptible_timeout(
++			pxi->fifo_wq, !(pxi_rx_empty(pxi)), PXI_FIFO_TIMEOUT);
++		if (unlikely(err <= 0)) {
++			err = -ETIMEDOUT;
++			goto fifo_err;
++		}
++
++		*(wr++) = ioread32(pxi->regs + REG_PXI_RX);
++
++		err = pxi_check_err(pxi);
++		if (err)
++			goto fifo_err;
++		nr--;
++	}
++
++fifo_err:
++	mutex_unlock(&pxi->fifo_lock);
++	return err;
++}
++
++static void pxi_initialize_host(struct pxi_host *pxi)
++{
++	int i;
++
++	iowrite8(0, pxi->regs + REG_PXI_SYNCTX);
++	iowrite8(0, pxi->regs + REG_PXI_SYNCIRQ);
++	iowrite16(PXI_CNT_FIFO_FLUSH | PXI_CNT_ERRACK | PXI_CNT_ENABLE,
++		  pxi->regs + REG_PXI_CNT);
++
++	for (i = 0; i < PXI_FIFO_DEPTH; i++)
++		ioread32(pxi->regs + REG_PXI_RX);
++
++	iowrite16(0, pxi->regs + REG_PXI_CNT);
++
++	iowrite8(PXI_SYNCIRQ_ENABLE, pxi->regs + REG_PXI_SYNCIRQ);
++	iowrite16(PXI_CNT_RX_IRQ | PXI_CNT_TX_IRQ | PXI_CNT_ERRACK |
++			  PXI_CNT_FIFO_FLUSH | PXI_CNT_ENABLE,
++		  pxi->regs + REG_PXI_CNT);
++
++	mutex_init(&pxi->fifo_lock);
++}
++
++/**
++ * Protocol interface helpers
++ */
++static inline int vpxi_multiread_reg(struct pxi_host *pxi, int nr, u32 dev,
++				     u32 *regs, u32 *data)
++{
++	int i;
++	for (i = 0; i < nr; i++)
++		regs[i] = VPXI_CMD_READ(dev, regs[i]);
++	return pxi_txrx(pxi, regs, nr, data, nr);
++}
++
++static inline int vpxi_multiwrite_reg(struct pxi_host *pxi, int nw, u32 dev,
++				      u32 *regdata)
++{
++	int i;
++	for (i = 0; i < nw; i++)
++		regdata[i * 2] = VPXI_CMD_WRITE(dev, regdata[i * 2]);
++	return pxi_txrx(pxi, regdata, nw * 2, NULL, 0);
++}
++
++static int vpxi_read_reg(struct pxi_host *pxi, u32 dev, u32 reg, u32 *val)
++{
++	return vpxi_multiread_reg(pxi, 1, dev, &reg, val);
++}
++
++static int vpxi_write_reg(struct pxi_host *pxi, u32 dev, u32 reg, u32 val)
++{
++	u32 cmd[2] = { reg, val };
++	return vpxi_multiwrite_reg(pxi, 1, dev, cmd);
++}
++
++/*
++ * VirtIO over PXI operation implementations
++ */
++static u32 vpxi_generation(struct virtio_device *vdev)
++{
++	u32 gen;
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++	return vpxi_read_reg(pxi, vpd->id, VPXI_REG_CFG_GEN, &gen) ? 0 : gen;
++}
++
++/* TODO: add optimized versions that read on 1, 2 and 4 byte chunks */
++static void vpxi_get_config(struct virtio_device *vdev, unsigned offset,
++			    void *buf, unsigned len)
++{
++	int i;
++	u8 *bytes;
++	u32 cmd[8];
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++
++	BUG_ON(len > 8);
++
++	for (i = 0; i < len; i++)
++		cmd[i] = VPXI_REG_CFG(offset + i);
++
++	bytes = buf;
++	if (vpxi_multiread_reg(pxi, len, vpd->id, cmd, cmd)) {
++		/* set all to zero on error */
++		for (i = 0; i < len; i++)
++			bytes[i] = 0;
++	} else {
++		for (i = 0; i < len; i++)
++			bytes[i] = cmd[i];
++	}
++}
++
++static void vpxi_set_config(struct virtio_device *vdev, unsigned offset,
++			    const void *buf, unsigned len)
++{
++	int i, err;
++	u32 cmd[16];
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++
++	BUG_ON(len > 8);
++
++	for (i = 0; i < (len * 2); i += 2) {
++		cmd[i + 0] = VPXI_REG_CFG(offset + i);
++		cmd[i + 1] = *(u8 *)(buf + i);
++	}
++
++	err = vpxi_multiwrite_reg(pxi, len, vpd->id, cmd);
++}
++
++static u8 vpxi_get_status(struct virtio_device *vdev)
++{
++	int err;
++	u32 status;
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++	err = vpxi_read_reg(pxi, vpd->id, VPXI_REG_DEV_STATUS, &status);
++	if (err)
++		return ~0;
++	return status & 0xFF;
++}
++
++static void vpxi_set_status(struct virtio_device *vdev, u8 status)
++{
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++
++	BUG_ON(status == 0);
++	vpxi_write_reg(pxi, vpd->id, VPXI_REG_DEV_STATUS, status);
++}
++
++static void vpxi_reset(struct virtio_device *vdev)
++{
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++	vpxi_write_reg(pxi, vpd->id, VPXI_REG_DEV_STATUS, 0);
++}
++
++static bool vpxi_notify(struct virtqueue *vq)
++{
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vq->vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++	vpxi_write_reg(pxi, vpd->id, VPXI_REG_QUEUE_NOTIFY(vq->index), 1);
++	return true;
++}
++
++static void vpxi_del_vq(struct virtqueue *vq)
++{
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vq->vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++	struct virtio_pxi_vqinfo *info = vq->priv;
++	unsigned long flags;
++
++	spin_lock_irqsave(&vpd->lock, flags);
++	list_del(&info->node);
++	spin_unlock_irqrestore(&vpd->lock, flags);
++
++	/* deactivate the queue, delete it from the vring and free it */
++	vpxi_write_reg(pxi, vpd->id, VPXI_REG_QUEUE_READY(vq->index), 0);
++	vring_del_virtqueue(vq);
++	devm_kfree(pxi->dev, info);
++}
++
++static void vpxi_del_vqs(struct virtio_device *vdev)
++{
++	struct virtqueue *vq, *n;
++	list_for_each_entry_safe (vq, n, &vdev->vqs, list)
++		vpxi_del_vq(vq);
++}
++
++static struct virtqueue *vpxi_setup_vq(struct virtio_device *vdev,
++				       unsigned index,
++				       void (*callback)(struct virtqueue *vq),
++				       const char *name, bool ctx)
++{
++	int err;
++	u32 vregs[10];
++	unsigned long flags;
++	struct virtqueue *vq;
++	struct virtio_pxi_vqinfo *info;
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++
++	if (!name)
++		return NULL;
++
++	vregs[0] = VPXI_REG_QUEUE_READY(index);
++	vregs[1] = VPXI_REG_QUEUE_NUM_MAX(index);
++	err = vpxi_multiread_reg(pxi, 2, vpd->id, vregs, vregs);
++	if (err)
++		return ERR_PTR(err);
++
++	if (vregs[0] != 0) {
++		pr_err("queue %d is already enabled on device %d", index,
++		       vpd->id);
++		return ERR_PTR(-ENOENT);
++	}
++
++	if (vregs[1] == 0) {
++		pr_err("queue %d is zero on dev %d", index, vpd->id);
++		return ERR_PTR(-ENOENT);
++	}
++
++	info = devm_kzalloc(pxi->dev, sizeof(*info), GFP_KERNEL);
++	if (!info)
++		return ERR_PTR(-ENOMEM);
++
++	vq = vring_create_virtqueue(index, vregs[1], VPXI_VRING_ALIGN, vdev,
++				    false, true, ctx, vpxi_notify, callback,
++				    name);
++	if (!vq) {
++		devm_kfree(pxi->dev, info);
++		return ERR_PTR(-ENOMEM);
++	}
++
++	/* hardware setup */
++	vregs[0] = VPXI_REG_QUEUE_NUM_CUR(index);
++	vregs[1] = virtqueue_get_vring_size(vq);
++
++	vregs[2] = VPXI_REG_QUEUE_DESC(index);
++	vregs[3] = virtqueue_get_desc_addr(vq);
++
++	vregs[4] = VPXI_REG_QUEUE_AVAIL(index);
++	vregs[5] = virtqueue_get_avail_addr(vq);
++
++	vregs[6] = VPXI_REG_QUEUE_USED(index);
++	vregs[7] = virtqueue_get_used_addr(vq);
++
++	vregs[8] = VPXI_REG_QUEUE_READY(index);
++	vregs[9] = 1; /* READY */
++
++	err = vpxi_multiwrite_reg(pxi, 5, vpd->id, vregs);
++	if (err)
++		return ERR_PTR(err);
++
++	vq->priv = info;
++	info->vq = vq;
++
++	/* add the virtqueue to the vdev queue list */
++	spin_lock_irqsave(&vpd->lock, flags);
++	list_add(&info->node, &vpd->vqs);
++	spin_unlock_irqrestore(&vpd->lock, flags);
++
++	return vq;
++}
++
++static int vpxi_find_vqs(struct virtio_device *vdev, unsigned nvqs,
++			 struct virtqueue *vqs[], vq_callback_t *callbacks[],
++			 const char *const names[], const bool *ctx,
++			 struct irq_affinity *desc)
++{
++	int i, queue_idx = 0;
++
++	for (i = 0; i < nvqs; ++i) {
++		if (!names[i]) {
++			vqs[i] = NULL;
++			continue;
++		}
++
++		vqs[i] = vpxi_setup_vq(vdev, queue_idx++, callbacks[i],
++				       names[i], ctx ? ctx[i] : false);
++		if (IS_ERR(vqs[i])) {
++			vpxi_del_vqs(vdev);
++			return PTR_ERR(vqs[i]);
++		}
++	}
++
++	return 0;
++}
++
++static u64 vpxi_get_features(struct virtio_device *vdev)
++{
++	u32 featreg[2];
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++
++	featreg[0] = VPXI_REG_DEV_FEAT0;
++	featreg[1] = VPXI_REG_DEV_FEAT1;
++	if (vpxi_multiread_reg(pxi, 2, vpd->id, featreg, featreg))
++		return 0;
++	return ((u64)featreg[1] << 32) | featreg[0];
++}
++
++static int vpxi_finalize_features(struct virtio_device *vdev)
++{
++	u32 vdata[4];
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++
++	vring_transport_features(vdev);
++	if (!__virtio_test_bit(vdev, VIRTIO_F_VERSION_1))
++		return -EINVAL;
++
++	vdata[0] = VPXI_REG_DRV_FEAT0;
++	vdata[1] = vdev->features;
++
++	vdata[2] = VPXI_REG_DRV_FEAT1;
++	vdata[3] = vdev->features >> 32;
++	return vpxi_multiwrite_reg(pxi, 2, vpd->id, vdata);
++}
++
++static const char *vpxi_bus_name(struct virtio_device *vdev)
++{
++	struct virtio_pxi_dev *vpd = to_vpxi_dev(vdev);
++	struct pxi_host *pxi = to_pxi_host(vpd);
++	return dev_name(pxi->dev);
++}
++
++static const struct virtio_config_ops vpxi_config_ops = {
++	.reset	= vpxi_reset,
++	.get	= vpxi_get_config,
++	.set	= vpxi_set_config,
++	.generation	= vpxi_generation,
++	.get_status	= vpxi_get_status,
++	.set_status	= vpxi_set_status,
++	.find_vqs	= vpxi_find_vqs,
++	.del_vqs	= vpxi_del_vqs,
++	.get_features	= vpxi_get_features,
++	.finalize_features	= vpxi_finalize_features,
++	.bus_name	= vpxi_bus_name,
++};
++
++static u64 vpxi_get_irqbank(struct pxi_host *pxi, u32 id)
++{
++	u32 irqdata[2];
++
++	irqdata[0] = VPXI_REG_MANAGER_IRQ_VQUEUE(id);
++	irqdata[1] = VPXI_REG_MANAGER_IRQ_CONFIG(id);
++	if (vpxi_multiread_reg(pxi, 2, 0, irqdata, irqdata))
++		return 0;
++	return ((u64)irqdata[1] << 32) | irqdata[0];
++}
++
++static void vpxi_irq_worker(struct work_struct *work)
++{
++	int i;
++	u64 pending[VPXI_MAX_IRQBANK], any;
++	struct pxi_host *pxi = container_of(work, struct pxi_host, irq_worker);
++
++	any = 0;
++	for (i = 0; i < VPXI_MAX_IRQBANK; i++) {
++		/* get all pending interrupts */
++		pending[i] = vpxi_get_irqbank(pxi, i);
++		any |= pending[i];
++	}
++
++	if (!any)
++		return;
++
++	for (i = 0; i < pxi->vpd_count; i++) {
++		u32 qirq, cirq;
++		u64 pending_mask;
++		struct virtio_pxi_vqinfo *info;
++		struct virtio_pxi_dev *vpd = &pxi->vpdevs[i];
++
++		qirq = i % 32; /* queue interrupt */
++		cirq = (i % 32) + 32; /* config interrupt */
++		pending_mask = pending[i / 32];
++
++		if (pending_mask & BIT(qirq)) {
++			unsigned long flags;
++			spin_lock_irqsave(&vpd->lock, flags);
++			list_for_each_entry(info, &vpd->vqs, node)
++				vring_interrupt(0, info->vq);
++			spin_unlock_irqrestore(&vpd->lock, flags);
++		}
++
++		if (pending_mask & BIT(cirq)) {
++			virtio_config_changed(&vpd->vdev);
++		}
++	}
++
++	/* reschedule until there are no pending irqs */
++	schedule_work(&pxi->irq_worker);
++}
++
++static irqreturn_t vpxi_irq(int irq, void *data)
++{
++	struct pxi_host *pxi = data;
++	schedule_work(&pxi->irq_worker);
++	return IRQ_HANDLED;
++}
++
++static irqreturn_t pxi_txrx_fifo_irq(int irq, void *data)
++{
++	struct pxi_host *pxi = data;
++	wake_up_interruptible(&pxi->fifo_wq);
++	return IRQ_HANDLED;
++}
++
++static void vpxi_release_dev(struct device *dev)
++{
++}
++
++/* driver initialization / initial probing */
++static int pxi_init_virtio(struct pxi_host *pxi)
++{
++	int err, i;
++	u32 vdata[2];
++
++	vdata[0] = VPXI_REG_MANAGER_VERSION;
++	vdata[1] = VPXI_REG_MANAGER_DEVCOUNT;
++	err = vpxi_multiread_reg(pxi, 2, 0, vdata, vdata);
++	if (err)
++		return err;
++
++	pxi->version = vdata[0];
++	if ((pxi->version < VPXI_VERSION_MIN) ||
++	    (pxi->version > VPXI_VERSION_MAX))
++		return -ENOTSUPP;
++
++	pxi->vpd_count = vdata[1];
++	if (!pxi->vpd_count)
++		return 0;
++
++	if (pxi->vpd_count >= VPXI_MAXDEV)
++		return -EINVAL;
++
++	pxi->vpdevs = devm_kcalloc(pxi->dev, pxi->vpd_count,
++				   sizeof(struct virtio_pxi_dev), GFP_KERNEL);
++	if (!pxi->vpdevs)
++		return -ENOMEM;
++
++	err = dma_set_mask_and_coherent(pxi->dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++
++	/* acknowledge any possible pending interrupts */
++	for (i = 0; i < VPXI_MAX_IRQBANK; i++)
++		vpxi_get_irqbank(pxi, i);
++
++	for (i = 0; i < pxi->vpd_count; i++) {
++		u32 devinfo[2];
++		struct virtio_pxi_dev *vpd = &pxi->vpdevs[i];
++
++		/* initialize each virtdev present in the remote system */
++		vpd->id = i;
++		vpd->host = pxi;
++		INIT_LIST_HEAD(&vpd->vqs);
++		spin_lock_init(&vpd->lock);
++
++		vpd->vdev.dev.parent = pxi->dev;
++		vpd->vdev.dev.release = vpxi_release_dev;
++		vpd->vdev.config = &vpxi_config_ops;
++
++		/* also grab the device and vendor IDs */
++		devinfo[0] = VPXI_REG_DEVICE_ID;
++		devinfo[1] = VPXI_REG_VENDOR_ID;
++		err = vpxi_multiread_reg(pxi, 2, i, devinfo, devinfo);
++		if (err)
++			return err;
++
++		vpd->vdev.id.device = devinfo[0];
++		vpd->vdev.id.vendor = devinfo[1];
++
++		err = register_virtio_device(&vpd->vdev);
++		if (err)
++			return err;
++	}
++
++	return 0;
++}
++
++static int ctr_pxi_probe(struct platform_device *pdev)
++{
++	int err;
++	struct device *dev;
++	struct pxi_host *pxi;
++	int sync_irq, tx_irq, rx_irq;
++
++	dev = &pdev->dev;
++
++	sync_irq = platform_get_irq(pdev, 0);
++	tx_irq = platform_get_irq(pdev, 1);
++	rx_irq = platform_get_irq(pdev, 2);
++
++	if ((sync_irq < 0) || (tx_irq < 0) || (rx_irq < 0)) {
++		pr_err("failed to retrieve interrupts");
++		return -EINVAL;
++	}
++
++	pxi = devm_kzalloc(dev, sizeof(*pxi), GFP_KERNEL);
++	if (!pxi)
++		return -ENOMEM;
++
++	pxi->dev = dev;
++	pxi->tx_irq = tx_irq;
++	pxi->rx_irq = rx_irq;
++	pxi->sync_irq = sync_irq;
++	init_waitqueue_head(&pxi->fifo_wq);
++	INIT_WORK(&pxi->irq_worker, vpxi_irq_worker);
++
++	pxi->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(pxi->regs))
++		return PTR_ERR(pxi->regs);
++
++	pxi_initialize_host(pxi);
++	platform_set_drvdata(pdev, pxi);
++
++	err = devm_request_irq(&pdev->dev, sync_irq, vpxi_irq, 0, "pxi_sync",
++			       pxi);
++	if (err)
++		return err;
++
++	err = devm_request_irq(&pdev->dev, tx_irq, pxi_txrx_fifo_irq, 0,
++			       "pxi_tx", pxi);
++	if (err)
++		return err;
++
++	err = devm_request_irq(&pdev->dev, rx_irq, pxi_txrx_fifo_irq, 0,
++			       "pxi_rx", pxi);
++	if (err)
++		return err;
++
++	err = pxi_init_virtio(pxi);
++	if (err) {
++		pr_err("failed to init virtio bridge (%d)", err);
++		return err;
++	}
++
++	pr_info("discovered %d virtio devices", pxi->vpd_count);
++	return 0;
++}
++
++static int ctr_pxi_remove(struct platform_device *pdev)
++{
++	return -EINVAL;
++}
++
++static const struct of_device_id ctr_pxi_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ctr_pxi_of_match);
++
++static struct platform_driver ctr_pxi_driver = {
++	.probe	= ctr_pxi_probe,
++	.remove = ctr_pxi_remove,
++
++	.driver	= {
++		.name	= DRIVER_NAME,
++		.owner	= THIS_MODULE,
++		.of_match_table	= of_match_ptr(ctr_pxi_of_match),
++	},
++};
++module_platform_driver(ctr_pxi_driver);
++
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_DESCRIPTION("Nintendo 3DS PXI virtio bridge");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform: " DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/ctr_pxi.h b/drivers/platform/nintendo3ds/ctr_pxi.h
+new file mode 100644
+index 000000000..ee5bf1608
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_pxi.h
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  ctr_pxi.c
++ *
++ *  Copyright (C) 2020-2021 Santiago Herrera
++ *
++ *  Based on virtio_mmio.c
++ */
++
++#pragma once
++
++#define VPXI_MAXDEV	(128)
++#define VPXI_VRING_ALIGN	(PAGE_SIZE)
++
++#define VPXI_VERSION_MIN	(0x01)
++#define VPXI_VERSION_MAX	(0x01)
++
++/*
++ virtio transport protocol over PXI
++ [23:0] = 24bit payload
++ [30:24] = 7bit internal pxi device id
++ [31] = command type (0 = read, 1 = write)
++*/
++#define VPXI_CMD(dev, data, cmd)	\
++	((((cmd) & 1) << 31) | (((dev) & 0x7F) << 24) | ((data) & 0xFFFFFF))
++#define VPXI_CMD_READ(dev, data)	VPXI_CMD(dev, data, 0)
++#define VPXI_CMD_WRITE(dev, data)	VPXI_CMD(dev, data, 1)
++
++#define VPXI_RTYPE_DEVICE	0
++#define VPXI_RTYPE_CONFIG	1
++#define VPXI_RTYPE_QUEUE	2
++#define VPXI_RTYPE_MANAGER	3
++
++/* virtio transport registers */
++
++/*
++ device register cmd format:
++ 	[1:0] = VPXI_RTYPE_DEVICE
++ 	[15:2] = device register
++ 	[24:16] = reserved, SBZ
++*/
++#define VPXI_REG_DEV(reg)	((((reg) & 0x3FFF) << 2) | VPXI_RTYPE_DEVICE)
++#define VPXI_REG_DEVICE_ID	VPXI_REG_DEV(0x00)
++#define VPXI_REG_VENDOR_ID	VPXI_REG_DEV(0x01)
++#define VPXI_REG_DEV_STATUS	VPXI_REG_DEV(0x02)
++#define VPXI_REG_DEV_FEAT0	VPXI_REG_DEV(0x03)
++#define VPXI_REG_DEV_FEAT1	VPXI_REG_DEV(0x04)
++#define VPXI_REG_DRV_FEAT0	VPXI_REG_DEV(0x05)
++#define VPXI_REG_DRV_FEAT1	VPXI_REG_DEV(0x06)
++#define VPXI_REG_CFG_GEN	VPXI_REG_DEV(0x07)
++
++/*
++ config register cmd format:
++ 	[1:0] = VPXI_RTYPE_CONFIG
++ 	[15:2] = register offset
++ 	[24:15] = reserved, SBZ
++*/
++#define VPXI_REG_CFG(reg)	((((reg) & 0x3FFF) << 2) | VPXI_RTYPE_CONFIG)
++
++/*
++ queue register cmd format:
++ 	[1:0] = VPXI_RTYPE_QUEUE
++ 	[8:2] = queue index
++ 	[15:9] = queue register
++ 	[24:16] = reserved, SBZ
++*/
++#define VPXI_REG_QUEUE(qidx, reg)	\
++	((((reg) & 0x7F) << 9) | (((qidx) & 0x7F) << 2) | VPXI_RTYPE_QUEUE)
++
++#define VPXI_REG_QUEUE_NUM_MAX(q)	VPXI_REG_QUEUE(q, 0x00)
++#define VPXI_REG_QUEUE_NUM_CUR(q)	VPXI_REG_QUEUE(q, 0x01)
++#define VPXI_REG_QUEUE_READY(q)		VPXI_REG_QUEUE(q, 0x02)
++#define VPXI_REG_QUEUE_NOTIFY(q)	VPXI_REG_QUEUE(q, 0x03)
++#define VPXI_REG_QUEUE_DESC(q)	VPXI_REG_QUEUE(q, 0x04)
++#define VPXI_REG_QUEUE_AVAIL(q)	VPXI_REG_QUEUE(q, 0x05)
++#define VPXI_REG_QUEUE_USED(q)	VPXI_REG_QUEUE(q, 0x06)
++
++/*
++ manager register cmd format:
++ 	[1:0] = VPXI_RTYPE_MANAGER
++ 	[15:2] = register
++ 	[24:16] = reserved, SBZ
++ */
++#define VPXI_REG_MANAGER(reg)	((((reg) & 0x3FFF) << 2) | VPXI_RTYPE_MANAGER)
++
++#define VPXI_REG_MANAGER_VERSION	VPXI_REG_MANAGER(0x00)
++#define VPXI_REG_MANAGER_DEVCOUNT	VPXI_REG_MANAGER(0x01)
++#define VPXI_REG_MANAGER_IRQ_VQUEUE(b)	VPXI_REG_MANAGER(0x08 + ((b) & 3))
++#define VPXI_REG_MANAGER_IRQ_CONFIG(b)	VPXI_REG_MANAGER(0x0C + ((b) & 3))
++
++/* 32 int bits per register */
++#define VPXI_MAX_IRQBANK	(VPXI_MAXDEV / 32)
++
++#define to_vpxi_dev(_vd) \
++	container_of(_vd, struct virtio_pxi_dev, vdev)
++
++#define to_pxi_host(_vd) \
++	((_vd)->host)
++
++struct virtio_pxi_dev {
++	unsigned id;
++	struct pxi_host *host;
++
++	spinlock_t lock;
++	struct list_head vqs;
++	struct virtio_device vdev;
++};
++
++struct virtio_pxi_vqinfo {
++	struct list_head node;
++	struct virtqueue *vq;
++};
++
++struct pxi_host {
++	struct device *dev;
++	void __iomem *regs;
++
++	int sync_irq;
++	int tx_irq;
++	int rx_irq;
++
++	struct mutex fifo_lock;
++	wait_queue_head_t fifo_wq;
++
++	struct work_struct irq_worker;
++
++	unsigned version;
++	unsigned vpd_count;
++	struct virtio_pxi_dev *vpdevs;
++};
+diff --git a/drivers/platform/nintendo3ds/ctr_sdhc.c b/drivers/platform/nintendo3ds/ctr_sdhc.c
+new file mode 100644
+index 000000000..41043bfc6
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_sdhc.c
+@@ -0,0 +1,594 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ *  Nintendo 3DS Secure Digital Host Controller driver
++ *
++ *  Copyright (C) 2021 Santiago Herrera
++ *
++ *  Based on toshsd.c, copyright (C) 2014 Ondrej Zary and 2007 Richard Betts
++ */
++
++#define DRIVER_NAME "3ds-sdhc"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/module.h>
++#include <linux/mmc/mmc.h>
++#include <linux/mmc/host.h>
++#include <linux/mmc/sdio.h>
++#include <linux/interrupt.h>
++#include <linux/pm_runtime.h>
++#include <linux/scatterlist.h>
++#include <linux/platform_device.h>
++#include <linux/mod_devicetable.h>
++
++#include "ctr_sdhc.h"
++
++#define SDHC_ERR_MASK                                                          \
++	(SDHC_ERR_BAD_CMD | SDHC_ERR_CRC_FAIL | SDHC_ERR_STOP_BIT |            \
++	 SDHC_ERR_DATATIMEOUT | SDHC_ERR_TX_OVERFLOW | SDHC_ERR_RX_UNDERRUN |  \
++	 SDHC_ERR_CMD_TIMEOUT | SDHC_ERR_ILLEGAL_ACC)
++
++#define SDHC_DEFAULT_IRQMASK                                                   \
++	(SDHC_STAT_CMDRESPEND | SDHC_STAT_DATA_END | SDHC_STAT_RX_READY |      \
++	 SDHC_STAT_TX_REQUEST | SDHC_STAT_CARDREMOVE | SDHC_STAT_CARDINSERT |  \
++	 SDHC_ERR_MASK)
++
++static void ctr_sdhc_reset(struct ctr_sdhc *host)
++{
++	/* reset controller */
++	iowrite16(0, host->regs + SDHC_SOFTRESET);
++	iowrite16(1, host->regs + SDHC_SOFTRESET);
++
++	/* clear registers */
++	iowrite16(0, host->regs + SDHC_CARD_PORTSEL);
++	iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
++	iowrite32(0, host->regs + SDHC_ERROR_STATUS);
++	iowrite16(0, host->regs + SDHC_STOP_INTERNAL);
++
++	iowrite16(0, host->regs + SDHC_DATA16_BLK_CNT);
++	iowrite16(0, host->regs + SDHC_DATA16_BLK_LEN);
++
++	iowrite16(0, host->regs + SDHC_DATA32_BLK_CNT);
++	iowrite16(0, host->regs + SDHC_DATA32_BLK_LEN);
++
++	/* use the 16bit FIFO at all times */
++	iowrite16(0, host->regs + SDHC_DATA_CTL);
++	iowrite16(0, host->regs + SDHC_DATA32_CTL);
++
++	/* set interrupt masks */
++	iowrite32(~SDHC_DEFAULT_IRQMASK, host->regs + SDHC_IRQ_MASK);
++	iowrite32(0, host->regs + SDHC_IRQ_STAT);
++
++	iowrite16(SDHC_CARD_OPTION_1BIT | SDHC_CARD_OPTION_NOC2,
++		  host->regs + SDHC_CARD_OPTION);
++}
++
++static void __ctr_sdhc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
++{
++	struct ctr_sdhc *host = mmc_priv(mmc);
++
++	switch (ios->power_mode) {
++	case MMC_POWER_OFF:
++		mdelay(1);
++		iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
++		return;
++	case MMC_POWER_UP:
++		break;
++	case MMC_POWER_ON:
++		mdelay(20);
++		break;
++	}
++
++	if (ios->clock) {
++		u16 clk_ctl;
++		int clk_div = -1;
++		unsigned clk_fit = clk_get_rate(host->sdclk) / 2;
++
++		while ((ios->clock < clk_fit) && (clk_div < 7)) {
++			clk_div++;
++			clk_fit >>= 1;
++		}
++
++		clk_ctl = BIT(clk_div + 2) >> 2;
++		clk_ctl |= SDHC_CARD_CLKCTL_PIN_ENABLE;
++		iowrite16(clk_ctl, host->regs + SDHC_CARD_CLKCTL);
++		mdelay(5);
++	} else {
++		iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
++	}
++
++	switch (ios->bus_width) {
++	default:
++		dev_err(host->dev, "invalid bus width %d\n", ios->bus_width);
++		break;
++
++	case MMC_BUS_WIDTH_1:
++		iowrite16(SDHC_CARD_OPTION_RETRIES(14) |
++				  SDHC_CARD_OPTION_TIMEOUT(14) |
++				  SDHC_CARD_OPTION_NOC2 | SDHC_CARD_OPTION_1BIT,
++			  host->regs + SDHC_CARD_OPTION);
++		break;
++	case MMC_BUS_WIDTH_4:
++		iowrite16(SDHC_CARD_OPTION_RETRIES(14) |
++				  SDHC_CARD_OPTION_TIMEOUT(14) |
++				  SDHC_CARD_OPTION_NOC2 | SDHC_CARD_OPTION_4BIT,
++			  host->regs + SDHC_CARD_OPTION);
++		break;
++	}
++}
++
++static void ctr_sdhc_finish_request(struct ctr_sdhc *host)
++{
++	struct mmc_request *mrq = host->mrq;
++
++	host->mrq = NULL;
++	host->cmd = NULL;
++	host->data = NULL;
++
++	mmc_request_done(host->mmc, mrq);
++}
++
++static void ctr_sdhc_data_end_irq(struct ctr_sdhc *host)
++{
++	struct mmc_data *data = host->data;
++
++	host->data = NULL;
++
++	if (!data) {
++		dev_warn(host->dev, "Spurious data end IRQ\n");
++		return;
++	}
++
++	if (data->error == 0)
++		data->bytes_xfered = data->blocks * data->blksz;
++	else
++		data->bytes_xfered = 0;
++
++	dev_dbg(host->dev, "Completed data request xfr=%d\n",
++		data->bytes_xfered);
++
++	ctr_sdhc_finish_request(host);
++}
++
++static irqreturn_t ctr_sdhc_thread_irq(int irq, void *dev_id)
++{
++	struct ctr_sdhc *host = dev_id;
++	struct mmc_data *data = host->data;
++	struct sg_mapping_iter *sg_miter = &host->sg_miter;
++	u8 *buf;
++	int count;
++	unsigned long flags;
++
++	if (!data) {
++		dev_warn(host->dev, "Spurious Data IRQ\n");
++		if (host->cmd) {
++			host->cmd->error = -EIO;
++			ctr_sdhc_finish_request(host);
++		}
++		return IRQ_NONE;
++	}
++	spin_lock_irqsave(&host->lock, flags);
++
++	if (!sg_miter_next(sg_miter))
++		goto done;
++
++	buf = sg_miter->addr;
++
++	count = sg_miter->length;
++	if (count > data->blksz)
++		count = data->blksz;
++
++	dev_dbg(host->dev, "count: %08x, flags %08x\n", count, data->flags);
++
++	if (data->flags & MMC_DATA_READ) {
++		ioread16_rep(host->regs + SDHC_DATA16_FIFO_PORT, buf,
++			     count >> 1);
++	} else {
++		iowrite16_rep(host->regs + SDHC_DATA16_FIFO_PORT, buf,
++			      count >> 1);
++	}
++
++	sg_miter->consumed = count;
++	sg_miter_stop(sg_miter);
++
++done:
++	spin_unlock_irqrestore(&host->lock, flags);
++	return IRQ_HANDLED;
++}
++
++static void ctr_sdhc_respend_irq(struct ctr_sdhc *host)
++{
++	struct mmc_command *cmd = host->cmd;
++	u32 response[4], *respbuf, i, reg;
++
++	if (!host->cmd) {
++		dev_err(host->dev, "Spurious CMD irq\n");
++		return;
++	}
++
++	respbuf = (u32*)cmd->resp;
++	host->cmd = NULL;
++
++	for (i = 0, reg = SDHC_CMD_RESPONSE; i < 4; i++, reg += 4)
++		response[i] = ioread32(host->regs + reg);
++
++	if (cmd->flags & MMC_RSP_PRESENT && cmd->flags & MMC_RSP_136) {
++		respbuf[0] = (response[3] << 8) | (response[2] >> 24);
++		respbuf[1] = (response[2] << 8) | (response[1] >> 24);
++		respbuf[2] = (response[1] << 8) | (response[0] >> 24);
++		respbuf[3] = response[0] << 8;
++	} else if (cmd->flags & MMC_RSP_PRESENT) {
++		respbuf[0] = response[0];
++	}
++
++	dev_dbg(host->dev, "Command IRQ complete %d %d %x\n", cmd->opcode,
++		cmd->error, cmd->flags);
++
++	/* If there is data to handle we will
++	 * finish the request in the data end irq handler.*/
++	if (host->data)
++		return;
++
++	ctr_sdhc_finish_request(host);
++}
++
++static irqreturn_t ctr_sdhc_irq(int irq, void *dev_id)
++{
++	struct ctr_sdhc *host = dev_id;
++	u32 int_reg, int_data;
++	int error = 0, ret = IRQ_HANDLED;
++
++	spin_lock(&host->lock);
++
++	int_reg = ioread32(host->regs + SDHC_IRQ_STAT);
++	int_data = ioread16(host->regs + SDHC_DATA32_CTL);
++
++	dev_dbg(host->dev, "IRQ status: %x\n", int_reg);
++
++	if (!int_reg) {
++		ret = IRQ_NONE;
++		goto irq_end;
++	}
++
++	iowrite32(~(int_reg & SDHC_DEFAULT_IRQMASK),
++		  host->regs + SDHC_IRQ_STAT);
++
++	if (int_reg & (SDHC_STAT_CARDREMOVE | SDHC_STAT_CARDINSERT)) {
++		if (int_reg & SDHC_STAT_CARDPRESENT)
++			ctr_sdhc_reset(host);
++		mmc_detect_change(host->mmc, 1);
++	}
++
++	if (int_reg & SDHC_ERR_CMD_TIMEOUT) {
++		error = -ETIMEDOUT;
++	} else if (int_reg & SDHC_ERR_CRC_FAIL) {
++		error = -EILSEQ;
++	} else if (int_reg & SDHC_ERR_MASK) {
++		dev_err(host->dev, "buffer error: %08X\n",
++			int_reg & SDHC_ERR_MASK);
++		dev_err(host->dev, "detail error status %08X\n",
++			ioread32(host->regs + SDHC_ERROR_STATUS));
++		error = -EIO;
++	}
++
++	if (error) {
++		if (host->cmd)
++			host->cmd->error = error;
++
++		if (error != -ETIMEDOUT) {
++			ctr_sdhc_reset(host);
++			__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios);
++			goto irq_end;
++		}
++	}
++
++	if (int_reg & (SDHC_STAT_RX_READY | SDHC_STAT_TX_REQUEST)) {
++		ret = IRQ_WAKE_THREAD;
++		goto irq_end;
++	}
++
++	if (int_reg & SDHC_STAT_CMDRESPEND)
++		ctr_sdhc_respend_irq(host);
++
++	if (int_reg & SDHC_STAT_DATA_END)
++		ctr_sdhc_data_end_irq(host);
++
++irq_end:
++	spin_unlock(&host->lock);
++	return ret;
++}
++
++static irqreturn_t ctr_sdhc_sdio_irq(int irq, void *data)
++{
++	struct ctr_sdhc *host = data;
++	u32 mask = ioread16(host->regs + SDHC_CARD_IRQ_STAT) & BIT(0);
++	iowrite16(~mask, host->regs + SDHC_CARD_IRQ_STAT);
++	if (mask) {
++		mmc_signal_sdio_irq(host->mmc);
++		return IRQ_HANDLED;
++	}
++	return IRQ_NONE;
++}
++
++static void ctr_sdhc_start_cmd(struct ctr_sdhc *host, struct mmc_command *cmd)
++{
++	struct mmc_data *data = host->data;
++	int c = cmd->opcode;
++
++	dev_dbg(host->dev, "Command opcode: %d\n", cmd->opcode);
++
++	if (cmd->opcode == MMC_STOP_TRANSMISSION) {
++		iowrite16(SDHC_STOP_INTERNAL_ISSUE,
++			  host->regs + SDHC_STOP_INTERNAL);
++
++		cmd->resp[0] = cmd->opcode;
++		cmd->resp[1] = 0;
++		cmd->resp[2] = 0;
++		cmd->resp[3] = 0;
++
++		ctr_sdhc_finish_request(host);
++		return;
++	}
++
++	switch (mmc_resp_type(cmd)) {
++	case MMC_RSP_NONE:
++		c |= SDHC_CMDRSP_NONE;
++		break;
++	case MMC_RSP_R1:
++		c |= SDHC_CMDRSP_R1;
++		break;
++	case MMC_RSP_R1B:
++		c |= SDHC_CMDRSP_R1B;
++		break;
++	case MMC_RSP_R2:
++		c |= SDHC_CMDRSP_R2;
++		break;
++	case MMC_RSP_R3:
++		c |= SDHC_CMDRSP_R3;
++		break;
++
++	default:
++		dev_err(host->dev, "Unknown response type %d\n",
++			mmc_resp_type(cmd));
++		break;
++	}
++
++	host->cmd = cmd;
++
++	if (cmd->opcode == SD_IO_RW_EXTENDED)
++		c |= SDHC_CMD_SECURE;
++
++	if (cmd->opcode == SD_IO_RW_DIRECT)
++		c |= SDHC_CMD_SECURE;
++
++	if (cmd->opcode == MMC_APP_CMD)
++		c |= SDHC_CMDTYPE_APP;
++
++	if (cmd->opcode == MMC_GO_IDLE_STATE)
++		c |= SDHC_CMDRSP_NONE;
++
++	if (data) {
++		c |= SDHC_CMD_DATA_XFER;
++
++		if (data->blocks > 0) {
++			iowrite16(SDHC_STOP_INTERNAL_ENABLE,
++				  host->regs + SDHC_STOP_INTERNAL);
++			c |= SDHC_CMD_DATA_MULTI;
++		} else {
++			iowrite16(0, host->regs + SDHC_STOP_INTERNAL);
++		}
++
++		if (data->flags & MMC_DATA_READ)
++			c |= SDHC_CMD_DATA_READ;
++	}
++
++	iowrite32(cmd->arg, host->regs + SDHC_CMD_PARAM);
++	iowrite16(c, host->regs + SDHC_CMD);
++}
++
++static void ctr_sdhc_start_data(struct ctr_sdhc *host, struct mmc_data *data)
++{
++	unsigned int flags = SG_MITER_ATOMIC;
++
++	dev_dbg(host->dev,
++		"setup data transfer: blocksize %08x "
++		"nr_blocks %d, offset: %08x\n",
++		data->blksz, data->blocks, data->sg->offset);
++
++	host->data = data;
++
++	if (data->flags & MMC_DATA_READ)
++		flags |= SG_MITER_TO_SG;
++	else
++		flags |= SG_MITER_FROM_SG;
++
++	sg_miter_start(&host->sg_miter, data->sg, data->sg_len, flags);
++
++	iowrite16(data->blksz, host->regs + SDHC_DATA16_BLK_LEN);
++	iowrite16(data->blocks, host->regs + SDHC_DATA16_BLK_CNT);
++}
++
++/* Process requests from the MMC layer */
++static void ctr_sdhc_request(struct mmc_host *mmc, struct mmc_request *mrq)
++{
++	struct ctr_sdhc *host = mmc_priv(mmc);
++	unsigned long flags;
++
++	if (!(ioread16(host->regs + SDHC_IRQ_STAT) & SDHC_STAT_CARDPRESENT)) {
++		mrq->cmd->error = -ENOMEDIUM;
++		mmc_request_done(mmc, mrq);
++		return;
++	}
++
++	spin_lock_irqsave(&host->lock, flags);
++
++	WARN_ON(host->mrq != NULL);
++
++	host->mrq = mrq;
++
++	if (mrq->data)
++		ctr_sdhc_start_data(host, mrq->data);
++
++	ctr_sdhc_start_cmd(host, mrq->cmd);
++
++	spin_unlock_irqrestore(&host->lock, flags);
++}
++
++static void ctr_sdhc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
++{
++	struct ctr_sdhc *host = mmc_priv(mmc);
++	unsigned long flags;
++
++	spin_lock_irqsave(&host->lock, flags);
++	__ctr_sdhc_set_ios(mmc, ios);
++	spin_unlock_irqrestore(&host->lock, flags);
++}
++
++static int ctr_sdhc_get_ro(struct mmc_host *mmc)
++{
++	struct ctr_sdhc *host = mmc_priv(mmc);
++	return !(ioread16(host->regs + SDHC_IRQ_STAT) & SDHC_STAT_WRITEPROT);
++}
++
++static int ctr_sdhc_get_cd(struct mmc_host *mmc)
++{
++	struct ctr_sdhc *host = mmc_priv(mmc);
++	return !!(ioread16(host->regs + SDHC_IRQ_STAT) & SDHC_STAT_CARDPRESENT);
++}
++
++static void ctr_sdhc_enable_sdio_irq(struct mmc_host *mmc, int enable)
++{
++	struct ctr_sdhc *host = mmc_priv(mmc);
++	pr_err("ctr_sdhc_enable_sdio_irq %d\n", enable);
++	if (enable) {
++		iowrite16(1, host->regs + SDHC_CARD_IRQ_CTL);
++		iowrite16(~1, host->regs + SDHC_CARD_IRQ_MASK);
++	} else {
++		iowrite16(0, host->regs + SDHC_CARD_IRQ_CTL);
++		iowrite16(~0, host->regs + SDHC_CARD_IRQ_MASK);
++	}
++}
++
++static const struct mmc_host_ops ctr_sdhc_ops = {
++	.request = ctr_sdhc_request,
++	.set_ios = ctr_sdhc_set_ios,
++	.get_ro = ctr_sdhc_get_ro,
++	.get_cd = ctr_sdhc_get_cd,
++	.enable_sdio_irq = ctr_sdhc_enable_sdio_irq,
++};
++
++#ifdef CONFIG_PM_SLEEP
++static int ctr_sdhc_pm_suspend(struct device *dev)
++{
++	struct ctr_sdhc *host = dev_get_drvdata(dev);
++	iowrite32(~0, host->regs + SDHC_IRQ_MASK);
++	iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
++	return 0;
++}
++
++static int ctr_sdhc_pm_resume(struct device *dev)
++{
++	struct ctr_sdhc *host = dev_get_drvdata(dev);
++	ctr_sdhc_reset(host);
++	return 0;
++}
++#endif /* CONFIG_PM_SLEEP */
++
++static int ctr_sdhc_probe(struct platform_device *pdev)
++{
++	int ret;
++	struct clk *sdclk;
++	struct device *dev;
++	struct mmc_host *mmc;
++	unsigned long clkrate;
++	struct ctr_sdhc *host;
++
++	dev = &pdev->dev;
++
++	sdclk = devm_clk_get(dev, NULL);
++	if (IS_ERR(sdclk))
++		return PTR_ERR(sdclk);
++
++	ret = clk_prepare_enable(sdclk);
++	if (ret)
++		return ret;
++	clkrate = clk_get_rate(sdclk);
++
++	mmc = mmc_alloc_host(sizeof(struct ctr_sdhc), dev);
++	if (!mmc)
++		return -ENOMEM;
++
++	host = mmc_priv(mmc);
++	host->mmc = mmc;
++	host->sdclk = sdclk;
++
++	host->dev = dev;
++	platform_set_drvdata(pdev, host);
++
++	host->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(host->regs)) {
++		ret = -ENOMEM;
++		goto free_mmc;
++	}
++
++	mmc->ops = &ctr_sdhc_ops;
++	mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_SDIO_IRQ;
++	mmc->ocr_avail = MMC_VDD_32_33;
++	mmc->max_blk_size = 0x200;
++	mmc->max_blk_count = 0xFFFF;
++
++	mmc->f_min = clkrate / 512;
++	mmc->f_max = clkrate / 2;
++
++	spin_lock_init(&host->lock);
++
++	ctr_sdhc_reset(host);
++
++	ret = devm_request_threaded_irq(dev, platform_get_irq(pdev, 0),
++					ctr_sdhc_irq, ctr_sdhc_thread_irq,
++					IRQF_SHARED, DRIVER_NAME, host);
++	if (ret)
++		goto free_mmc;
++
++	ret = devm_request_irq(dev, platform_get_irq(pdev, 1),
++			       ctr_sdhc_sdio_irq, 0, DRIVER_NAME, host);
++	if (ret)
++		goto free_mmc;
++
++	mmc_add_host(mmc);
++	pm_suspend_ignore_children(&pdev->dev, 1);
++	return 0;
++
++free_mmc:
++	mmc_free_host(mmc);
++	return ret;
++}
++
++static const struct dev_pm_ops ctr_sdhc_pm_ops = { SET_SYSTEM_SLEEP_PM_OPS(
++	ctr_sdhc_pm_suspend, ctr_sdhc_pm_resume) };
++
++static const struct of_device_id ctr_sdhc_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ctr_sdhc_of_match);
++
++static struct platform_driver ctr_sdhc_driver = {
++	.probe = ctr_sdhc_probe,
++
++	.driver = { .name = DRIVER_NAME,
++		    .owner = THIS_MODULE,
++		    .of_match_table = of_match_ptr(ctr_sdhc_of_match),
++		    .pm = &ctr_sdhc_pm_ops },
++};
++
++module_platform_driver(ctr_sdhc_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS SDHC driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/ctr_sdhc.h b/drivers/platform/nintendo3ds/ctr_sdhc.h
+new file mode 100644
+index 000000000..2ff836103
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_sdhc.h
+@@ -0,0 +1,145 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  Nintendo 3DS Secure Digital Host Controller driver
++ *
++ *  Copyright (C) 2021 Santiago Herrera
++ */
++
++/*
++ * SD CMD flags
++ */
++#define SDHC_CMD_MASK	(0x3F)
++
++#define SDHC_CMDTYPE_CMD	(0 << 6)
++#define SDHC_CMDTYPE_APP	(1 << 6)
++
++#define SDHC_CMDRSP_AUTO	(0 << 8)
++#define SDHC_CMDRSP_NONE	(3 << 8)
++#define SDHC_CMDRSP_R1	(4 << 8)
++#define SDHC_CMDRSP_R1B	(5 << 8)
++#define SDHC_CMDRSP_R2	(6 << 8)
++#define SDHC_CMDRSP_R3	(7 << 8)
++#define SDHC_CMDRSP_R6	(4 << 8)
++#define SDHC_CMDRSP_R7	(4 << 8)
++#define SDHC_CMDRSP_MASK	(7 << 8)
++
++#define SDHC_CMD_DATA_XFER	BIT(11)
++#define SDHC_CMD_DATA_READ	BIT(12)
++#define SDHC_CMD_DATA_MULTI	BIT(13)
++#define SDHC_CMD_SECURE	BIT(14)
++
++#define SDHC_CMD_IS_READ(c)	\
++	(((c) & SDHC_CMD_DATA_XFER) && ((c) & SDHC_CMD_DATA_READ))
++
++#define SDHC_CMD_IS_WRITE(c)	\
++	(((c) & SDHC_CMD_DATA_XFER) && !((c) & SDHC_CMD_DATA_READ))
++
++enum {
++	SDHC_STAT_CMDRESPEND	= BIT(0),
++	SDHC_STAT_DATA_END	= BIT(2),
++	SDHC_STAT_CARDREMOVE	= BIT(3),
++	SDHC_STAT_CARDINSERT	= BIT(4),
++	SDHC_STAT_CARDPRESENT	= BIT(5),
++	SDHC_STAT_WRITEPROT	= BIT(7),
++
++	SDHC_STAT_RX_READY	= BIT(24),
++	SDHC_STAT_TX_REQUEST	= BIT(25),
++	SDHC_STAT_CMD_READY	= BIT(29),
++	SDHC_STAT_CMD_BUSY	= BIT(30),
++
++	SDHC_ERR_BAD_CMD	= BIT(16),
++	SDHC_ERR_CRC_FAIL	= BIT(17),
++	SDHC_ERR_STOP_BIT	= BIT(18),
++	SDHC_ERR_DATATIMEOUT	= BIT(19),
++	SDHC_ERR_TX_OVERFLOW	= BIT(20),
++	SDHC_ERR_RX_UNDERRUN	= BIT(21),
++	SDHC_ERR_CMD_TIMEOUT	= BIT(22),
++	SDHC_ERR_ILLEGAL_ACC	= BIT(31),
++};
++
++enum {
++	SDHC_CMD	= 0x00,
++	SDHC_CMD_PARAM = 0x04,
++	SDHC_CMD_RESPONSE	= 0x0C,
++	SDHC_STOP_INTERNAL	= 0x08,
++
++	SDHC_IRQ_STAT	= 0x1C,
++	SDHC_IRQ_MASK	= 0x20,
++
++	SDHC_ERROR_STATUS	= 0x2C,
++
++	SDHC_CARD_PORTSEL	= 0x02,
++	SDHC_CARD_CLKCTL	= 0x24,
++	SDHC_CARD_OPTION	= 0x28,
++
++	SDHC_CARD_IRQ_CTL	= 0x34,
++	SDHC_CARD_IRQ_STAT	= 0x36,
++	SDHC_CARD_IRQ_MASK	= 0x38,
++
++	SDHC_SOFTRESET	= 0xE0,
++
++	SDHC_DATA_CTL	= 0xD8,
++	SDHC_DATA32_CTL	= 0x100,
++
++	SDHC_DATA16_BLK_CNT	= 0x0A,
++	SDHC_DATA16_BLK_LEN	= 0x26,
++	SDHC_DATA16_FIFO_PORT	= 0x30,
++
++	SDHC_DATA32_BLK_CNT	= 0x108,
++	SDHC_DATA32_BLK_LEN	= 0x104,
++	SDHC_DATA32_FIFO_PORT	= 0x10C,
++};
++
++/* SDHC_DATA_CTL */
++#define SDHC_DATA_CTL_WORD_FIFO_EN	BIT(1)
++
++/* SDHC_DATA32_CTL */
++#define SDHC_DATA32_CTL_TXRQ_IRQEN	BIT(12)
++#define SDHC_DATA32_CTL_RXRDY_IRQEN	BIT(11)
++#define SDHC_DATA32_CTL_WORD_FIFO_CLR	BIT(10)
++#define SDHC_DATA32_CTL_NTXRQ_PENDING	BIT(9)
++#define SDHC_DATA32_CTL_RXRDY_PENDING	BIT(8)
++#define SDHC_DATA32_CTL_WORD_FIFO_EN	BIT(1)
++
++#define SDHC_DATA32_TX_PENDING(ctl)	\
++	(((ctl) & SDHC_DATA32_CTL_TXRQ_IRQEN) && \
++	!((ctl) & SDHC_DATA32_CTL_NTXRQ_PENDING))
++
++#define SDHC_DATA32_RX_PENDING(ctl)	\
++	(((ctl) & SDHC_DATA32_CTL_RXRDY_IRQEN) && \
++	((ctl) & SDHC_DATA32_CTL_RXRDY_PENDING))
++
++#define SDHC_DATA32_PENDING(ctl)	\
++	(SDHC_DATA32_RX_PENDING(ctl) || SDHC_DATA32_TX_PENDING(ctl))
++
++/* SDHC_STOP_INTERNAL */
++#define SDHC_STOP_INTERNAL_ISSUE	BIT(0)
++#define SDHC_STOP_INTERNAL_ENABLE	BIT(8)
++
++/* SDHC_CARD_CLKCTL */
++#define SDHC_CARD_CLKCTL_PIN_FREEZE	BIT(9)
++#define SDHC_CARD_CLKCTL_PIN_ENABLE	BIT(8)
++
++/* SDHC_CARD_OPTION */
++#define SDHC_CARD_OPTION_1BIT	BIT(15)
++#define SDHC_CARD_OPTION_4BIT	(0)
++#define SDHC_CARD_OPTION_NOC2	BIT(14)
++#define SDHC_CARD_OPTION_TIMEOUT_MASK	(0xFF)
++#define SDHC_CARD_OPTION_TIMEOUT(x)	(((x) & 15) << 4)
++#define SDHC_CARD_OPTION_RETRIES(x)	((x) & 15)
++
++struct ctr_sdhc {
++	struct device *dev;
++	void __iomem *regs;
++
++	struct mmc_host *mmc;
++	struct clk *sdclk;
++
++	spinlock_t lock;
++
++	struct mmc_request *mrq;
++	struct mmc_command *cmd;
++	struct mmc_data *data;
++
++	struct sg_mapping_iter sg_miter;
++};
+diff --git a/drivers/platform/nintendo3ds/ctr_spi.c b/drivers/platform/nintendo3ds/ctr_spi.c
+new file mode 100644
+index 000000000..31f93775e
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_spi.c
+@@ -0,0 +1,288 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  ctr_spi.c
++ *
++ *  Copyright (C) 2016 Sergi Granell
++ *  Copyright (C) 2019-2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3ds-spi"
++#define pr_fmt(str) DRIVER_NAME ": " str
++
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/delay.h>
++#include <linux/module.h>
++#include <linux/of_irq.h>
++#include <linux/spi/spi.h>
++#include <linux/interrupt.h>
++#include <linux/irqdomain.h>
++#include <linux/workqueue.h>
++#include <linux/platform_device.h>
++
++struct ctr_spi {
++	u32 cs;
++	void __iomem *base;
++
++	struct spi_master *master;
++	wait_queue_head_t wq;
++};
++
++/* CNT register bits */
++#define SPI_CNT_CHIPSELECT(n)	((n) << 6)
++#define SPI_CNT_XFER_READ	(0 << 13)
++#define SPI_CNT_XFER_WRITE	(1 << 13)
++#define SPI_CNT_BUSY		BIT(15)
++#define SPI_CNT_ENABLE		BIT(15)
++
++#define SPI_FIFO_BUSY	BIT(0)
++#define SPI_FIFO_WIDTH	0x20
++
++#define CTR_SPI_TIMEOUT	msecs_to_jiffies(100)
++
++static u32 ctr_spi_freq_to_rate(u32 freq)
++{
++	/*
++	 0 -> 512KHz
++	 1 -> 1MHz
++	 2 -> 2MHz
++	 3 -> 4MHz
++	 4 -> 8MHz
++	 5,6,7 -> 16MHz
++	*/
++	return min(ilog2(max_t(u32, freq, 1 << 19) >> 19), 5);
++}
++
++static void ctr_spi_write_cnt(struct ctr_spi *spi, u32 cnt)
++{
++	iowrite32(cnt, spi->base + 0x00);
++}
++
++static u32 ctr_spi_read_cnt(struct ctr_spi *spi)
++{
++	return ioread32(spi->base + 0x00);
++}
++
++static void ctr_spi_write_blklen(struct ctr_spi *spi, u32 len)
++{
++	iowrite32(len, spi->base + 0x08);
++}
++
++static u32 ctr_spi_read_fifo(struct ctr_spi *spi)
++{
++	return ioread32(spi->base + 0x0C);
++}
++
++static void ctr_spi_write_fifo(struct ctr_spi *spi, u32 data)
++{
++	iowrite32(data, spi->base + 0x0C);
++}
++
++static u32 ctr_spi_read_status(struct ctr_spi *spi)
++{
++	return ioread32(spi->base + 0x10);
++}
++
++static int ctr_spi_wait_busy(struct ctr_spi *spi)
++{
++	long res = wait_event_interruptible_timeout(
++		spi->wq, !(ctr_spi_read_cnt(spi) & SPI_CNT_BUSY),
++		CTR_SPI_TIMEOUT);
++
++	if (res > 0)
++		return 0;
++	if (res == 0)
++		return -ETIMEDOUT;
++	return res;
++}
++
++static int ctr_spi_wait_fifo(struct ctr_spi *spi)
++{
++	while (ctr_spi_read_status(spi) & SPI_FIFO_BUSY)
++		usleep_range(1, 5);
++	return 0;
++}
++
++static int ctr_spi_done(struct ctr_spi *spi)
++{
++	int err = ctr_spi_wait_busy(spi);
++	if (err)
++		return err;
++	iowrite32(0, spi->base + 0x04);
++	return 0;
++}
++
++static void ctr_spi_setup_xfer(struct ctr_spi *spidrv, struct spi_device *spi,
++			       bool read)
++{
++	ctr_spi_write_cnt(
++		spidrv,
++		SPI_CNT_ENABLE | ctr_spi_freq_to_rate(spi->max_speed_hz) |
++			SPI_CNT_CHIPSELECT(spidrv->cs) |
++			(read ? SPI_CNT_XFER_READ : SPI_CNT_XFER_WRITE));
++}
++
++static int ctr_spi_xfer_read(struct ctr_spi *spibus, u32 *buf, u32 len)
++{
++	u32 idx = 0;
++	do {
++		int err = ctr_spi_wait_fifo(spibus);
++		if (err)
++			return err;
++		*(buf++) = ctr_spi_read_fifo(spibus);
++		idx += 4;
++	} while (idx < len);
++
++	return 0;
++}
++
++static int ctr_spi_xfer_write(struct ctr_spi *spibus, u32 *buf, u32 len)
++{
++	u32 idx = 0;
++	do {
++		int err = ctr_spi_wait_fifo(spibus);
++		if (err)
++			return err;
++		ctr_spi_write_fifo(spibus, *(buf++));
++		idx += 4;
++	} while (idx < len);
++
++	return 0;
++}
++
++static void ctr_spi_set_cs(struct spi_device *spi, bool enable)
++{
++	struct ctr_spi *spidrv = spi_master_get_devdata(spi->master);
++	spidrv->cs = spi->chip_select;
++}
++
++static int ctr_spi_transfer_one(struct spi_master *master,
++				struct spi_device *spi,
++				struct spi_transfer *xfer)
++{
++	int err;
++	bool read;
++	u32 *buf, len;
++	struct ctr_spi *spidrv = spi_master_get_devdata(master);
++
++	len = xfer->len;
++
++	if (xfer->tx_buf) {
++		read = false;
++		buf = (u32*)xfer->tx_buf;
++	} else if (xfer->rx_buf) {
++		read = true;
++		buf = (u32*)xfer->rx_buf;
++	} else {
++		return -EINVAL;
++	}
++
++	err = ctr_spi_wait_busy(spidrv);
++	if (err)
++		return err;
++
++	ctr_spi_write_blklen(spidrv, len); /* set up BLKLEN */
++	ctr_spi_setup_xfer(spidrv, spi, read); /* set up CNT */
++
++	/* begin xfer */
++	if (read) {
++		err = ctr_spi_xfer_read(spidrv, buf, len);
++	} else {
++		err = ctr_spi_xfer_write(spidrv, buf, len);
++	}
++	if (err)
++		return err;
++
++	if (spi_transfer_is_last(master, xfer))
++		ctr_spi_done(spidrv);
++	spi_finalize_current_transfer(master);
++	return 0;
++}
++
++static size_t ctr_spi_max_transfer_size(struct spi_device *spi)
++{
++	return 2097152; /* BLKLEN is 21 bits wide, so that's a hard limit */
++}
++
++static irqreturn_t ctr_spi_irq(int irq, void *data)
++{
++	struct ctr_spi *spi = data;
++	wake_up_interruptible(&spi->wq);
++	return IRQ_HANDLED;
++}
++
++static int ctr_spi_probe(struct platform_device *pdev)
++{
++	int err;
++	struct device *dev;
++	struct ctr_spi *spi;
++	struct spi_master *master;
++
++	dev = &pdev->dev;
++
++	master = devm_spi_alloc_master(dev, sizeof(*spi));
++	if (IS_ERR(master))
++		return PTR_ERR(master);
++
++	platform_set_drvdata(pdev, master);
++	spi = spi_master_get_devdata(master);
++
++	init_waitqueue_head(&spi->wq);
++
++	/* set up the spi device structure */
++	spi->master = master;
++	master->bus_num	= pdev->id;
++	master->set_cs	= ctr_spi_set_cs;
++	master->transfer_one = ctr_spi_transfer_one;
++	master->max_transfer_size = ctr_spi_max_transfer_size;
++	master->num_chipselect = 3;
++	master->bits_per_word_mask = SPI_BPW_MASK(8);
++	master->flags = SPI_MASTER_HALF_DUPLEX;
++	master->dev.of_node = dev->of_node;
++
++	spi->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(spi->base))
++		return PTR_ERR(spi->base);
++
++	/* stop any running transfer */
++	ctr_spi_write_cnt(spi, 0);
++
++	/* enable only the transfer done interrupt */
++	iowrite32(~BIT(0), spi->base + 0x18); // mask
++	iowrite32(~0, spi->base + 0x1C); // acknowledge
++
++	err = devm_request_irq(dev, platform_get_irq(pdev, 0), ctr_spi_irq, 0,
++			       DRIVER_NAME, spi);
++	if (err)
++		return err;
++
++	return devm_spi_register_master(dev, master);
++}
++
++static int ctr_spi_remove(struct platform_device *pdev)
++{
++	return 0;
++}
++
++static const struct of_device_id ctr_spi_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_spi_of_match);
++
++static struct platform_driver ctr_spi_driver = {
++	.probe	= ctr_spi_probe,
++	.remove	= ctr_spi_remove,
++
++	.driver = {
++		.name	= DRIVER_NAME,
++		.owner	= THIS_MODULE,
++		.of_match_table	= of_match_ptr(ctr_spi_of_match),
++	},
++};
++module_platform_driver(ctr_spi_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS SPI bus driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/ctr_tsc.c b/drivers/platform/nintendo3ds/ctr_tsc.c
+new file mode 100644
+index 000000000..fa0f37f3d
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/ctr_tsc.c
+@@ -0,0 +1,175 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/**
++ * ctr_tsc.c
++ *
++ * Provides a linear regmap interface for the TSC2117
++ * chip used in the Nintendo (3)DS consoles
++ */
++
++#define DRIVER_NAME "3ds-tsc"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/spi/spi.h>
++#include <linux/of_platform.h>
++
++struct ctr_tsc {
++	struct device *dev;
++	struct spi_device *spi;
++	int banksel; /* currently selected bank */
++};
++
++static int ctr_tsc_switch_bank(struct ctr_tsc *cdc, const u8 *bank)
++{
++	u8 banksel[2];
++	int err, bank_id;
++
++	bank_id = *bank;
++
++	/* already using the selected bank */
++	if (cdc->banksel == bank_id)
++		return 0;
++
++	banksel[0] = 0; /* register 0, write */
++	banksel[1] = bank_id;
++	err = spi_write(cdc->spi, banksel, 2);
++	cdc->banksel = err ? -1 : bank_id;
++	return err;
++}
++
++static int ctr_tsc_read(void *context, const void *reg_buf, size_t reg_len,
++			void *val_buf, size_t val_len)
++{
++	int err;
++	struct ctr_tsc *cdc = context;
++
++	if (reg_len != 2)
++		return -EINVAL;
++
++	err = ctr_tsc_switch_bank(cdc, reg_buf);
++	if (err)
++		return err;
++
++	return spi_write_then_read(cdc->spi, reg_buf + 1, 1, val_buf, val_len);
++}
++
++static int ctr_tsc_write(void *context, const void *data, size_t len)
++{
++	int err;
++	struct ctr_tsc *cdc = context;
++
++	if (len < 3)
++		return -EINVAL;
++
++	err = ctr_tsc_switch_bank(cdc, data);
++	if (err)
++		return err;
++
++	return spi_write(cdc->spi, data + 1, len - 1);
++}
++
++static int ctr_tsc_gather_write(void *context, const void *reg, size_t reg_len,
++				const void *val, size_t val_len)
++{
++	int err;
++	struct spi_transfer xfer[2];
++	struct ctr_tsc *cdc = context;
++
++	if (reg_len != 2)
++		return -EINVAL;
++
++	err = ctr_tsc_switch_bank(cdc, reg);
++	if (err)
++		return err;
++
++	memset(xfer, 0, sizeof(xfer));
++
++	xfer[0].tx_buf = reg + 1;
++	xfer[0].len = 1;
++
++	xfer[1].tx_buf = val;
++	xfer[1].len = val_len;
++
++	return spi_sync_transfer(cdc->spi, xfer, 2);
++}
++
++static const struct regmap_bus ctr_tsc_map_bus = {
++	.read = ctr_tsc_read,
++	.write = ctr_tsc_write,
++	.gather_write = ctr_tsc_gather_write,
++
++	.reg_format_endian_default = REGMAP_ENDIAN_BIG,
++	.val_format_endian_default = REGMAP_ENDIAN_LITTLE,
++};
++
++static const struct regmap_config ctr_tsc_map_cfg = {
++	.reg_bits = 15, /* [8:7:1] = [page:index:read], byteswapped */
++	.pad_bits = 1,
++
++	.val_bits = 8,
++
++	.read_flag_mask = 0x100,
++	.write_flag_mask = 0,
++	.zero_flag_mask = true,
++
++	.cache_type = REGCACHE_NONE,
++};
++
++static int ctr_tsc_sw_reset(struct ctr_tsc *cdc)
++{
++	/* bank 0, register 1, write 1 */
++	static const u8 cdc_init_data[] = { 0x00, (1 << 1) | 1, 0x01 };
++	return ctr_tsc_write(cdc, cdc_init_data, 3);
++}
++
++static int ctr_tsc_probe(struct spi_device *spi)
++{
++	int err;
++	struct device *dev;
++	struct regmap *map;
++	struct ctr_tsc *cdc;
++
++	dev = &spi->dev;
++	cdc = devm_kzalloc(dev, sizeof(*cdc), GFP_KERNEL);
++	if (!cdc)
++		return -ENOMEM;
++
++	cdc->dev = dev;
++	cdc->spi = spi;
++	cdc->banksel = -1; /* don't assume any selected bank by default */
++
++	/* reset the chip into a known-good state */
++	err = ctr_tsc_sw_reset(cdc);
++	mdelay(20);
++	if (err)
++		return err;
++
++	map = devm_regmap_init(dev, &ctr_tsc_map_bus, cdc, &ctr_tsc_map_cfg);
++	if (IS_ERR(map))
++		return PTR_ERR(map);
++
++	return devm_of_platform_populate(dev);
++}
++
++static const struct of_device_id ctr_tsc_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_tsc_of_match);
++
++static struct spi_driver ctr_tsc_driver = {
++	.probe = ctr_tsc_probe,
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = ctr_tsc_of_match,
++	},
++};
++module_spi_driver(ctr_tsc_driver);
++
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_DESCRIPTION("Nintendo 3DS TSC regmap driver");
++MODULE_LICENSE("GPL v2");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/mcu/accel.c b/drivers/platform/nintendo3ds/mcu/accel.c
+new file mode 100644
+index 000000000..d1b74dc4b
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/mcu/accel.c
+@@ -0,0 +1,264 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ctr/accel.c
++ *
++ * Copyright (C) 2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3dsmcu-accel"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++/*
++ * the hardware device is actually an ST LIS331DLH which is
++ * supported by Linux but only when connected to an I2C bus
++ * here it's hooked up directly to the MCU device
++ * which actually simplifies reading data
++*/
++
++#include <linux/of.h>
++#include <linux/pm.h>
++#include <linux/mutex.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/property.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#include <linux/iio/iio.h>
++#include <linux/iio/driver.h>
++#include <linux/iio/machine.h>
++
++#define ACCELEROMETER_OFF	(0)
++#define ACCELEROMETER_ON	(BIT(0))
++
++#define ACCELEROMETER_UPDATE_PERIOD	(HZ / 50)
++/* update at most 50 times per second */
++
++#define REG_MODE	0x00
++#define REG_DATA	0x05
++
++#define CTR_ACCEL_NSCALE	(598755)
++
++struct ctr_accel {
++	struct regmap *map;
++
++	int pwr;
++	s16 data[3];
++	unsigned io_addr;
++
++	unsigned long last_chk;
++};
++
++static int ctr_accel_set_power(struct ctr_accel *acc, int pwr)
++{
++	int err = regmap_write(acc->map, acc->io_addr + REG_MODE,
++			       pwr > 0 ? ACCELEROMETER_ON : ACCELEROMETER_OFF);
++
++	if (!err) {
++		acc->pwr = pwr;
++		usleep_range(250, 350);
++		memset(acc->data, 0, sizeof(acc->data));
++	}
++	return err;
++}
++
++static void ctr_accel_update_data(struct ctr_accel *acc)
++{
++	int err;
++
++	if (time_is_after_jiffies(acc->last_chk + ACCELEROMETER_UPDATE_PERIOD))
++		return;
++
++	if (!acc->pwr)
++		return;
++
++	err = regmap_bulk_read(acc->map, acc->io_addr + REG_DATA, acc->data,
++			       sizeof(acc->data));
++	if (err)
++		memset(acc->data, 0, sizeof(acc->data));
++	else
++		acc->last_chk = jiffies;
++}
++
++static int ctr_accel_read_raw(struct iio_dev *indio_dev,
++			      struct iio_chan_spec const *chan, int *val,
++			      int *val2, long mask)
++{
++	int err;
++	struct ctr_accel *acc = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		ctr_accel_update_data(acc);
++		if (chan->address < 3) {
++			*val = sign_extend32(acc->data[chan->address], 15);
++			err = IIO_VAL_INT;
++		} else {
++			err = -EINVAL;
++		}
++		break;
++
++	case IIO_CHAN_INFO_ENABLE:
++		*val = acc->pwr;
++		err = IIO_VAL_INT;
++		break;
++
++	case IIO_CHAN_INFO_SCALE:
++		*val = 0;
++		*val2 = CTR_ACCEL_NSCALE;
++		err = IIO_VAL_INT_PLUS_NANO;
++		break;
++
++	default:
++		err = -EINVAL;
++		break;
++	}
++
++	return err;
++}
++
++static int ctr_accel_write_raw(struct iio_dev *indio_dev,
++			       struct iio_chan_spec const *chan, int val,
++			       int val2, long mask)
++{
++	int err;
++	struct ctr_accel *acc = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_ENABLE:
++		err = ctr_accel_set_power(acc, val);
++		break;
++
++	default:
++		err = -EINVAL;
++		break;
++	}
++
++	return err;
++}
++
++static const struct iio_info ctr_accel_ops = {
++	.read_raw = ctr_accel_read_raw,
++	.write_raw = ctr_accel_write_raw,
++};
++
++#define CTR_ACCEL_CHANNEL(addr, subchan)                                       \
++	{                                                                      \
++		.type = IIO_ACCEL, \
++		.address = (addr), \
++		.channel2 = (subchan), \
++		.modified = 1, \
++		.scan_type = { \
++			.sign = 's', \
++			.realbits = 16, \
++			.storagebits = 16, \
++			.endianness = IIO_LE, \
++		}, \
++		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW), \
++		.info_mask_shared_by_type = \
++			BIT(IIO_CHAN_INFO_SCALE) | BIT(IIO_CHAN_INFO_ENABLE),  \
++	}
++
++static const struct iio_chan_spec ctr_accel_channels[] = {
++	CTR_ACCEL_CHANNEL(0, IIO_MOD_X),
++	CTR_ACCEL_CHANNEL(1, IIO_MOD_Y),
++	CTR_ACCEL_CHANNEL(2, IIO_MOD_Z),
++};
++
++static int ctr_accel_probe(struct platform_device *pdev)
++{
++	u32 io_addr;
++	int err;
++	struct device *dev;
++	struct regmap *regmap;
++	struct ctr_accel *acc;
++	struct iio_dev *indio_dev;
++
++	dev = &pdev->dev;
++	if (!dev->parent)
++		return -ENODEV;
++
++	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap)
++		return -ENODEV;
++
++	if (of_property_read_u32(dev->of_node, "reg", &io_addr))
++		return -EINVAL;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*acc));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	acc = iio_priv(indio_dev);
++
++	acc->map = regmap;
++	acc->io_addr = io_addr;
++	acc->last_chk = jiffies;
++
++	err = ctr_accel_set_power(acc, 0);
++	if (err < 0)
++		return err;
++
++	indio_dev->name = dev_name(dev);
++	indio_dev->channels = ctr_accel_channels;
++	indio_dev->num_channels = ARRAY_SIZE(ctr_accel_channels);
++	indio_dev->info = &ctr_accel_ops;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++
++	dev_set_drvdata(dev, indio_dev);
++	err = devm_iio_device_register(dev, indio_dev);
++	if (err < 0)
++		return err;
++
++	return 0;
++}
++
++static int ctr_accel_remove(struct platform_device *pdev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(&pdev->dev);
++	struct ctr_accel *acc = iio_priv(indio_dev);
++	return ctr_accel_set_power(acc, 0);
++}
++
++#ifdef CONFIG_PM_SLEEP
++static int ctr_accel_suspend(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct ctr_accel *acc = iio_priv(indio_dev);
++	return ctr_accel_set_power(acc, 0);
++}
++
++static int ctr_accel_resume(struct device *dev)
++{
++	struct iio_dev *indio_dev = dev_get_drvdata(dev);
++	struct ctr_accel *acc = iio_priv(indio_dev);
++	return ctr_accel_set_power(acc, acc->pwr);
++}
++#endif
++
++static SIMPLE_DEV_PM_OPS(ctr_accel_pm_ops, ctr_accel_suspend, ctr_accel_resume);
++
++static const struct of_device_id ctr_accel_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_accel_of_match);
++
++static struct platform_driver ctr_accel_driver = {
++	.probe = ctr_accel_probe,
++	.remove = ctr_accel_remove,
++
++	.driver = {
++		.name = DRIVER_NAME,
++		.owner = THIS_MODULE,
++		.pm = &ctr_accel_pm_ops,
++		.of_match_table = of_match_ptr(ctr_accel_of_match),
++	},
++};
++module_platform_driver(ctr_accel_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS MCU Accelerometer driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/mcu/charger.c b/drivers/platform/nintendo3ds/mcu/charger.c
+new file mode 100644
+index 000000000..75f654753
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/mcu/charger.c
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  ctr/charger.c
++ *
++ *  Copyright (C) 2020-2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3dsmcu-charger"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/of.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/power_supply.h>
++#include <linux/platform_device.h>
++#include <linux/mod_devicetable.h>
++
++#define REG_TEMPERATURE	0x00
++#define REG_CAPACITY	0x01
++#define REG_VOLTAGE	0x03
++#define REG_STATUS	0x05
++
++#define STATUS_AC_PLUGGED	BIT(3)
++#define STATUS_BAT_CHARGING	BIT(4)
++
++struct ctr_charger {
++	unsigned io_addr;
++	struct regmap *map;
++
++	struct power_supply *ac;
++	struct power_supply *bat;
++};
++
++static int ctr_charger_read(struct ctr_charger *psy, u8 *data)
++{
++	return regmap_bulk_read(psy->map, psy->io_addr, data, 6);
++}
++
++static int battery_getprop(struct power_supply *psy,
++			   enum power_supply_property psp,
++			   union power_supply_propval *val)
++{
++	int err;
++	u8 data[6];
++	struct ctr_charger *charger = power_supply_get_drvdata(psy);
++
++	err = ctr_charger_read(charger, data);
++	if (err)
++		return err;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++	case POWER_SUPPLY_PROP_ONLINE:
++		/* assume there's always a battery present */
++		val->intval = 1;
++		break;
++
++	case POWER_SUPPLY_PROP_STATUS:
++		if (data[REG_STATUS] & STATUS_BAT_CHARGING)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else if (data[REG_STATUS] & STATUS_AC_PLUGGED)
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++		else
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		break;
++
++	case POWER_SUPPLY_PROP_CAPACITY:
++		val->intval = data[REG_CAPACITY];
++		break;
++
++	case POWER_SUPPLY_PROP_TEMP:
++		/* data is given in tenths of degrees celsius */
++		val->intval = sign_extend32(data[REG_TEMPERATURE], 7) * 10;
++		break;
++
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		val->intval = ((unsigned)data[REG_VOLTAGE]) * 20000;
++		/* units are given in 20mV steps */
++		break;
++
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static int ac_getprop(struct power_supply *psy, enum power_supply_property psp,
++		      union power_supply_propval *val)
++{
++	int err;
++	u8 data[6];
++	struct ctr_charger *charger = power_supply_get_drvdata(psy);
++
++	err = ctr_charger_read(charger, data);
++	if (err)
++		return err;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		break;
++
++	case POWER_SUPPLY_PROP_ONLINE:
++		val->intval = data[REG_STATUS] & STATUS_AC_PLUGGED ? 1 : 0;
++		break;
++
++	default:
++		return -EINVAL;
++	}
++	return 0;
++}
++
++static enum power_supply_property bat_props[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_TEMP,
++}, ac_props[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_ONLINE,
++};
++
++static const struct power_supply_desc bat_desc = {
++	.name = "BAT0",
++	.type = POWER_SUPPLY_TYPE_BATTERY,
++	.properties = bat_props,
++	.num_properties = ARRAY_SIZE(bat_props),
++	.get_property = battery_getprop,
++}, ac_desc = {
++	.name = "ADP0",
++	.type = POWER_SUPPLY_TYPE_MAINS,
++	.properties = ac_props,
++	.num_properties = ARRAY_SIZE(ac_props),
++	.get_property = ac_getprop,
++};
++
++static int ctr_charger_probe(struct platform_device *pdev)
++{
++	unsigned io_addr;
++	struct device *dev;
++	struct regmap *map;
++	struct ctr_charger *charger;
++	struct power_supply_config psy_cfg = {};
++
++	dev = &pdev->dev;
++	if (!dev->parent)
++		return -ENODEV;
++
++	if (of_property_read_u32(dev->of_node, "reg", &io_addr))
++		return -EINVAL;
++
++	map = dev_get_regmap(dev->parent, NULL);
++	if (!map)
++		return -ENODEV;
++
++	charger = devm_kzalloc(dev, sizeof(*charger), GFP_KERNEL);
++	if (!charger)
++		return -ENOMEM;
++
++	charger->map = map;
++	charger->io_addr = io_addr;
++
++	psy_cfg.of_node = dev->of_node;
++	psy_cfg.fwnode = dev_fwnode(dev);
++
++	psy_cfg.drv_data = charger;
++
++	charger->ac = devm_power_supply_register(dev, &ac_desc, &psy_cfg);
++	if (IS_ERR(charger->ac))
++		return PTR_ERR(charger->ac);
++
++	charger->bat = devm_power_supply_register(dev, &bat_desc, &psy_cfg);
++	if (IS_ERR(charger->bat))
++		return PTR_ERR(charger->bat);
++
++	return 0;
++}
++
++static int ctr_charger_remove(struct platform_device *pdev)
++{
++	return 0;
++}
++
++static const struct of_device_id ctr_charger_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_charger_of_match);
++
++static struct platform_driver ctr_charger_driver = {
++	.probe = ctr_charger_probe,
++	.remove = ctr_charger_remove,
++
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = ctr_charger_of_match,
++	},
++};
++module_platform_driver(ctr_charger_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS battery/AC driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/mcu/intc.c b/drivers/platform/nintendo3ds/mcu/intc.c
+new file mode 100644
+index 000000000..75f2b7394
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/mcu/intc.c
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ *  ctr/intc.c
++ *
++ *  Copyright (C) 2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3dsmcu-intc"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/of.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/property.h>
++#include <linux/interrupt.h>
++#include <linux/platform_device.h>
++#include <linux/mod_devicetable.h>
++
++#define OFFSET_STAT	0x00
++#define OFFSET_MASK	0x08
++
++static const struct regmap_irq ctr_mcu_irqs[] = {
++	REGMAP_IRQ_REG_LINE(0, 8), // power button press
++	REGMAP_IRQ_REG_LINE(1, 8), // power button held
++	REGMAP_IRQ_REG_LINE(2, 8), // home button press
++	REGMAP_IRQ_REG_LINE(3, 8), // home button release
++	REGMAP_IRQ_REG_LINE(4, 8), // wifi switch
++	REGMAP_IRQ_REG_LINE(5, 8), // shell close
++	REGMAP_IRQ_REG_LINE(6, 8), // shell open
++	//REGMAP_IRQ_REG_LINE(7, 8), // fatal condition
++	//REGMAP_IRQ_REG_LINE(8, 8), // charger removed
++	//REGMAP_IRQ_REG_LINE(9, 8), // charger plugged in
++	//REGMAP_IRQ_REG_LINE(10, 8), // rtc alarm
++	//REGMAP_IRQ_REG_LINE(11, 8),
++	//REGMAP_IRQ_REG_LINE(12, 8),
++	//REGMAP_IRQ_REG_LINE(13, 8),
++	//REGMAP_IRQ_REG_LINE(14, 8),
++	//REGMAP_IRQ_REG_LINE(15, 8),
++	//REGMAP_IRQ_REG_LINE(16, 8),
++	//REGMAP_IRQ_REG_LINE(17, 8),
++	//REGMAP_IRQ_REG_LINE(18, 8),
++	//REGMAP_IRQ_REG_LINE(19, 8),
++	//REGMAP_IRQ_REG_LINE(20, 8),
++	//REGMAP_IRQ_REG_LINE(21, 8),
++	REGMAP_IRQ_REG_LINE(22, 8), // volume slider change
++	//REGMAP_IRQ_REG_LINE(23, 8),
++	//REGMAP_IRQ_REG_LINE(24, 8),
++	//REGMAP_IRQ_REG_LINE(25, 8),
++	//REGMAP_IRQ_REG_LINE(26, 8),
++	//REGMAP_IRQ_REG_LINE(27, 8),
++	//REGMAP_IRQ_REG_LINE(28, 8),
++	//REGMAP_IRQ_REG_LINE(29, 8),
++	//REGMAP_IRQ_REG_LINE(30, 8),
++	//REGMAP_IRQ_REG_LINE(31, 8)
++	// there's 32 possible interrupts
++	// spread out on 4 8bit registers
++};
++
++static int ctr_mcu_intc_probe(struct platform_device *pdev)
++{
++	int irq;
++	u32 io_base;
++	struct device *dev;
++	struct regmap *map;
++	struct regmap_irq_chip *irqc;
++	struct regmap_irq_chip_data *data;
++
++	dev = &pdev->dev;
++	if (!dev->parent)
++		return -ENODEV;
++
++	map = dev_get_regmap(dev->parent, NULL);
++	if (!map)
++		return -ENODEV;
++
++	if (of_property_read_u32(dev->of_node, "reg", &io_base))
++		return -EINVAL;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++
++	irqc = devm_kzalloc(dev, sizeof(*irqc), GFP_KERNEL);
++	if (!irqc)
++		return -ENOMEM;
++
++	irqc->name = dev_name(dev);
++
++	irqc->irqs = ctr_mcu_irqs;
++	irqc->num_irqs = ARRAY_SIZE(ctr_mcu_irqs);
++	irqc->num_regs = 4;
++
++	irqc->status_base = io_base + OFFSET_STAT;
++	irqc->mask_base = io_base + OFFSET_MASK;
++
++	irqc->init_ack_masked = true;
++
++	return devm_regmap_add_irq_chip_fwnode(dev, dev_fwnode(dev), map, irq,
++					       0, 0, irqc, &data);
++}
++
++static const struct of_device_id ctr_mcu_intc_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_mcu_intc_of_match);
++
++static struct platform_driver ctr_mcu_intc_driver = {
++	.probe = ctr_mcu_intc_probe,
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = ctr_mcu_intc_of_match,
++	},
++};
++module_platform_driver(ctr_mcu_intc_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS MCU Interrupt Controller driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/mcu/led.c b/drivers/platform/nintendo3ds/mcu/led.c
+new file mode 100644
+index 000000000..c2ca0b2dd
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/mcu/led.c
+@@ -0,0 +1,130 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ctr/leds.c
++ *
++ * Copyright (C) 2020-2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3dsmcu-led"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/of.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/property.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++#include <linux/led-class-multicolor.h>
++
++struct ctr_led {
++	struct regmap *map;
++	unsigned io_addr;
++
++	struct led_classdev_mc led;
++	struct mc_subled subled[3];
++};
++
++static void ctr_led_build_data(u8 *data, u8 r, u8 g, u8 b)
++{
++	data[0] = 0; // delay
++	data[1] = 0; // smoothing
++	data[2] = 0; // loop_delay
++	data[3] = 0; // unknown
++
++	memset(data + 4, r, 32);
++	memset(data + 36, g, 32);
++	memset(data + 68, b, 32);
++}
++
++static int ctr_led_brightness_set_blocking(struct led_classdev *cdev,
++					   enum led_brightness brightness)
++{
++	u8 data[100];
++	struct ctr_led *led;
++
++	struct led_classdev_mc *mc_cdev = lcdev_to_mccdev(cdev);
++	led_mc_calc_color_components(mc_cdev, brightness);
++
++	led = container_of(mc_cdev, struct ctr_led, led);
++	ctr_led_build_data(data, led->subled[0].brightness,
++			   led->subled[1].brightness,
++			   led->subled[2].brightness);
++
++	return regmap_bulk_write(led->map, led->io_addr, data, 100);
++}
++
++static int ctr_led_probe(struct platform_device *pdev)
++{
++	u32 io_addr;
++	struct device *dev;
++	struct regmap *map;
++	struct ctr_led *led;
++	struct led_classdev_mc *mc_led;
++
++	dev = &pdev->dev;
++	if (!dev->parent)
++		return -ENODEV;
++
++	map = dev_get_regmap(dev->parent, NULL);
++	if (!map)
++		return -ENODEV;
++
++	if (of_property_read_u32(dev->of_node, "reg", &io_addr))
++		return -EINVAL;
++
++	led = devm_kzalloc(dev, sizeof(*led), GFP_KERNEL);
++	if (!led)
++		return -ENOMEM;
++
++	led->map = map;
++	led->io_addr = io_addr;
++	dev_set_drvdata(dev, led);
++
++	mc_led = &led->led;
++
++	/* initialize main led class */
++	mc_led->led_cdev.name = dev_name(dev);
++	mc_led->led_cdev.max_brightness = 255;
++	mc_led->led_cdev.brightness_set_blocking =
++		ctr_led_brightness_set_blocking;
++
++	/* initialize led subchannels */
++	mc_led->num_colors = 3;
++	mc_led->subled_info = led->subled;
++
++	mc_led->subled_info[0].color_index = LED_COLOR_ID_RED;
++	mc_led->subled_info[1].color_index = LED_COLOR_ID_GREEN;
++	mc_led->subled_info[2].color_index = LED_COLOR_ID_BLUE;
++
++	return devm_led_classdev_multicolor_register(dev, mc_led);
++}
++
++static int ctr_led_remove(struct platform_device *pdev)
++{
++	struct ctr_led *led = dev_get_drvdata(&pdev->dev);
++	struct led_classdev *cdev = &led->led.led_cdev;
++	return ctr_led_brightness_set_blocking(cdev, 0);
++}
++
++static const struct of_device_id ctr_led_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_led_of_match);
++
++static struct platform_driver ctr_led_driver = {
++	.probe = ctr_led_probe,
++	.remove = ctr_led_remove,
++
++	.driver = {
++		.name = DRIVER_NAME,
++		.of_match_table = ctr_led_of_match,
++	},
++};
++module_platform_driver(ctr_led_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS RGB LED driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/mcu/regulator.c b/drivers/platform/nintendo3ds/mcu/regulator.c
+new file mode 100644
+index 000000000..1f3c36825
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/mcu/regulator.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ctr/regulator.c
++ *
++ * Copyright (C) 2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3dsmcu-regulator"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/of.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/property.h>
++#include <linux/mod_devicetable.h>
++#include <linux/platform_device.h>
++
++#include <linux/regulator/driver.h>
++#include <linux/regulator/machine.h>
++
++#define REGULATOR_DEFAULT_DELAY	150000 // 150ms
++
++static struct regulator_ops ctr_regulator_ops = {
++	.enable = regulator_enable_regmap,
++	.disable = regulator_disable_regmap,
++};
++
++static int ctr_regulator_probe(struct platform_device *pdev)
++{
++	struct device *dev;
++	struct regmap *map;
++	u32 base, on, off, tdelay;
++	struct regulator_desc *rdesc;
++	struct regulator_config rcfg = {};
++
++	dev = &pdev->dev;
++	if (!dev->parent)
++		return -ENODEV;
++
++	map = dev_get_regmap(dev->parent, NULL);
++	if (!map)
++		return -ENODEV;
++
++	if (of_property_read_u32(dev->of_node, "reg", &base))
++		return -EINVAL;
++
++	if (of_property_read_u32(dev->of_node, "on", &on))
++		return -EINVAL;
++
++	if (of_property_read_u32(dev->of_node, "off", &off))
++		return -EINVAL;
++
++	rdesc = devm_kzalloc(dev, sizeof(*rdesc), GFP_KERNEL);
++	if (!rdesc)
++		return -ENOMEM;
++
++	if (of_property_read_u32(dev->of_node, "delay-us", &tdelay))
++		tdelay = REGULATOR_DEFAULT_DELAY;
++
++	rdesc->name = dev_name(dev);
++	rdesc->id = -1;
++	rdesc->type = REGULATOR_VOLTAGE;
++	rdesc->owner = THIS_MODULE;
++	rdesc->enable_time = tdelay;
++	rdesc->off_on_delay = tdelay;
++	rdesc->enable_reg = base;
++	rdesc->enable_mask = on | off;
++	rdesc->enable_val = on;
++	rdesc->disable_val = off;
++	rdesc->ops = &ctr_regulator_ops;
++
++	rcfg.dev = dev;
++	rcfg.of_node = dev->of_node;
++	rcfg.regmap = map;
++
++	return PTR_ERR_OR_ZERO(devm_regulator_register(dev, rdesc, &rcfg));
++}
++
++static int ctr_regulator_remove(struct platform_device *pdev)
++{
++	return 0;
++}
++
++static const struct of_device_id ctr_regulator_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_regulator_of_match);
++
++static struct platform_driver ctr_regulator_driver = {
++	.probe = ctr_regulator_probe,
++	.remove = ctr_regulator_remove,
++
++	.driver = {
++		.name = DRIVER_NAME,
++		.owner = THIS_MODULE,
++		.of_match_table = of_match_ptr(ctr_regulator_of_match),
++	},
++};
++module_platform_driver(ctr_regulator_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS MCU power regulator driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/mcu/rtc.c b/drivers/platform/nintendo3ds/mcu/rtc.c
+new file mode 100644
+index 000000000..c53b831eb
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/mcu/rtc.c
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ctr/rtc.c
++ *
++ * Copyright (C) 2020-2021 Santiago Herrera
++ */
++
++#define DRIVER_NAME "3dsmcu-rtc"
++#define pr_fmt(fmt) DRIVER_NAME ": " fmt
++
++#include <linux/of.h>
++#include <linux/bcd.h>
++#include <linux/rtc.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/platform_device.h>
++#include <linux/mod_devicetable.h>
++
++struct ctr_rtc {
++	struct regmap *map;
++	unsigned io_addr;
++};
++
++static int ctr_rtc_get_time(struct device *dev, struct rtc_time *tm)
++{
++	int err;
++	u8 buf[8];
++	struct ctr_rtc *rtc = dev_get_drvdata(dev);
++
++	err = regmap_bulk_read(rtc->map, rtc->io_addr, buf, 7);
++	if (err)
++		return err;
++
++	tm->tm_sec = bcd2bin(buf[0]) % 60;
++	tm->tm_min = bcd2bin(buf[1]) % 60;
++	tm->tm_hour = bcd2bin(buf[2]) % 24;
++	tm->tm_mday = bcd2bin(buf[4]) % 32;
++	tm->tm_mon = (bcd2bin(buf[5]) - 1) % 12;
++	tm->tm_year = bcd2bin(buf[6]) + 100;
++	return 0;
++}
++
++static int ctr_rtc_set_time(struct device *dev, struct rtc_time *tm)
++{
++	u8 buf[8];
++	struct ctr_rtc *rtc = dev_get_drvdata(dev);
++
++	buf[0] = bin2bcd(tm->tm_sec);
++	buf[1] = bin2bcd(tm->tm_min);
++	buf[2] = bin2bcd(tm->tm_hour);
++	buf[4] = bin2bcd(tm->tm_mday);
++	buf[5] = bin2bcd(tm->tm_mon + 1);
++	buf[6] = bin2bcd(tm->tm_year - 100);
++
++	return regmap_bulk_write(rtc->map, rtc->io_addr, buf, 7);
++}
++
++static const struct rtc_class_ops ctr_rtc_ops = {
++	.read_time = ctr_rtc_get_time,
++	.set_time = ctr_rtc_set_time,
++};
++
++static int ctr_rtc_probe(struct platform_device *pdev)
++{
++	u32 io_addr;
++	struct device *dev;
++	struct ctr_rtc *rtc;
++	struct regmap *regmap;
++
++	dev = &pdev->dev;
++	if (!dev->parent)
++		return -ENODEV;
++
++	regmap = dev_get_regmap(dev->parent, NULL);
++	if (!regmap)
++		return -ENODEV;
++
++	if (of_property_read_u32(dev->of_node, "reg", &io_addr))
++		return -EINVAL;
++
++	rtc = devm_kzalloc(dev, sizeof(*rtc), GFP_KERNEL);
++	if (!rtc)
++		return -ENOMEM;
++
++	rtc->map = regmap;
++	rtc->io_addr = io_addr;
++	platform_set_drvdata(pdev, rtc);
++
++	return PTR_ERR_OR_ZERO(devm_rtc_device_register(
++		dev, dev_name(dev), &ctr_rtc_ops, THIS_MODULE));
++}
++
++static int ctr_rtc_remove(struct platform_device *pdev)
++{
++	return 0;
++}
++
++static const struct of_device_id ctr_rtc_of_match[] = {
++	{ .compatible = "nintendo," DRIVER_NAME },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ctr_rtc_of_match);
++
++static struct platform_driver ctr_rtc_driver = {
++	.probe = ctr_rtc_probe,
++	.remove = ctr_rtc_remove,
++
++	.driver = {
++		.name = DRIVER_NAME,
++		.owner = THIS_MODULE,
++		.of_match_table = of_match_ptr(ctr_rtc_of_match),
++	},
++};
++module_platform_driver(ctr_rtc_driver);
++
++MODULE_DESCRIPTION("Nintendo 3DS MCU Real Time Clock driver");
++MODULE_AUTHOR("Santiago Herrera");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);
+diff --git a/drivers/platform/nintendo3ds/tsc/touch.c b/drivers/platform/nintendo3ds/tsc/touch.c
+new file mode 100755
+index 000000000..10a697213
+--- /dev/null
++++ b/drivers/platform/nintendo3ds/tsc/touch.c
+@@ -0,0 +1,465 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * tsc/touch.c
++ *
++ * Copyright (C) 2016 Sergi Granell
++ * Copyright (C) 2017 Paul LaMendola
++ * Copyright (C) 2020-2021 Santiago Herrera
++ * based on ad7879-spi.c
++ */
++
++#define DRIVER_NAME	"3dstsc-touch"
++#define pr_fmt(fmt)	DRIVER_NAME ": " fmt
++
++#include <linux/of.h>
++#include <linux/delay.h>
++#include <linux/input.h>
++#include <linux/module.h>
++#include <linux/regmap.h>
++#include <linux/jiffies.h>
++#include <linux/platform_device.h>
++
++#include <linux/font.h>
++#include <asm/io.h>
++
++#define HIGHLIGHT_COLOR 0xFF0000
++#define COLOR_BLACK		0x000000
++#define COLOR_WHITE		0xFFFFFF
++void nintendo3ds_bottom_lcd_clear_screen(unsigned int color);
++int nintendo3ds_bottom_lcd_draw_text(const struct font_desc *font, int x, int y, unsigned int fgcolor, unsigned int bgcolor, const char *text);
++
++#define POLL_INTERVAL_DEFAULT		33 /* ~30fps */
++#define MAX_12BIT			((1 << 12) - 1)
++#define CIRCLE_PAD_THRESHOLD		150
++#define CIRCLE_PAD_FACTOR		150
++
++#define VKB_ROWS (8)
++#define VKB_COLS (14)
++
++
++#define LEFT_SHIFTED  BIT(0)
++#define RIGHT_SHIFTED BIT(1)
++
++#define TOUCH_REG(reg)	((0x67 << 7) | (reg)) /* bank 67h, register xxh */
++#define TOUCH_FIFO_REG	((0xFB << 7) | 0x01) /* bank FBh, register 01h */
++
++struct vkb_ctx_t {
++	const struct font_desc *font;
++	unsigned int key_locked[VKB_ROWS][VKB_COLS / sizeof(int) + 1];
++	unsigned int x_offsets[VKB_ROWS][VKB_COLS];
++	unsigned char x_sizes[VKB_ROWS][VKB_COLS];
++	unsigned char last_key;
++	bool locked_key;
++	int held_row;
++	int held_col;
++	char shifted;
++};
++
++struct touch_hid {
++	struct device *dev;
++	struct regmap *map;
++	struct input_dev *input_dev;
++
++	struct vkb_ctx_t vkb;
++	unsigned long touch_jiffies;
++	bool pendown;
++};
++
++struct touch_fifo_data {
++	u16 touch[2][5];
++	u16 cpad[2][8];
++} __packed;
++
++/* VKB stuff */
++static const char *vkb_map_normal[VKB_ROWS][VKB_COLS] = {
++	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
++	{" Esc ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", NULL},
++	{" ` ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "BaSp"},
++	{"Tab ", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", " \\ "},
++	{"Caps ", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "Entr", NULL},
++	{"LShif ", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "RShif", NULL, NULL},
++	{"Ctrl ", "M", "Alt", "Space", "Alt", "M", "Mnu", "Ctrl", NULL, NULL, NULL, NULL, NULL, NULL}
++};
++static const char *vkb_map_shift[VKB_ROWS][VKB_COLS] = {
++	{"Psc", "SLk", "Ps", "Ins", "Del", "Hom", "End", "PU", "PD", NULL, NULL, NULL, NULL, NULL},
++	{"Esc  ", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", NULL},
++	{"`  ", "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_", "+", "BaSp"},
++	{"Tab ", "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P", "{", "}", "  |"},
++	{"Caps ", "A", "S", "D", "F", "G", "H", "J", "K", "L", ":", "\"", "Entr", NULL},
++	{"LShif ", "Z", "X", "C", "V", "B", "N", "M", "<", ">", "?", "RShif", NULL, NULL},
++	{"Ctrl ", "M", "Alt", "Space", "Alt", "M", "Mnu", "Ctrl", NULL, NULL, NULL, NULL, NULL, NULL}
++};
++static const char vkb_map_keys[VKB_ROWS][VKB_COLS] = {
++	{KEY_SYSRQ, KEY_SCROLLLOCK, KEY_PAUSE, KEY_INSERT, KEY_DELETE, KEY_HOME, KEY_END, KEY_PAGEUP, KEY_PAGEDOWN, 0, 0, 0, 0, 0},
++	{KEY_ESC, KEY_F1, KEY_F2, KEY_F3, KEY_F4, KEY_F5, KEY_F6, KEY_F7, KEY_F8, KEY_F9, KEY_F10, KEY_F11, KEY_F12, 0},
++	{KEY_GRAVE, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8, KEY_9, KEY_0, KEY_MINUS, KEY_EQUAL, KEY_BACKSPACE},
++	{KEY_TAB, KEY_Q, KEY_W, KEY_E, KEY_R, KEY_T, KEY_Y, KEY_U, KEY_I, KEY_O, KEY_P, KEY_LEFTBRACE, KEY_RIGHTBRACE, KEY_BACKSLASH},
++	{KEY_CAPSLOCK, KEY_A, KEY_S, KEY_D, KEY_F, KEY_G, KEY_H, KEY_J, KEY_K, KEY_L, KEY_SEMICOLON, KEY_APOSTROPHE, KEY_ENTER, 0},
++	{KEY_LEFTSHIFT, KEY_Z, KEY_X, KEY_C, KEY_V, KEY_B, KEY_N, KEY_M, KEY_COMMA, KEY_DOT, KEY_SLASH, KEY_RIGHTSHIFT, 0, 0},
++	{KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTALT, KEY_SPACE, KEY_RIGHTALT, KEY_RIGHTMETA, KEY_MENU, KEY_RIGHTCTRL, 0, 0, 0, 0, 0, 0}
++};
++
++static void vkb_draw_key(const struct vkb_ctx_t *vkb, int row, int col) {
++	unsigned int color;
++
++	if(vkb->key_locked[row][col / sizeof(int)] & BIT(col % sizeof(int)))
++		color = HIGHLIGHT_COLOR;
++	else
++		color = COLOR_WHITE;
++
++	if(vkb->shifted) {
++		if(vkb_map_shift[row][col]) {
++			if (row == 1 || row == 6 || vkb_map_normal[row][col][1] != '\0')
++				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, COLOR_BLACK, color,
++						                               vkb_map_shift[row][col]);
++			else
++				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, color, COLOR_BLACK, 
++						                               vkb_map_shift[row][col]);
++		}
++	} else {
++		if(vkb_map_normal[row][col]) {
++			if (row == 1 || row == 6 || vkb_map_normal[row][col][1] != '\0')
++				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, COLOR_BLACK, color,
++						                               vkb_map_normal[row][col]);
++			else
++				nintendo3ds_bottom_lcd_draw_text(vkb->font, vkb->x_offsets[row][col], row * vkb->font->height * 2, color, COLOR_BLACK, 
++						                               vkb_map_normal[row][col]);
++		}
++	}
++}
++
++static void vkb_draw_bottom_lcd(const struct vkb_ctx_t *vkb)
++{
++	int i, j;
++
++	for (j = 0; j < VKB_ROWS; j++) {
++		for (i = 0; i < VKB_COLS; i++) {
++			vkb_draw_key(vkb, j, i);
++		}
++	}
++}
++
++static int vkb_init(struct vkb_ctx_t *vkb)
++{
++	int x, i, j;
++
++	vkb->font = find_font("10x18");
++	vkb->last_key = 0;
++	vkb->locked_key = false;
++	vkb->shifted = false;
++
++	for(j = 0; j < VKB_ROWS; j++) {
++		x = 0;
++		for(i = 0; i < VKB_COLS; i++) {
++			if (!vkb_map_normal[j][i]) {
++				vkb->x_sizes[j][i] = 0;
++				vkb->x_offsets[j][i] = 0;
++				continue;
++			}
++			vkb->x_offsets[j][i] = x;
++			vkb->x_sizes[j][i] = strlen(vkb_map_normal[j][i]) * vkb->font->width;
++			x = x + vkb->x_sizes[j][i] + vkb->font->width;
++		}
++	}
++
++	for(j = 0; j < VKB_ROWS; j++) {
++		for(i = 0; i < VKB_COLS / sizeof(int) + 1; i++) {
++			vkb->key_locked[j][i] = 0;
++		}
++	}
++
++	nintendo3ds_bottom_lcd_clear_screen(COLOR_BLACK);
++	vkb_draw_bottom_lcd(vkb);
++
++	return 0;
++}
++/* End VKB stuff */
++
++static int touch_initialize(struct regmap *map)
++{
++	/* magic init sequence */
++	static const struct reg_sequence initseq[] = {
++		REG_SEQ(TOUCH_REG(0x24), 0x98, 10),
++		REG_SEQ(TOUCH_REG(0x26), 0x00, 10),
++		REG_SEQ(TOUCH_REG(0x25), 0x43, 10),
++		REG_SEQ(TOUCH_REG(0x24), 0x18, 10),
++		REG_SEQ(TOUCH_REG(0x17), 0x43, 10),
++		REG_SEQ(TOUCH_REG(0x19), 0x69, 10),
++		REG_SEQ(TOUCH_REG(0x1B), 0x80, 10),
++		REG_SEQ(TOUCH_REG(0x27), 0x11, 10),
++		REG_SEQ(TOUCH_REG(0x26), 0xEC, 10),
++		REG_SEQ(TOUCH_REG(0x24), 0x18, 10),
++		REG_SEQ(TOUCH_REG(0x25), 0x53, 10)
++	};
++
++	return regmap_multi_reg_write(map, initseq, ARRAY_SIZE(initseq));
++}
++
++static int touch_enable(struct regmap *map)
++{
++	int err = regmap_update_bits(map, TOUCH_REG(0x26), 0x80, 0x80);
++	if (err) return err;
++
++	err = regmap_update_bits(map, TOUCH_REG(0x24), 0x80, 0x00);
++	if (err) return err;
++
++	return regmap_update_bits(map, TOUCH_REG(0x25), 0x3C, 0x10);
++}
++
++static int touch_disable(struct regmap *map)
++{
++	int err = regmap_update_bits(map, TOUCH_REG(0x26), 0x80, 0x00);
++	if (err) return err;
++
++	return regmap_update_bits(map, TOUCH_REG(0x24), 0x80, 0x80);
++}
++
++static int touch_request_data(struct regmap *map, u8 *buffer)
++{
++	int err;
++	unsigned int reg;
++
++	/* acknowledge touch? */
++	err = regmap_read(map, TOUCH_REG(0x26), &reg);
++	if (err) return err;
++
++	/* no new data available */
++	if (reg & BIT(1))
++		return -ENODATA;
++
++	return regmap_bulk_read(map, TOUCH_FIFO_REG, buffer, 0x34);
++}
++
++static void touch_input_poll(struct input_dev *input)
++{
++	struct touch_hid *touch_hid = input_get_drvdata(input);
++	struct vkb_ctx_t *vkb = &touch_hid->vkb;
++
++	u8 raw_data[0x40] __attribute__((aligned(sizeof(u32))));
++	bool pendown;
++	u16 raw_touch_x;
++	u16 raw_touch_y;
++	u16 screen_touch_x;
++	u16 screen_touch_y;
++	s16 raw_circlepad_x;
++	s16 raw_circlepad_y;
++	bool sync = false;
++	int i, j, err;
++
++	err = touch_request_data(touch_hid->map, raw_data);
++	if (err == -ENODATA)
++		return;
++
++	if (err) {
++		/*
++			something bad happened
++			TODO: reboot the controller or something?
++		*/
++		return;
++	}
++
++	raw_circlepad_x =
++		(s16)le16_to_cpu(((raw_data[0x24] << 8) | raw_data[0x25]) & 0xFFF) - 2048;
++	raw_circlepad_y =
++		(s16)le16_to_cpu(((raw_data[0x14] << 8) | raw_data[0x15]) & 0xFFF) - 2048;
++
++	if (abs(raw_circlepad_x) > CIRCLE_PAD_THRESHOLD) {
++		input_report_rel(input, REL_X,
++				 -raw_circlepad_x / CIRCLE_PAD_FACTOR);
++		sync = true;
++	}
++
++	if (abs(raw_circlepad_y) > CIRCLE_PAD_THRESHOLD) {
++		input_report_rel(input, REL_Y,
++				 -raw_circlepad_y / CIRCLE_PAD_FACTOR);
++		sync = true;
++	}
++
++	pendown = !(raw_data[0] & BIT(4));
++
++	if (pendown) {
++		if(!touch_hid->pendown) {
++			raw_touch_x = le16_to_cpu((raw_data[0]  << 8) | raw_data[1]);
++			raw_touch_y = le16_to_cpu((raw_data[10] << 8) | raw_data[11]);
++
++			screen_touch_x = (u16)((u32)raw_touch_x * 320 / MAX_12BIT);
++			screen_touch_y = (u16)((u32)raw_touch_y * 240 / MAX_12BIT);
++
++			for(j = 0; j < VKB_ROWS; j++) {
++				for(i = 0; i < VKB_COLS; i++) {
++					if(vkb->x_sizes[j][i] > 0 &&
++					   screen_touch_x >= vkb->x_offsets[j][i] &&
++					   screen_touch_x < vkb->x_offsets[j][i] + vkb->x_sizes[j][i] &&
++					   screen_touch_y >= j * vkb->font->height * 2 &&
++					   screen_touch_y < (j + 1) * vkb->font->height * 2) {
++						touch_hid->pendown = true;
++
++						touch_hid->touch_jiffies = jiffies;
++
++						vkb->last_key = vkb_map_keys[j][i];
++						if(vkb->key_locked[j][i / sizeof(int)] & BIT(i % sizeof(int))) {
++							vkb->key_locked[j][i / sizeof(int)] &= ~BIT(i % sizeof(int));
++							input_report_key(input, vkb->last_key, 0);
++							if(vkb->last_key == KEY_LEFTSHIFT)
++								vkb->shifted &= ~LEFT_SHIFTED;
++							else if(vkb->last_key == KEY_RIGHTSHIFT)
++								vkb->shifted &= ~RIGHT_SHIFTED;
++
++							if(vkb->shifted == 0)
++								vkb_draw_bottom_lcd(vkb);
++
++							vkb->locked_key = true;
++
++							vkb_draw_key(vkb, j, i);
++						} else {
++							input_report_key(input, vkb->last_key, 1);
++						}
++
++						vkb->held_row = j;
++						vkb->held_col = i;
++
++						sync = true;
++						i = VKB_COLS;
++						j = VKB_ROWS;
++					}
++				}
++			}
++		} else {
++			if(!vkb->locked_key && time_is_before_jiffies(touch_hid->touch_jiffies + msecs_to_jiffies(500))) {
++				vkb->key_locked[vkb->held_row][vkb->held_col / sizeof(int)] |= BIT(vkb->held_col % sizeof(int));
++				vkb->locked_key = true;
++
++				if(vkb_map_keys[vkb->held_row][vkb->held_col] == KEY_LEFTSHIFT)
++					vkb->shifted |= LEFT_SHIFTED;
++				else if(vkb_map_keys[vkb->held_row][vkb->held_col] == KEY_RIGHTSHIFT)
++					vkb->shifted |= RIGHT_SHIFTED;
++
++				if(vkb->shifted != 0)
++					vkb_draw_bottom_lcd(vkb);
++
++				vkb_draw_key(vkb, vkb->held_row, vkb->held_col);
++			}
++		}
++	} else {
++		touch_hid->pendown = false;
++
++		if(vkb->locked_key) {
++			vkb->locked_key = false;
++		} else {
++			if(vkb->last_key) {
++				input_report_key(input, vkb->last_key, 0);
++				sync = true;
++			}
++		}
++
++		vkb->last_key = 0;
++	}
++
++	if(sync)
++		input_sync(input);
++}
++
++static int touch_hid_probe(struct platform_device *pdev)
++{
++	int err;
++	int i, j;
++	struct device *dev;
++	struct input_dev *input;
++	struct regmap *map;
++	struct touch_hid *touch_hid;
++
++	dev = &pdev->dev;
++
++	map = dev_get_regmap(dev->parent, NULL);
++	if (!map)
++		return -ENODEV;
++
++	touch_hid = devm_kzalloc(dev, sizeof(*touch_hid), GFP_KERNEL);
++	if (!touch_hid) {
++		pr_err("failed to allocate memory for driver");
++		return -ENOMEM;
++	}
++
++	input = devm_input_allocate_device(dev);
++	if (!input){
++		pr_err("failed to allocate input device");
++		return -ENOMEM;
++	}
++
++	input_set_drvdata(input, touch_hid);
++	input->name = "Nintendo 3DS touch HID";
++	input->phys = DRIVER_NAME "/input0";
++
++	input->dev.parent = dev;
++	input->id.bustype = BUS_HOST;
++
++	/* circle pad/mouse stuff */
++	set_bit(EV_REL, input->evbit);
++	set_bit(REL_X, input->relbit);
++	set_bit(REL_Y, input->relbit);
++	set_bit(REL_WHEEL, input->relbit);
++
++	/* Enable VKB keys */
++	set_bit(EV_KEY, input->evbit);
++	input_set_capability(input, EV_MSC, MSC_SCAN);
++
++	for (i = 0; i < VKB_ROWS; i++) {
++		for (j = 0; j < VKB_COLS; j++) {
++			if (vkb_map_keys[i][j])
++				set_bit(vkb_map_keys[i][j], input->keybit);
++		}
++	}
++
++	touch_hid->map = map;
++	touch_hid->input_dev = input;
++	platform_set_drvdata(pdev, touch_hid);
++
++	err = touch_initialize(touch_hid->map);
++	if (!err)
++		err = touch_enable(touch_hid->map);
++
++	if (err) {
++		pr_err("failed to initialize hardware (%d)\n", err);
++		return err;
++	}
++
++	err = input_setup_polling(input, touch_input_poll);
++	if (err) {
++		pr_err("failed to setup polling (%d)\n", err);
++		return err;
++	}
++
++	input_set_poll_interval(input, POLL_INTERVAL_DEFAULT);
++
++	err = input_register_device(input);
++	if (err) {
++		pr_err("failed to register input device (%d)\n", err);
++		return err;
++	}
++
++	vkb_init(&touch_hid->vkb);
++
++	return 0;
++}
++
++static const struct of_device_id touch_hid_dt_ids[] = {
++	{ .compatible = "nintendo," DRIVER_NAME, },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, touch_hid_dt_ids);
++
++static struct platform_driver touch_hid_driver = {
++	.probe = touch_hid_probe,
++
++	.driver = {
++		.name	= DRIVER_NAME,
++		.owner	= THIS_MODULE,
++		.of_match_table	= of_match_ptr(touch_hid_dt_ids),
++	},
++};
++module_platform_driver(touch_hid_driver);
++
++MODULE_AUTHOR("Sergi Granell <xerpi.g.12@gmail.com>, Santiago Herrera");
++MODULE_DESCRIPTION("Nintendo 3DS touchscreen/circlepad driver");
++MODULE_LICENSE("GPL");
++MODULE_ALIAS("platform:" DRIVER_NAME);

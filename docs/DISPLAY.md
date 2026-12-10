@@ -305,13 +305,258 @@ Register-level checks, all logged by the driver at probe:
 4. `select` bit 4 tells which buffer the panel is currently scanning; the
    driver waits for that bit to clear before writing the other buffer.
 
-## 7. Sources
+## 7. Backlight brightness
+
+The panels' backlights are not an MCU command: each one is a PWM in the LCD
+block at `0x10202000`.  There is one ABL ("adaptive backlight") bank per panel
+and, inside it, the two registers that matter:
+
+| | top (kernel console) | bottom (Android) |
+|---|---|---|
+| duty (PWM on-time, bits 9-0) | `0x10202240` | `0x10202A40` |
+| control: period-1 (9-0), prescaler (12-15), **enable** (16) | `0x10202244` | `0x10202A44` |
+| ABL enable (bit 0, must be 0 for the duty to apply) | `0x10202200` | `0x10202A00` |
+
+The firmware leaves both at `0x0001023E` (enabled, period 575).  The **MCU**
+owns the backlight power (`MCU_REG_LCD_PWR` bits 2-5), which is what
+`ctr_lid.c` switches on lid close/open; the PWM is only the dimmer.
+
+`port/kernel/drivers/platform/nintendo3ds/ctr_backlight.c` registers both as
+backlight class devices, `max_brightness` 255 (what CM7's
+`LightsService.setBrightness` sends):
+
+```text
+/sys/class/backlight/ctr-bottom/brightness     Android screen
+/sys/class/backlight/ctr-top/brightness        top/console screen (sysfs only)
+/sys/class/backlight/ctr-*/max_brightness      255
+```
+
+The driver is passive at probe: it reads the duty and the PWM control register
+and reports the level the firmware set, so a boot does not change the picture
+on either screen.  The first write enables the PWM if it was off and then sets
+the duty.
+
+**Why level 0 is not duty 0.**  libn3ds (`LCD_setBacklightPower`) enables the
+PWM *before* the MCU switches the backlights on and disables it only after
+they are off: a powered backlight without a running PWM trips the PMIC's
+open-circuit protection.  A 0% duty is a constant-low output, so level 0 is
+mapped to the smallest non-zero duty (1/575) instead of 0.  Consequently
+Android's screen timeout, which asks for brightness 0, leaves a very faint
+backlight rather than a black screen; turning the screen fully off remains the
+MCU/lid path's job.  Screen-off sleep and resume do not disturb the level, and
+a resume after a deep PDN sleep re-applies it if the register was lost.
+
+Card flags (both optional, read by the initramfs before Android starts, so no
+Settings UI is needed and they work even with a dead touch screen):
+
+```text
+CYANO3DS/brightness       0..255   both panels
+CYANO3DS/brightness_top   0..255   top panel only, wins over the line above
+```
+
+Only the bottom panel is reachable from Android: the lights HAL
+(`port/userland/device/nintendo3ds/lights/`) forwards
+`LIGHT_ID_BACKLIGHT` to `/sys/class/backlight/ctr-bottom/brightness`; the other
+light ids are no-ops (the 3DS has no keyboard/button/notification LEDs).
+The top screen stays a sysfs knob, so a brightness policy meant for Android
+can never blank the kernel console.
+
+Building and installing the HAL without a full CM7 build:
+
+```bash
+bash port/scripts/build-lights-hal.sh              # -> out/lights-hal/
+cp system.img system.work.img                      # never edit out/android/system.img
+debugfs -w -R "write out/lights-hal/lights.nintendo3ds.so /lib/hw/lights.nintendo3ds.so" system.work.img
+debugfs -w -R "sif /lib/hw/lights.nintendo3ds.so mode 0100775" system.work.img
+e2fsck -fn system.work.img
+```
+
+A full build picks it up through `PRODUCT_PACKAGES += lights.nintendo3ds`
+(`device_nintendo3ds.mk`), exactly like the sensors HAL.
+
+Hardware test: boot, Settings > Display > Brightness, move the slider; the
+bottom panel must get brighter/darker and
+`/sys/class/backlight/ctr-bottom/brightness` must read the chosen value.  For
+the top panel: `echo 64 > /sys/class/backlight/ctr-top/brightness` from a root
+shell (or the card flag) and look at the top screen.
+
+### 7.1 Automatic brightness: a time-of-day policy, not a light-sensor loop
+
+**There is no ambient-light sensor this kernel can read.**  The working
+assumption in the task brief was right, with one nuance that matters for
+honesty:
+
+* 3dbrew's *Hardware* page lists exactly two motion sensors in the
+  specifications table — the ST LIS331DH accelerometer and the InvenSense gyro
+  — and its MCU section enumerates the MCU's I2C slaves (fuel gauge,
+  accelerometer, PMIC); the SoC's I2C bus carries the MCU, LCD, cameras and the
+  New 3DS QTM.  There is no light sensor on either bus, and the MCU command
+  set has no ambient-light read.
+* The New 3DS and New 3DS XL **do** have an "Auto-Brightness" feature.  It is
+  not a separate ALS: Nintendo reuses the inner face-tracking camera as the
+  light sensor ("The sensor is also used as an ambient light sensor for
+  automatic brightness adjustment", Wikipedia *New Nintendo 3DS*).  The New
+  2DS XL has no inner camera and Nintendo's support page says Auto-Brightness
+  is unavailable on it — the two facts fit each other.
+* This port does not run the camera as a lux meter, so there is no lux value
+  to expose from hardware.  Automatic brightness here is therefore a
+  **time-of-day policy**.  The Android side is still the real path: the
+  sensors HAL exposes a `SENSOR_TYPE_LIGHT` device, and CM7's
+  `PowerManagerService` performs the lux -> backlight mapping and hysteresis
+  exactly as it does for a phone.  The HAL's sensor is named
+  "Time-of-day light policy" and its "lux" values are synthetic; do not read
+  them as measurements.
+
+How it fits together:
+
+| layer | what it does |
+|---|---|
+| guest clock | `time()` + `persist.sys.timezone` (falling back to UTC); the kernel gets the clock from the MCU RTC driver |
+| `sensors.nintendo3ds.so` | virtual light sensor: smooth night/day curve, quantized to 5 zones with a 10% deadband, one event every 5 s |
+| `framework-res.apk` | `config_automatic_brightness_available=true` and the zone/level arrays below |
+| `PowerManagerService` | picks the zone, applies CM7's own decreasing hysteresis and animates the backlight |
+| `lights.nintendo3ds.so` + `ctr_backlight` | writes the resulting level to `/sys/class/backlight/ctr-bottom/brightness` |
+
+Defaults (all times local to the guest clock):
+
+```
+06:00  dawn       2 lux  -> 32/255     (night plateau until 06:00)
+08:00  sunrise 1500 lux  -> 230/255    (cosine ramp 06:00-08:00)
+18:00  dusk    1500 lux  -> 230/255    (day plateau)
+21:00  nightfall  2 lux  -> 32/255     (cosine ramp 18:00-21:00)
+```
+
+The five zones are `[0,10) [10,50) [50,200) [200,1000) [1000,inf)` lux with
+backlight values `32 56 90 150 230`.  The HAL reports a value in the middle of
+each zone (`2 22 100 450 1500`) and only steps when the continuous curve
+crosses a boundary by 10%, so the panel cannot flap at dusk.  CM7's
+`LIGHT_DECREASE` setting (default 0, i.e. "only go up until the screen turns
+off") would defeat a curve that goes down in the evening; the initramfs seeds
+it to 1 **once** with `INSERT OR IGNORE`, and CMParts' own backlight screen
+remains authoritative afterwards.
+
+Manual mode is untouched: the slider writes `LIGHT_ID_BACKLIGHT` exactly as
+before.  Switching from automatic to manual writes the slider's current value
+(`BrightnessPreference.onCheckedChanged`), so the panel is never left at an
+auto level with the checkbox off.  The top/console panel is not involved in
+any of this.
+
+#### Card flag
+
+`CYANO3DS/auto_brightness` is optional.  It is read at boot and re-read when
+the file's mtime changes, so it can be edited from a root shell:
+
+```text
+off                  freeze at `fixed` (automatic brightness becomes a steady level)
+night=2              night plateau, lux (default 2; zone 0 is < 10)
+day=1500             day plateau, lux (default 1500; zone 4 is >= 1000)
+scale=100            percent applied to night and day (default 100)
+fixed=100            value used by `off` (default 100 -> level 90)
+dawn=06:00           start of the morning ramp
+sunrise=08:00        end of the morning ramp
+dusk=18:00           start of the evening ramp
+nightfall=21:00      end of the evening ramp
+tz=Europe/Berlin     override persist.sys.timezone
+hour=13.5            test-only: ignore the guest clock and use this hour
+```
+
+With no file the defaults above apply.  `off` keeps the light device in the
+sensor list (the framework reads the list once, and a missing light sensor
+would make the Settings checkbox do nothing).  Invalid values are ignored or
+clamped; a malformed dawn/sunrise/dusk/nightfall set falls back to the
+defaults.  The framework arrays are compiled in; CM7's own
+**CyanogenMod settings > Display > Automatic backlight > Edit other levels**
+can also change the lux -> level table at runtime (`LIGHT_SENSOR_CUSTOM`),
+which the framework prefers over the resources when enabled.
+
+#### Building and installing
+
+The prebuilt card image's `framework-res.apk` came from a different CM7 tree
+than this repository (its drawable set differs), so it must be patched rather
+than rebuilt from source.  `patch-framework-res.py` edits only the four
+resource entries in `resources.arsc`, keeps every resource ID and string pool
+intact, and signs the result with the platform key:
+
+```bash
+# get the image's framework-res.apk, then patch it
+debugfs -R "dump /system/framework/framework-res.apk framework-res.apk" system.img
+python3 port/scripts/patch-framework-res.py framework-res.apk framework-res-patched.apk
+
+# edit the ext4 /system.  fuse2fs handles ext4's directory checksums; debugfs'
+# "rm" + "write" can leave a zero-inode dirent on an htree image (the kernel
+# then reports the file as missing), so use the filesystem, not debugfs.
+fuse2fs -o fakeroot system.img mnt
+cp framework-res-patched.apk mnt/system/framework/framework-res.apk
+cp out/sensors-hal/sensors.nintendo3ds.so mnt/system/lib/hw/sensors.nintendo3ds.so
+chmod 0644 mnt/system/framework/framework-res.apk
+chmod 0755 mnt/system/lib/hw/sensors.nintendo3ds.so
+chown 1001:1001 mnt/system/framework/framework-res.apk mnt/system/lib/hw/sensors.nintendo3ds.so
+sync
+fusermount -u mnt
+e2fsck -fy system.img
+```
+
+(On the release card the ext4 `/system` is a partition; extract it, or mount
+the partition directly rather than a `system.img`.  The card installer's
+layout is described in INSTALL.md.)
+
+A full CM7 build gets the same values from the resource overlay in
+`port/userland/device/nintendo3ds/overlay/` (`DEVICE_PACKAGE_OVERLAYS` in
+`device_nintendo3ds.mk`).  Rebuild the sensors HAL with
+`build-sensors-hal.sh` and install it at
+`/system/lib/hw/sensors.nintendo3ds.so` the same way as the lights HAL.  The
+initramfs change is automatic in `mkinitramfs.sh`; no new kernel code is
+needed (`ctr_backlight` already exists).
+
+#### Hardware test
+
+1. Boot with `CYANO3DS/auto_brightness` absent.  Settings > Display >
+   Brightness must show **Automatic brightness** now.  The panel is at the
+   stored manual level until the box is ticked (the feature does not change
+   the default; the checkbox is the opt-in).
+2. Tick it; at a night clock the panel must step to 32, and at 13:00 to 230
+   (via 56/90/150).  `logcat -s Sensors3DS Lights3DS` (or
+   `CYANO3DS/android-log.txt`) must show
+   `Sensors3DS: auto-brightness: ... zone N` and `Lights3DS: backlight N`, and
+   `/sys/class/backlight/ctr-bottom/brightness` must follow.  It must not
+   oscillate while the clock stays inside one zone.
+3. Uncheck Automatic brightness and move the slider: the panel must follow the
+   slider exactly, including the minimum.
+4. Close and open the lid: the panel must come back at the same auto level
+   (kernel log `restoring level N after resume`; no PMIC error).
+5. Put `night=2` + `day=800` (or `scale=60`) in
+   `CYANO3DS/auto_brightness`, reboot, and confirm the day level is lower;
+   then `off` and confirm the level is steady across a clock change.
+6. Reboot with automatic brightness enabled: the setting must persist in
+   `/data` (Settings still checked).  With the RAM-only `/data`, it persists
+   in the `data-cm7.tar` snapshot as any other setting.
+
+**What cannot be proven in 3Beans:** the emulator does not model the PWM
+registers or emit light, so only the sysfs values, the HAL log and the
+framework's requests are observable.  The actual luminance step and the
+absence of flicker are hardware-only.
+
+## 8. Sources
 
 * 3dbrew, *GPU/External Registers* — "LCD Source Framebuffer Setup",
   "Framebuffer format", "Framebuffer color formats"
   <https://www.3dbrew.org/wiki/GPU/External_Registers>
-* 3dbrew, *Hardware* (screen resolutions)
+* 3dbrew, *Hardware* (screen resolutions, the gyroscope/accelerometer table,
+  and the MCU/SoC I2C device lists — no ambient-light sensor)
   <https://www.3dbrew.org/wiki/Hardware>
+* 3dbrew, *MCU Services* and *I2C Services* (command sets; no light read)
+  <https://www.3dbrew.org/wiki/MCU_Services>
+  <https://www.3dbrew.org/wiki/I2C_Services>
+* Nintendo Support, "Brightness Levels on the New Nintendo 3DS System Change
+  Automatically" — Auto-Brightness exists on New 3DS/XL and is unavailable on
+  New 2DS XL
+  <https://en-americas-support.nintendo.com/app/answers/detail/a_id/14246>
+* Wikipedia, *New Nintendo 3DS* — the face-tracking sensor "is also used as
+  an ambient light sensor for automatic brightness adjustment"
+  <https://en.wikipedia.org/wiki/New_Nintendo_3DS>
+* AOSP/CM7 `frameworks/base/services/java/com/android/server/PowerManagerService.java`
+  (`config_automatic_brightness_available`, `getAutoBrightnessValue`,
+  `LIGHT_DECREASE`) and `packages/apps/Settings/.../BrightnessPreference.java`
 * libctru `include/3ds/services/gspgpu.h`, `source/gfx.c`
   <https://github.com/devkitPro/libctru>
 * linux-3ds `firm_linux_loader` — `arm11/source/start.S`,

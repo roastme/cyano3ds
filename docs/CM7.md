@@ -155,17 +155,32 @@ stream, which `AndroidCapture` in `asound.conf` already points at.
 ## Camera
 
 `ctr_cam.c` is Android3DS/Octoblimp's MT9V113 capture driver (`/dev/ctr_cam`,
-one YUYV frame per `read()`). CM7 was built with the stub camera, so
-`port/userland/camera/build-camera-hal.sh` rebuilds CM7's own
-`libcameraservice.so` with Octoblimp's HAL (`CameraHardwareN3ds`, moved to
-Gingerbread) in place of the stub, against CM7's libraries from `system.img`.
-Copy the result to `CYANO3DS/libcameraservice.so`: the boot stage installs card
-`.so` files over `/system/lib`, and deleting the file brings the stub back.
-The release zips do **not** contain that file — a freshly installed card
-starts with the stub camera, whose NV21 preview is white/grey in libagl and
-whose video mode crashes.
+one YUYV frame per `read()`). The released image is built with the **stub**
+camera (`USE_CAMERA_STUB`), so `port/userland/camera/build-camera-hal.sh`
+rebuilds CM7's own `libcameraservice.so` with Octoblimp's HAL
+(`CameraHardwareN3ds`, moved to Gingerbread) in place of the stub, against
+CM7's headers and libraries.  `build-cm7-source.sh` runs it and
+`install-system-hals.sh` right after the image is built, so
+`android/system.img` — and therefore a freshly installed card — carries the
+real HAL, `media_profiles.xml` (without it `CamcorderProfile` is null and
+video mode force-closes) and no longer needs a card file.
+
+`CYANO3DS/libcameraservice.so` still overrides `/system/lib` at boot (the boot
+stage copies card `.so` files over it), which is useful for testing a new HAL
+without rebuilding the image.  The release zips do not contain it.
+
 Camera id 0 is the outer right sensor (back), id 1 the inner one (front).
-Preview is RGB565 (without copybit, libagl shows NV21 as grey).
+Preview is RGB565 (without copybit, libagl shows NV21 as grey) and the
+`CameraService.cpp` patch makes SurfaceFlinger allocate RGB565 preview
+buffers for it.
+
+The Old 3DS mounts its cameras differently from the New 3DS (AuroraOS measured
+this on hardware): the picture is vertically flipped, the back pair is also
+mirrored, and Cb/Cr are swapped.  `CameraHardwareN3ds` reads the model from the
+device-tree `compatible` string (`nintendo,ctr` vs `nintendo,ktr`) and applies
+that correction (plus the JPEG encoder) on Old models only; the
+`n3ds.cam.flipv`, `n3ds.cam.fliph` and `n3ds.cam.swapuv` properties override
+it for A/B tests.
 
 ## External storage
 

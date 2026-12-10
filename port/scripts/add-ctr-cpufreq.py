@@ -42,7 +42,7 @@ config CTR_CPUFREQ
 
 """
 
-DTS_CPUCLK = """	/*
+DTS_CPUCLK_COMMENT = """	/*
 	 * ARM11 CPU clock.  On the New 3DS this is a runtime-selectable
 	 * 268 MHz / 804 MHz (LGR2) or 268 MHz / 536 MHz (LGR1) clock driven
 	 * through PDN_LGR_SOCMODE (0x10141300, a.k.a. CFG11_MPCORE_CLKCNT);
@@ -52,7 +52,18 @@ DTS_CPUCLK = """	/*
 	 * firm_linux_loader, because the bootloader parks cores 1-3 in wfe and
 	 * the SoC mode switch needs every powered-on core in wfi.
 	 */
-	cpuclk: cpu-clock@10141300 {
+"""
+
+DTS_TWDCLK_COMMENT = """	/*
+	 * The ARM11 MPCore TWD timer is clocked from PERIPHCLK, which is the
+	 * CPU clock / 2.  Modelled as a child of cpuclk so that a CPU rate
+	 * change propagates here and the TWD driver's clock notifier
+	 * re-programs the clockevent.
+	 */
+"""
+
+DTS_CPUCLK = (DTS_CPUCLK_COMMENT +
+              """	cpuclk: cpu-clock@10141300 {
 		compatible = "nintendo,3ds-cpuclk";
 		reg = <0x10141300 0x4>, <0x10140FFC 0x4>;
 		reg-names = "socmode", "socinfo";
@@ -61,13 +72,8 @@ DTS_CPUCLK = """	/*
 		clock-output-names = "3ds:cpu";
 	};
 
-	/*
-	 * The ARM11 MPCore TWD timer is clocked from PERIPHCLK, which is the
-	 * CPU clock / 2.  Modelled as a child of cpuclk so that a CPU rate
-	 * change propagates here and the TWD driver's clock notifier
-	 * re-programs the clockevent.
-	 */
-	twdclk: twd-clock {
+""" + DTS_TWDCLK_COMMENT +
+              """	twdclk: twd-clock {
 		compatible = "fixed-factor-clock";
 		clocks = <&cpuclk>;
 		#clock-cells = <0>;
@@ -75,7 +81,8 @@ DTS_CPUCLK = """	/*
 		clock-mult = <1>;
 		clock-output-names = "3ds:twd";
 	};
-"""
+
+""")
 
 
 def patch_kconfig(kd: pathlib.Path) -> None:
@@ -108,16 +115,23 @@ def patch_dts(kd: pathlib.Path) -> None:
     p = kd / "arch/arm/boot/dts/nintendo3ds.dtsi"
     s = p.read_text()
 
-    # Always normalise both nodes: remove any existing twdclk, then replace
-    # the cpuclk node (old fixed-factor or an earlier provider version) with
-    # the current pair.  This keeps repeated applies from stacking nodes.
-    s = re.sub(r"\ttwdclk: twd-clock \{.*?\n\t\};\n", "", s, flags=re.S)
-    pat = re.compile(
-        r"\tcpuclk: (?:refclk268mhz|cpu-clock@10141300) \{.*?\n\t\};\n",
+    # Always normalise the cpuclk + twdclk pair in one replacement: the old
+    # fixed-factor cpuclk node (or an earlier provider version) plus, if an
+    # earlier apply added it, the twdclk node and the comments.  Replacing the
+    # pieces separately leaves their blank lines behind, so every re-apply
+    # would add another comment and another blank line.  The DTB does not
+    # change, the file just grows.
+    s = s.replace(DTS_CPUCLK_COMMENT, "")
+    s = s.replace(DTS_TWDCLK_COMMENT, "")
+    block = re.compile(
+        r"\tcpuclk: (?:refclk268mhz|cpu-clock@10141300) \{.*?\n\t\};\n"
+        r"\n*"
+        r"(?:\ttwdclk: twd-clock \{.*?\n\t\};\n)?"
+        r"\n*",
         re.S)
-    if not pat.search(s):
+    if not block.search(s):
         raise SystemExit("error: nintendo3ds.dtsi: cpuclk node not found")
-    s = pat.sub(DTS_CPUCLK, s, count=1)
+    s = block.sub(DTS_CPUCLK, s, count=1)
     print("    dtsi: cpuclk -> nintendo,3ds-cpuclk + twdclk")
 
     # Re-parent the TWD timer onto the (CPU/2) twdclk.

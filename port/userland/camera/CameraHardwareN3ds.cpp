@@ -117,6 +117,51 @@ static const char *cameraName(int id)
     return "?";
 }
 
+/*
+ * New 3DS and Old 3DS mount the same MT9V113 sensors differently.  AuroraOS
+ * measured the old-model conversion on hardware (src/os/Cam11.c): its
+ * cameras are vertically flipped, the back pair is also horizontally
+ * mirrored, and Cb/Cr are swapped.  The device tree's root compatible string
+ * is the only model identity Android can read without another kernel ABI;
+ * /proc/device-tree is a symlink to /sys/firmware/devicetree/base.
+ */
+static bool isOldModel()
+{
+    static const char *const paths[] = {
+        "/proc/device-tree/compatible",
+        "/sys/firmware/devicetree/base/compatible",
+    };
+    char buf[256];
+
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        int fd = open(paths[i], O_RDONLY);
+        if (fd < 0)
+            continue;
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0)
+            continue;
+        buf[n] = 0;
+        if (strstr(buf, "nintendo,ktr"))
+            return false;
+        if (strstr(buf, "nintendo,ctr"))
+            return true;
+    }
+
+    /* Unknown: the Old 3DS is the one that needs the correction, and its
+     * camera is the one this HAL was first brought up on. */
+    LOGW("N3DS_CAMERA_HAL: cannot read the model, assuming Old 3DS");
+    return true;
+}
+
+static bool getBoolProp(const char *key, bool def)
+{
+    char v[PROPERTY_VALUE_MAX];
+
+    property_get(key, v, def ? "1" : "0");
+    return v[0] == '1';
+}
+
 static inline int msSince(nsecs_t t0)
 {
     return (int)ns2ms(systemTime() - t0);
@@ -153,6 +198,10 @@ CameraHardwareN3ds::CameraHardwareN3ds(int sensor)
       mOrderLocked(false),
       mOrderCand(-1), mOrderVotes(0),
       mSwapUV(false),
+      mOldModel(isOldModel()),
+      mFlipV(getBoolProp("n3ds.cam.flipv", mOldModel)),
+      mFlipH(getBoolProp("n3ds.cam.fliph",
+                         mOldModel && mSensor == CTR_CAM_OUTER_RIGHT)),
       mFramesOk(0), mTimeouts(0), mBadSize(0), mConsecTimeouts(0),
       mLastReport(0)
 {
@@ -162,7 +211,10 @@ CameraHardwareN3ds::CameraHardwareN3ds(int sensor)
     if (mYuyv[0] == 0 || mYuyv[1] == 0)
         LOGE("N3DS_CAMERA_HAL: cannot allocate frame buffers");
     initDefaultParameters();
-    LOGI("N3DS_CAMERA_HAL: camera HAL up, source %s", kDevice);
+    LOGI("N3DS_CAMERA_HAL: camera HAL up, source %s (%s, flip %c%c, %s UV)",
+         kDevice, mOldModel ? "Old 3DS" : "New 3DS",
+         mFlipV ? 'v' : '-', mFlipH ? 'h' : '-',
+         mOldModel ? "swapped" : "normal");
 }
 
 CameraHardwareN3ds::~CameraHardwareN3ds()
@@ -397,7 +449,7 @@ void CameraHardwareN3ds::loadOrderOverride()
     char swap[PROPERTY_VALUE_MAX];
 
     property_get("n3ds.cam.order", order, "auto");
-    property_get("n3ds.cam.swapuv", swap, "0");
+    property_get("n3ds.cam.swapuv", swap, mOldModel ? "1" : "0");
     mSwapUV = (swap[0] == '1');
 
     if (!strcmp(order, "yuyv"))      { applyOrder(false, false); mOrderLocked = true; }
@@ -480,21 +532,18 @@ void CameraHardwareN3ds::toRgb565(const uint8_t *src, int sw, int sh,
 {
     const int oy0 = mOffY0, oy1 = mOffY1, ou = mOffU, ov = mOffV;
 
-    if (sw == dw && sh == dh) {
-        const int pairs = sw * sh / 2;
-        for (int i = 0; i < pairs; i++, src += 4, dst += 2) {
-            int u = src[ou], v = src[ov];
-            dst[0] = rgb565(src[oy0], u, v);
-            dst[1] = rgb565(src[oy1], u, v);
-        }
-        return;
-    }
-
-    /* Nearest neighbour: only the raw postview of a fallback still needs it. */
+    /*
+     * One loop for both the 1:1 preview and the nearest-neighbour postview:
+     * the model's mounting correction is a source-coordinate mirror, cheap
+     * enough at 320x240 and needed only on the Old 3DS.
+     */
     for (int y = 0; y < dh; y++) {
-        const uint8_t *line = src + (y * sh / dh) * sw * 2;
+        int sy = mFlipV ? (sh - 1 - (y * sh / dh)) : (y * sh / dh);
+        const uint8_t *line = src + sy * sw * 2;
         for (int x = 0; x < dw; x++) {
             int sx = x * sw / dw;
+            if (mFlipH)
+                sx = sw - 1 - sx;
             const uint8_t *m = line + (sx & ~1) * 2;
             *dst++ = rgb565(m[(sx & 1) ? oy1 : oy0], m[ou], m[ov]);
         }
@@ -713,11 +762,17 @@ status_t CameraHardwareN3ds::encodeJpeg(const uint8_t *yuyv, int w, int h,
     jpeg_start_compress(&cinfo, TRUE);
 
     while (cinfo.next_scanline < cinfo.image_height) {
-        const uint8_t *s = yuyv + cinfo.next_scanline * w * 2;
+        int sy = (int)cinfo.next_scanline;
+        if (mFlipV)
+            sy = h - 1 - sy;
+        const uint8_t *s = yuyv + sy * w * 2;
         JSAMPLE *d = row;
-        for (int x = 0; x < w; x += 2, s += 4, d += 6) {
-            d[0] = s[oy0]; d[1] = s[ou]; d[2] = s[ov];
-            d[3] = s[oy1]; d[4] = s[ou]; d[5] = s[ov];
+        for (int x = 0; x < w; x++, d += 3) {
+            int sx = mFlipH ? (w - 1 - x) : x;
+            const uint8_t *m = s + (sx & ~1) * 2;
+            d[0] = m[(sx & 1) ? oy1 : oy0];
+            d[1] = m[ou];
+            d[2] = m[ov];
         }
         JSAMPROW rp = row;
         jpeg_write_scanlines(&cinfo, &rp, 1);
@@ -1295,6 +1350,8 @@ sp<CameraHardwareInterface> CameraHardwareN3ds::createInstance(int sensor)
 
 /* ---- Gingerbread HAL entry points (CameraService.cpp) ------------------ */
 
+#ifndef N3DS_FROYO
+
 /*
  * Orientation: CM7 on this port has a portrait-native display (the Camera
  * app runs at display rotation 90), so like on a phone the back camera says
@@ -1329,5 +1386,15 @@ extern "C" sp<CameraHardwareInterface> HAL_openCameraHardware(int cameraId)
     return CameraHardwareN3ds::createInstance(
         cameraId == 1 ? CTR_CAM_INNER : CTR_CAM_OUTER_RIGHT);
 }
+
+#else /* Froyo: one camera, no ids, CameraService calls openCameraHardware() */
+
+extern "C" sp<CameraHardwareInterface> openCameraHardware()
+{
+    LOGI("N3DS_CAMERA_HAL: open camera (Froyo)");
+    return CameraHardwareN3ds::createInstance(CTR_CAM_OUTER_RIGHT);
+}
+
+#endif
 
 }; // namespace android

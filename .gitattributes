@@ -16,3 +16,8 @@
 *.dll              binary
 zImage             binary
 initramfs.cpio.gz  binary
+
+# Unified diffs must stay byte-exact: the linux-3ds delta carries CRLF lines
+# from linux-3ds' own mcu/led.c and mcu/rtc.c, and a patch with normalized
+# line endings no longer reproduces them.
+port/kernel/patches/*.patch -text

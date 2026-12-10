@@ -15,6 +15,32 @@
  * The gyro's IIO device name ("itg1010" or "l3gd20h", set by ctr_gyro.c
  * from the WHO_AM_I it found) becomes the sensor name apps display.
  *
+ * Light sensor (bottom-screen auto-brightness)
+ * --------------------------------------------
+ * The 3DS has no addressable ambient-light sensor: 3dbrew's Hardware page
+ * lists only the accelerometer and the gyroscope, and the MCU/I2C command
+ * sets have no light read.  The New 3DS/New 3DS XL do offer "Auto-Brightness",
+ * but Nintendo implements it by reusing the inner face-tracking camera as a
+ * light sensor (Wikipedia, New Nintendo 3DS: "The sensor is also used as an
+ * ambient light sensor"); the New 2DS XL has no inner camera and Nintendo's
+ * support page says it has no Auto-Brightness.  There is therefore no lux
+ * value to read from Linux, and this HAL does not pretend there is: the light
+ * device below is a *time-of-day policy* sensor.
+ *
+ * It reports a synthetic lux value computed from the Android wall clock and
+ * the timezone in persist.sys.timezone, quantized to the same zone boundaries
+ * that CM7's framework uses for config_autoBrightnessLevels.  The framework's
+ * own PowerManagerService then does the lux -> backlight mapping and its
+ * hysteresis, exactly as it would for a phone's light sensor.  The curve has
+ * a night plateau, cosine dawn/dusk ramps and a day plateau; the reported
+ * value steps at the zone boundaries with a 10% deadband, so the panel cannot
+ * flap around a boundary.  One event every five seconds is enough for a clock
+ * curve and keeps the CPU out of a polling loop.
+ *
+ * The curve is read from CYANO3DS/auto_brightness on the card (see DISPLAY.md
+ * for the keys).  `off` freezes the sensor at a fixed value, which makes
+ * automatic brightness a steady manual-like level; no file means defaults.
+ *
  * Axis mapping
  * ------------
  * Azahar documents the console's own motion frame in core/frontend/input.h
@@ -64,7 +90,9 @@
 #include <hardware/sensors.h>
 
 #include <cutils/log.h>
+#include <cutils/properties.h>
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -77,6 +105,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -84,12 +113,55 @@
 #define PATH_MAX 4096
 #endif
 
-#define SENSOR_COUNT 2
+#define SENSOR_COUNT 3
 #define ACCEL 0
 #define GYRO  1
+#define LIGHT 2
 
 /* IIO devices live one directory below this */
 #define IIO_DEVICES "/sys/bus/iio/devices"
+
+/*
+ * The card root is visible at both paths: /mnt/sd is the initramfs mount and
+ * /mnt/sdcard is what Android's fakevold exposes as external storage.
+ */
+static const char *const LIGHT_CFG_PATHS[] = {
+	"/mnt/sdcard/CYANO3DS/auto_brightness",
+	"/mnt/sd/CYANO3DS/auto_brightness",
+	NULL
+};
+
+/*
+ * Zone boundaries and the value reported for each zone.  These boundaries
+ * are duplicated in the framework overlay's config_autoBrightnessLevels; the
+ * numbers reported here are comfortably inside each zone (and below the
+ * framework's decreasing-hysteresis lower bound) so a zone change always
+ * produces a real backlight step.  Default framework mapping:
+ *
+ *   lux      0..10  10..50  50..200  200..1000  >=1000
+ *   level       32      56       90        150     230
+ */
+static const int light_levels[4] = { 10, 50, 200, 1000 };
+static const int light_mids[5] = { 2, 22, 100, 450, 1500 };
+
+struct light_config {
+	bool adaptive;
+	double night_lux;
+	double day_lux;
+	double scale;		/* percent */
+	double fixed_lux;
+	int dawn;		/* minutes after local midnight */
+	int sunrise;
+	int dusk;
+	int nightfall;
+	double forced_hour;	/* < 0: use the guest clock */
+	char tz[64];
+};
+
+static struct light_config g_light_cfg;
+static bool g_light_cfg_loaded;
+static time_t g_light_cfg_mtime;
+static int g_light_zone = -1;
 
 struct sensor_desc {
 	const char *prefix;		/* in_accel / in_anglvel */
@@ -128,6 +200,20 @@ static struct sensor_desc g_desc[SENSOR_COUNT] = {
 		.handle = GYRO,
 		.power = 3.6f,
 		.min_delay_us = 10000,	/* ctr_gyro.c runs at 100 Hz */
+	},
+	/*
+	 * Virtual: no IIO device, no sysfs read.  The name says "policy" so a
+	 * sensor-list dump cannot be mistaken for a hardware lux meter.  Five
+	 * seconds is far more often than a clock curve needs.
+	 */
+	[LIGHT] = {
+		.prefix = NULL,
+		.name = "Time-of-day light policy",
+		.vendor = "Cyano3DS",
+		.type = SENSOR_TYPE_LIGHT,
+		.handle = LIGHT,
+		.power = 0.1f,
+		.min_delay_us = 5000000,
 	},
 };
 
@@ -199,6 +285,317 @@ static bool file_exists(const char *path)
 	return access(path, R_OK) == 0;
 }
 
+/* -------------------------------------------------------------------------
+ * Time-of-day light policy
+ * ------------------------------------------------------------------------- */
+
+static void light_config_defaults(struct light_config *c)
+{
+	memset(c, 0, sizeof(*c));
+	c->adaptive = true;
+	c->night_lux = 2.0;
+	c->day_lux = 1500.0;
+	c->scale = 100.0;
+	c->fixed_lux = 100.0;
+	c->dawn = 6 * 60;
+	c->sunrise = 8 * 60;
+	c->dusk = 18 * 60;
+	c->nightfall = 21 * 60;
+	c->forced_hour = -1.0;
+	c->tz[0] = '\0';
+}
+
+static char *trim(char *s)
+{
+	char *end;
+
+	while (*s && isspace((unsigned char)*s))
+		s++;
+	end = s + strlen(s);
+	while (end > s && isspace((unsigned char)end[-1]))
+		*--end = '\0';
+	return s;
+}
+
+static int parse_hhmm(const char *s)
+{
+	int h, m;
+
+	if (sscanf(s, "%d:%d", &h, &m) != 2)
+		return -1;
+	if (h < 0 || h > 24 || m < 0 || m > 59 || (h == 24 && m != 0))
+		return -1;
+	return h * 60 + m;
+}
+
+static void light_config_parse(const char *path, struct light_config *c)
+{
+	FILE *f;
+	char line[128];
+
+	f = fopen(path, "r");
+	if (!f) {
+		LOGW("auto-brightness: cannot read %s: %s", path, strerror(errno));
+		return;
+	}
+
+	while (fgets(line, sizeof(line), f)) {
+		char *p = trim(line);
+		char *eq, *key, *val;
+
+		if (!*p || *p == '#')
+			continue;
+		if (!strcmp(p, "off")) {
+			c->adaptive = false;
+			continue;
+		}
+		if (!strcmp(p, "on")) {
+			c->adaptive = true;
+			continue;
+		}
+		eq = strchr(p, '=');
+		if (!eq)
+			continue;
+		*eq = '\0';
+		key = trim(p);
+		val = trim(eq + 1);
+
+		if (!strcmp(key, "night"))
+			c->night_lux = atof(val);
+		else if (!strcmp(key, "day"))
+			c->day_lux = atof(val);
+		else if (!strcmp(key, "scale"))
+			c->scale = atof(val);
+		else if (!strcmp(key, "fixed"))
+			c->fixed_lux = atof(val);
+		else if (!strcmp(key, "hour"))
+			c->forced_hour = atof(val);
+		else if (!strcmp(key, "tz"))
+			snprintf(c->tz, sizeof(c->tz), "%s", val);
+		else if (!strcmp(key, "dawn")) {
+			int v = parse_hhmm(val);
+			if (v >= 0) c->dawn = v;
+		} else if (!strcmp(key, "sunrise")) {
+			int v = parse_hhmm(val);
+			if (v >= 0) c->sunrise = v;
+		} else if (!strcmp(key, "dusk")) {
+			int v = parse_hhmm(val);
+			if (v >= 0) c->dusk = v;
+		} else if (!strcmp(key, "nightfall")) {
+			int v = parse_hhmm(val);
+			if (v >= 0) c->nightfall = v;
+		}
+	}
+	fclose(f);
+
+	/* Values outside these ranges would make the curve meaningless. */
+	if (c->night_lux < 0.0)
+		c->night_lux = 0.0;
+	if (c->day_lux < c->night_lux)
+		c->day_lux = c->night_lux;
+	if (c->scale < 10.0)
+		c->scale = 10.0;
+	if (c->scale > 500.0)
+		c->scale = 500.0;
+	if (c->fixed_lux < 0.0)
+		c->fixed_lux = 0.0;
+	if (c->fixed_lux > 5000.0)
+		c->fixed_lux = 5000.0;
+	if (c->forced_hour < 0.0 || c->forced_hour >= 24.0)
+		c->forced_hour = -1.0;
+	if (c->dawn >= c->sunrise || c->sunrise >= c->dusk ||
+	    c->dusk >= c->nightfall) {
+		LOGW("auto-brightness: invalid dawn/sunrise/dusk/nightfall in %s, using defaults",
+		     path);
+		c->dawn = 6 * 60;
+		c->sunrise = 8 * 60;
+		c->dusk = 18 * 60;
+		c->nightfall = 21 * 60;
+	}
+}
+
+static char g_tz_effective[64];
+
+static void light_config_apply_tz(const struct light_config *c)
+{
+	char tz[PROPERTY_VALUE_MAX];
+
+	if (c->tz[0]) {
+		snprintf(tz, sizeof(tz), "%s", c->tz);
+	} else {
+		property_get("persist.sys.timezone", tz, "");
+		if (!tz[0]) {
+			/* property service not up yet: read the file the
+			 * property service itself would read. */
+			if (read_text_file("/data/property/persist.sys.timezone",
+					   tz, sizeof(tz)) == 0) {
+				char *nl = strchr(tz, '\n');
+				if (nl) *nl = '\0';
+			}
+		}
+		if (!tz[0])
+			snprintf(tz, sizeof(tz), "UTC");
+	}
+
+	/* persist.sys.timezone can change while Android runs; reapply only on a
+	 * real change so tzset() is not called every five seconds. */
+	if (strcmp(g_tz_effective, tz) == 0)
+		return;
+	setenv("TZ", tz, 1);
+	tzset();
+	snprintf(g_tz_effective, sizeof(g_tz_effective), "%s", tz);
+}
+
+static void light_config_log(const struct light_config *c, const char *path)
+{
+	if (c->adaptive) {
+		LOGI("auto-brightness: %s, night %.1f lux day %.1f lux scale %.0f%%, "
+		     "dawn %02d:%02d sunrise %02d:%02d dusk %02d:%02d nightfall %02d:%02d",
+		     path ? path : "defaults", c->night_lux, c->day_lux, c->scale,
+		     c->dawn / 60, c->dawn % 60, c->sunrise / 60, c->sunrise % 60,
+		     c->dusk / 60, c->dusk % 60, c->nightfall / 60,
+		     c->nightfall % 60);
+	} else {
+		LOGI("auto-brightness: %s, fixed at %.1f lux (adaptation off)",
+		     path ? path : "defaults", c->fixed_lux);
+	}
+	if (c->forced_hour >= 0.0)
+		LOGW("auto-brightness: test hour %.2f overriding the guest clock",
+		     c->forced_hour);
+}
+
+/*
+ * Re-read the card file when it appears or its mtime changes.  FAT has a
+ * two-second timestamp granularity, which is fine for a file a person edits.
+ */
+static void light_config_reload(void)
+{
+	const char *path = NULL;
+	struct stat st;
+	bool have = false;
+	struct light_config c;
+	int i;
+
+	for (i = 0; LIGHT_CFG_PATHS[i]; i++) {
+		if (stat(LIGHT_CFG_PATHS[i], &st) == 0) {
+			path = LIGHT_CFG_PATHS[i];
+			have = true;
+			break;
+		}
+	}
+
+	if (!have) {
+		if (!g_light_cfg_loaded || g_light_cfg_mtime != 0) {
+			light_config_defaults(&g_light_cfg);
+			g_light_cfg_mtime = 0;
+			g_light_cfg_loaded = true;
+			g_light_zone = -1;
+			light_config_apply_tz(&g_light_cfg);
+			light_config_log(&g_light_cfg, NULL);
+		}
+		return;
+	}
+
+	if (g_light_cfg_loaded && st.st_mtime == g_light_cfg_mtime)
+		return;
+
+	light_config_defaults(&c);
+	light_config_parse(path, &c);
+	g_light_cfg = c;
+	g_light_cfg_mtime = st.st_mtime;
+	g_light_cfg_loaded = true;
+	g_light_zone = -1;
+	light_config_apply_tz(&g_light_cfg);
+	light_config_log(&g_light_cfg, path);
+}
+
+static double light_now_hour(void)
+{
+	struct tm tm;
+	time_t now;
+
+	light_config_apply_tz(&g_light_cfg);
+	if (g_light_cfg.forced_hour >= 0.0)
+		return g_light_cfg.forced_hour;
+
+	now = time(NULL);
+	if (!localtime_r(&now, &tm))
+		return 12.0;
+	return tm.tm_hour + tm.tm_min / 60.0 + tm.tm_sec / 3600.0;
+}
+
+/*
+ * Night plateau, cosine ramps at dawn and dusk, day plateau.  The curve is
+ * continuous; light_zone() below turns it into the coarse steps the
+ * framework's array mapping expects.
+ */
+static double light_curve(double hour, const struct light_config *c)
+{
+	double night = c->night_lux * c->scale / 100.0;
+	double day = c->day_lux * c->scale / 100.0;
+	double t;
+
+	if (!c->adaptive)
+		return c->fixed_lux;
+
+	while (hour < 0.0)
+		hour += 24.0;
+	while (hour >= 24.0)
+		hour -= 24.0;
+
+	if (hour >= c->dawn / 60.0 && hour < c->sunrise / 60.0) {
+		t = (hour - c->dawn / 60.0) /
+		    ((c->sunrise - c->dawn) / 60.0);
+		return night + (day - night) * (1.0 - cos(M_PI * t)) / 2.0;
+	}
+	if (hour >= c->dusk / 60.0 && hour < c->nightfall / 60.0) {
+		t = (hour - c->dusk / 60.0) /
+		    ((c->nightfall - c->dusk) / 60.0);
+		return day - (day - night) * (1.0 - cos(M_PI * t)) / 2.0;
+	}
+	if (hour >= c->sunrise / 60.0 && hour < c->dusk / 60.0)
+		return day;
+	return night;
+}
+
+static int light_zone(double lux, int current)
+{
+	int z = current;
+
+	if (z < 0)
+		z = 0;
+	if (z > 4)
+		z = 4;
+
+	while (z < 4 && lux >= (double)light_levels[z])
+		z++;
+	/* 10% deadband on the way down: no flapping at a boundary. */
+	while (z > 0 && lux < (double)light_levels[z - 1] * 0.9)
+		z--;
+
+	return z;
+}
+
+/* Returns the synthetic lux value CM7's auto-brightness will map. */
+static int light_read(void)
+{
+	double hour, lux;
+	int zone;
+
+	light_config_reload();
+	hour = light_now_hour();
+	lux = light_curve(hour, &g_light_cfg);
+	zone = light_zone(lux, g_light_zone);
+
+	if (zone != g_light_zone) {
+		LOGI("auto-brightness: %02d:%02d lux %.1f -> zone %d (report %d lux)",
+		     (int)hour, (int)((hour - (int)hour) * 60.0),
+		     lux, zone, light_mids[zone]);
+		g_light_zone = zone;
+	}
+	return light_mids[zone];
+}
+
 /*
  * Find the IIO devices.  The IIO device number is not stable, so match on
  * the channel attribute names instead of on iio:deviceN or the device name.
@@ -217,10 +614,20 @@ static void scan_sensors(void)
 	}
 	g_scanned = true;
 
+	/*
+	 * The light device is virtual and always present.  It has to be in the
+	 * list even without a card flag: the framework reads the list once, so
+	 * deciding later would mean "Automatic brightness" selects nothing.
+	 * The card file changes the curve, not the device's existence.
+	 */
+	g_desc[LIGHT].present = true;
+	light_config_reload();
+
 	dir = opendir(IIO_DEVICES);
 	if (!dir) {
 		LOGE("cannot open %s: %s", IIO_DEVICES, strerror(errno));
 		g_scanned = false;	/* retry if sysfs was not mounted yet */
+		g_desc[LIGHT].present = false;
 		pthread_mutex_unlock(&g_lock);
 		return;
 	}
@@ -232,7 +639,7 @@ static void scan_sensors(void)
 		for (i = 0; i < SENSOR_COUNT; i++) {
 			struct sensor_desc *d = &g_desc[i];
 
-			if (d->present)
+			if (d->present || d->type == SENSOR_TYPE_LIGHT)
 				continue;
 
 			snprintf(path, sizeof(path), "%s/%s/%s_x_raw",
@@ -276,8 +683,16 @@ static void scan_sensors(void)
 		s->version = 1;
 		s->handle = d->handle;
 		s->type = d->type;
-		s->maxRange = d->scale * 32768.0f;
-		s->resolution = d->scale;
+		if (d->type == SENSOR_TYPE_LIGHT) {
+			/* Synthetic lux: the framework's arrays top out at
+			 * 1000 lux, and 2000 leaves headroom for a card-grown
+			 * day value. */
+			s->maxRange = 2000.0f;
+			s->resolution = 1.0f;
+		} else {
+			s->maxRange = d->scale * 32768.0f;
+			s->resolution = d->scale;
+		}
 		s->power = d->power;
 		s->minDelay = d->min_delay_us;
 		n++;
@@ -305,6 +720,7 @@ struct poll_sensor {
 	char en_path[PATH_MAX];
 	float scale;
 	int type;
+	int kind;		/* SENSOR_TYPE_* */
 	int handle;
 	int errors;
 	int64_t delay_ns;
@@ -431,16 +847,27 @@ static int poll_activate(struct sensors_poll_device_t *dev, int handle,
 	}
 	s = &ctx->sensor[index];
 
-	err = write_enable(s->en_path, enabled);
-	if (!err) {
+	if (s->kind == SENSOR_TYPE_LIGHT) {
+		/* No sysfs enable; deliver the first sample immediately so
+		 * enabling automatic brightness has an effect at once. */
 		s->active = !!enabled;
 		s->errors = 0;
-		s->next_ns = enabled ? now_ns() + s->delay_ns : 0;
+		s->next_ns = enabled ? now_ns() : 0;
 		LOGI("%s %s", enabled ? "enabled" : "disabled",
 		      g_desc[index].name);
+		err = 0;
 	} else {
-		LOGE("cannot %s %s: %s", enabled ? "enable" : "disable",
-		      g_desc[index].name, strerror(-err));
+		err = write_enable(s->en_path, enabled);
+		if (!err) {
+			s->active = !!enabled;
+			s->errors = 0;
+			s->next_ns = enabled ? now_ns() + s->delay_ns : 0;
+			LOGI("%s %s", enabled ? "enabled" : "disabled",
+			      g_desc[index].name);
+		} else {
+			LOGE("cannot %s %s: %s", enabled ? "enable" : "disable",
+			      g_desc[index].name, strerror(-err));
+		}
 	}
 	pthread_mutex_unlock(&ctx->lock);
 
@@ -466,8 +893,13 @@ static int poll_set_delay(struct sensors_poll_device_t *dev, int handle,
 
 	if (ns < (int64_t)g_desc[index].min_delay_us * 1000LL)
 		ns = (int64_t)g_desc[index].min_delay_us * 1000LL;
-	if (ns > 1000000000LL)
-		ns = 1000000000LL;
+	/* A one-second cap used to be here; it silently shortened the light
+	 * sensor's five-second period to one second, and the framework's
+	 * two-second auto-brightness debounce then never expired because every
+	 * event removed its pending task.  Keep a sanity cap well above the
+	 * light sensor's period instead. */
+	if (ns > 60000000000LL)
+		ns = 60000000000LL;
 	s->delay_ns = ns;
 	pthread_mutex_unlock(&ctx->lock);
 
@@ -539,6 +971,21 @@ static int poll_events(struct sensors_poll_device_t *dev, sensors_event_t *data,
 
 			if (!s->present || !s->active || s->next_ns > now)
 				continue;
+
+			if (s->kind == SENSOR_TYPE_LIGHT) {
+				memset(&data[n], 0, sizeof(data[n]));
+				data[n].version = sizeof(sensors_event_t);
+				data[n].sensor = s->handle;
+				data[n].type = s->type;
+				data[n].timestamp = now;
+				data[n].data[0] = (float)light_read();
+				n++;
+
+				s->next_ns += s->delay_ns;
+				if (s->next_ns <= now)
+					s->next_ns = now + s->delay_ns;
+				continue;
+			}
 
 			for (a = 0; a < 3; a++) {
 				if (read_raw_value(s->raw_fd[a], &raw[a]) < 0) {
@@ -638,7 +1085,11 @@ static int sensors_device_open(const struct hw_module_t *module, const char *nam
 		s->present = true;
 		s->scale = d->scale;
 		s->type = d->type;
+		s->kind = d->type;
 		s->handle = d->handle;
+
+		if (d->type == SENSOR_TYPE_LIGHT)
+			continue;	/* virtual: no sysfs file to open */
 
 		for (a = 0; a < 3; a++) {
 			snprintf(path, sizeof(path), "%s/%s_%s_raw",

@@ -20,7 +20,7 @@ an argument, and the CM7 packaging and card staging read `<repo>/out`. Pass
 
 ```bash
 REPO=~/cyano3ds               # this checkout
-KDIR=~/p3ds/src/linux-3ds     # pristine linux-3ds kernel clone (see step 2)
+KDIR=~/p3ds/src/linux-5.11.22  # vanilla Linux 5.11.22 + the 3DS port (see step 1)
 SRCDIR=~/p3ds/src             # small linux-3ds repos live here (see step 3)
 OUT=$REPO/out                 # every build artifact lands here
 CM7_DIR=~/p3ds/cm7            # CM7.2 source tree (step 4); about 90 GB with out/
@@ -105,43 +105,93 @@ build-local; none of them is committed.)
 
 | Piece | Where |
 | --- | --- |
-| `linux-3ds/linux` | <https://github.com/linux-3ds/linux> — the kernel tree |
+| Linux kernel base | <https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.11.22.tar.xz> — vanilla **5.11.22**, tag `v5.11.22` (= `b12253cf37981fd8e9c5bbd787683debc5070d4d`) |
+| 3DS platform port | `port/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch` — from <https://github.com/linux-3ds/linux> master `7071ec29f` |
 | `linux-3ds/firm_linux_loader` | <https://github.com/linux-3ds/firm_linux_loader> |
 | `linux-3ds/arm9linuxfw` | <https://github.com/linux-3ds/arm9linuxfw> |
 | CyanogenMod 7.2 | `repo init -u https://github.com/CyanogenMod/android.git -b gb-release-7.2` |
 
-Clone the kernel once (the loader script clones its own two small repos
-itself in step 3):
+### Kernel base and the linux-3ds delta
+
+The kernel is **vanilla Linux 5.11.22** with two patch layers on top:
+
+1. the **linux-3ds platform port** — `arch/arm/mach-ctr/`, the drivers in
+   `drivers/platform/nintendo3ds/`, the three `nintendo3ds*` DTS files,
+   `nintendo3ds_defconfig`, and hooks in `arch/arm/Kconfig`,
+   `arch/arm/Makefile`, `arch/arm/boot/dts/Makefile`,
+   `arch/arm/kernel/smp.c` (`smp_cross_call` for the ARM11 IPIs),
+   `drivers/mfd/simple-mfd-i2c.c`, `drivers/platform/{Kconfig,Makefile}` and
+   `MAINTAINERS`. It is tracked in this repo as
+   `port/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch`
+   (43 files, +5703/−1, 157 943 B, md5 `207d6cd4c23e916c45355a33ba68f5bb`,
+   sha256 `0fdf436673e22566c2441307225a0fb77ea077e675b82a1995d4d3ac73fe827f`)
+   and installed by `port/scripts/apply-linux3ds-delta.sh`;
+2. the **Cyano3DS overlay** (ashmem, binder, `/dev/log`, the LCD/backlight
+   drivers, Wi-Fi, the DTS changes, …) — installed by
+   `port/scripts/apply-kernel-port.sh`.
+
+`linux-3ds/linux` is a single squashed 5.11 snapshot, not a history: its
+`Makefile` says 5.11.0-rc1, but the tree is actually `v5.11-rc2` plus the
+delta. The delta was extracted with
 
 ```bash
-mkdir -p "$(dirname "$KDIR")"
-[ -d "$KDIR" ] || git clone https://github.com/linux-3ds/linux.git "$KDIR"
+git diff --no-renames v5.11-rc2 7071ec29f -- . \
+	':(exclude)Makefile' ':(exclude).github' ':(exclude).gitignore'
 ```
 
-**If the `git clone` times out** (large repo, flaky network), download the tarball instead and extract it:
+(the excluded files only carry linux-3ds' stale `EXTRAVERSION = -rc1`, its
+own CI workflow and the `.gitignore` entry for it). On pristine 5.11.22 the
+patch applies with `patch -p1` and one offset (MAINTAINERS, −8 lines); no
+hunks are rejected.
+
+Clone/download the vanilla tree once (the loader script clones its own two
+small repos itself in step 3):
 
 ```bash
 mkdir -p "$(dirname "$KDIR")"
 [ -d "$KDIR" ] || {
-	curl -L -o /tmp/linux-3ds.tar.gz \
-		https://github.com/linux-3ds/linux/archive/refs/heads/master.tar.gz
-	tar xzf /tmp/linux-3ds.tar.gz -C "$(dirname "$KDIR")"
-	mv "$(dirname "$KDIR")/linux-master" "$KDIR"
+	curl -L -o "$(dirname "$KDIR")/linux-5.11.22.tar.xz" \
+		https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.11.22.tar.xz
+	tar xJf "$(dirname "$KDIR")/linux-5.11.22.tar.xz" -C "$(dirname "$KDIR")"
+	mv "$(dirname "$KDIR")/linux-5.11.22" "$KDIR"
+	rm "$(dirname "$KDIR")/linux-5.11.22.tar.xz"
 }
 ```
+
+(`git clone --depth=1 -b v5.11.22 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$KDIR"`
+also works and gives a tree you can `git diff` against.)
+
+A pre-existing linux-3ds checkout (`~/p3ds/src/linux-3ds`, the old base) is
+*not* what you want here: it already contains the platform port, but only on
+top of 5.11.0-rc1. Use a vanilla 5.11.22 tree in `$KDIR` and apply the tracked
+platform-port delta to it.
 
 ## 2. Kernel
 
 ```bash
-bash port/scripts/apply-kernel-port.sh "$KDIR"   # patch a pristine linux-3ds tree
-bash port/scripts/build-kernel.sh "$KDIR" "$OUT" # -> out/zImage, out/nintendo3ds_ktr.dtb
+bash port/scripts/apply-linux3ds-delta.sh "$KDIR" # 3DS platform port (tracked patch)
+bash port/scripts/apply-kernel-port.sh "$KDIR"    # Cyano3DS overlay
+bash port/scripts/build-kernel.sh "$KDIR" "$OUT"  # -> out/zImage, out/nintendo3ds_ktr.dtb
 ```
 
-`apply-kernel-port.sh` must run before `build-kernel.sh`: it installs the
-port's drivers and patches (ashmem, binder, `/dev/log`, the LCD driver, the
-touchscreen driver, the Wi-Fi driver, the DTS changes, …).
-`build-kernel.sh` does not copy sources into the tree itself. Both are
-idempotent — re-running them after a `git pull` is safe.
+The three scripts must run in that order.
+`apply-linux3ds-delta.sh` installs the linux-3ds platform port into the
+vanilla 5.11.22 tree (see "Kernel base and the linux-3ds delta" above);
+`apply-kernel-port.sh` then installs the port's drivers and patches (ashmem,
+binder, `/dev/log`, the LCD and backlight drivers, the touchscreen driver, the
+Wi-Fi driver, the DTS changes, …). `build-kernel.sh` does not copy sources
+into the tree itself. All three are safe to re-run — `apply-linux3ds-delta.sh`
+detects the port and does nothing; `apply-kernel-port.sh` converges (its
+second run removes one blank line the first insert leaves in
+`nintendo3ds.dtsi`; the compiled DT does not change).
+
+The committed defconfig is `port/kernel/configs/nintendo3ds_android_defconfig`
+(the source of truth; `build-kernel.sh` copies it into the tree and never
+copies a generated `.config` back). On 5.11.22 it resolves with no dropped
+symbols: the only two entries that do not survive `olddefconfig` are
+`CONFIG_PREEMPT_VOLUNTARY=y` (mutually exclusive with the `CONFIG_PREEMPT=y`
+the build forces) and `CONFIG_CUSE=y` (needs `CONFIG_FUSE_FS`, off since
+linux-3ds) — both behave the same on the old base.
 
 The only device tree is `nintendo3ds_ktr.dtb` (New 3DS / New 3DS XL /
 New 2DS XL).
@@ -227,6 +277,37 @@ bash port/scripts/mksd.sh --with-android     # -> out/sd/
 5 must all be told to write there (`"$OUT"`). `out/sd/` is a directory tree;
 copy its contents to the root of the SD card. See
 [docs/INSTALL.md](INSTALL.md).
+
+### One-shot ext4 installer (required for 0.3.0)
+
+```bash
+bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
+# -> out/installer/, out/Cyano3DS-Install.firm
+```
+
+This builds a separate FIRM payload plus a small initramfs that partitions the
+card on the 3DS itself: FAT32 stays first, an ext4 partition is appended and
+sized by the user from the console (192, 256, 320, 384, 512, 768 or 1024 MiB;
+512 default on CM7, 384 on CM6, `EXT4_MIB` sets the default and `EXT4_SIZES`
+the offered list), `android/system.img` is copied into its `/system`, and
+`/data` becomes persistent.  The directory ships one `ext4-<size>.img.gz` per
+offered size and a `SHA256SUMS` the installer asks to check before it writes
+anything (A checks, B skips, no key checks).  Nothing is written before an
+explicit A on the `Install Android on this card?` question; B or a timeout
+cancels with the card unchanged (`CYANO3DS/install-yes` skips it for
+automation).  The normal `Cyano3DS.firm` and
+`linux/initramfs.cpio.gz` are not
+needed to boot the installer; it loads `installer/initramfs.cpio.gz`.  See
+[INSTALL.md](INSTALL.md#required-the-ext4-partition).
+
+For the Old 3DS CM6 build use `ANDROID_FLAVOR=cm6`; it reads
+`out/cm6/android/system.img` and `out/cm6-dist/initramfs.cpio.gz`, builds the
+old-3DS loader copy (always `nintendo3ds_ctr.dtb`), and writes
+`out/cm6-installer/` + `out/Cyano3DS-Install-CM6.firm`:
+
+```bash
+ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
+```
 
 ## 7. Firmware (optional — Wi-Fi only)
 

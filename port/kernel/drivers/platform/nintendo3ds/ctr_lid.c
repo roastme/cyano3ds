@@ -102,6 +102,7 @@ struct ctr_lid {
 	bool closed;
 	bool sleep_on_close;
 	bool irq_mask_saved;
+	bool screen_off;	/* the MCU screen-off half has been applied */
 	u8 irq_mask[MCU_IRQ_REGS];
 };
 
@@ -146,6 +147,9 @@ static void ctr_lid_run_hook(struct ctr_lid *lid)
 	dev_info(lid->dev, "sleep hook %s returned %d\n", path, ret);
 }
 
+static void ctr_lid_screen_off(struct ctr_lid *lid);
+static void ctr_lid_screen_on(struct ctr_lid *lid);
+
 static void ctr_lid_sleep_work(struct work_struct *work)
 {
 	struct ctr_lid *lid = container_of(work, struct ctr_lid, sleep_work);
@@ -157,6 +161,34 @@ static void ctr_lid_sleep_work(struct work_struct *work)
 	}
 
 	while (READ_ONCE(lid->closed) && READ_ONCE(lid->sleep_on_close)) {
+		/*
+		 * Android early suspend: a held wakelock means userspace still
+		 * needs the CPU, but the shell is shut, so take the screen off
+		 * now (the same MCU half the suspend callback uses) and wait.
+		 * pm.c also refuses a suspend in this case; doing it here keeps
+		 * the panel off instead of letting the error path light it up.
+		 * Releasing (or timing out) the last lock lets the same loop
+		 * enter a real suspend below.
+		 */
+		if (pm_wakelocks_active()) {
+			dev_info(lid->dev,
+				 "shell closed: wakelock held, screen off only\n");
+			ctr_lid_screen_off(lid);
+			while (READ_ONCE(lid->closed) &&
+			       READ_ONCE(lid->sleep_on_close) &&
+			       pm_wakelocks_active()) {
+				msleep(500);
+				ctr_lid_update(lid);
+			}
+			if (!READ_ONCE(lid->closed) ||
+			    !READ_ONCE(lid->sleep_on_close)) {
+				ctr_lid_screen_on(lid);
+				break;
+			}
+			/* last lock released: fall through into real suspend */
+			tries = 0;
+		}
+
 		dev_info(lid->dev, "shell closed: entering sleep mode\n");
 		ret = pm_suspend(PM_SUSPEND_MEM);
 		if (ret) {
@@ -343,12 +375,20 @@ static int ctr_lid_remove(struct platform_device *pdev)
 	return 0;
 }
 
-#ifdef CONFIG_PM_SLEEP
-static int ctr_lid_suspend(struct device *dev)
+/*
+ * The MCU half of open_agb_firm's GFX_sleep() + power_sleep(), shared by the
+ * suspend callback and by the "lid shut but a wakelock is held" early-suspend
+ * path in ctr_lid_sleep_work().  The flag keeps the latter from stacking a
+ * second mask save on the real suspend's callbacks.
+ */
+static void ctr_lid_screen_off(struct ctr_lid *lid)
 {
-	struct ctr_lid *lid = dev_get_drvdata(dev);
 	unsigned int v;
 	int i;
+
+	if (lid->screen_off)
+		return;
+	lid->screen_off = true;
 
 	/*
 	 * Only "shell opened" may raise the MCU interrupt line while asleep;
@@ -369,12 +409,11 @@ static int ctr_lid_suspend(struct device *dev)
 			regmap_write(lid->map, MCU_REG_IRQ_MASK + i,
 				     (sleep_mask >> (8 * i)) & 0xff);
 	} else {
-		dev_warn(dev, "cannot read the MCU interrupt mask\n");
+		dev_warn(lid->dev, "cannot read the MCU interrupt mask\n");
 	}
 
 	/*
-	 * The MCU half of open_agb_firm's GFX_sleep() + power_sleep().  The
-	 * screen-off sleep only switches the backlights off: powering the
+	 * The screen-off sleep only switches the backlights off: powering the
 	 * panels down as well would need the LCD controllers re-initialised
 	 * on wake (libn3ds LCD_init(), not done here).
 	 */
@@ -391,19 +430,20 @@ static int ctr_lid_suspend(struct device *dev)
 	/* "the application processor enters sleep": only for PDN sleep */
 	if (ctr_pm_sleep_is_deep())
 		regmap_write(lid->map, MCU_REG_SYS_PWR, MCU_SYS_PWR_SLEEP);
-
 	/*
 	 * No enable_irq_wake(): the wake-up is done by the PDN hardware (wake
 	 * sources set in pm.c), and the MCU interrupt controller's parent, a
 	 * GPIO3 pin, cannot be marked as a wake IRQ.
 	 */
-	return 0;
 }
 
-static int ctr_lid_resume(struct device *dev)
+static void ctr_lid_screen_on(struct ctr_lid *lid)
 {
-	struct ctr_lid *lid = dev_get_drvdata(dev);
 	int i;
+
+	if (!lid->screen_off)
+		return;
+	lid->screen_off = false;
 
 	/* the display controllers are running again (pm.c), so the LCDs can start */
 	regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_AUTO);
@@ -434,6 +474,20 @@ static int ctr_lid_resume(struct device *dev)
 				     lid->irq_mask[i]);
 		lid->irq_mask_saved = false;
 	}
+}
+
+#ifdef CONFIG_PM_SLEEP
+static int ctr_lid_suspend(struct device *dev)
+{
+	ctr_lid_screen_off(dev_get_drvdata(dev));
+	return 0;
+}
+
+static int ctr_lid_resume(struct device *dev)
+{
+	struct ctr_lid *lid = dev_get_drvdata(dev);
+
+	ctr_lid_screen_on(lid);
 	ctr_lid_update(lid);
 	return 0;
 }

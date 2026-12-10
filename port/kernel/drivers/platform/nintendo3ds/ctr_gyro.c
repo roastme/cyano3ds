@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ctr_gyro.c - New Nintendo 3DS gyroscope (ITG-1010 or ST L3GD20H)
+ * ctr_gyro.c - Nintendo 3DS gyroscope (ITG-3200, ITG-1010 or ST L3GD20H)
  *
  * The gyroscope sits on I2C bus 2 (0x10148000, the IR/gyro bus).  Which part
  * is fitted depends on the model:
  *
+ *   Old 3DS/2DS   InvenSense ITG-3200 (ITG-3270 on later boards), 7-bit
+ *                 0x68; WHO_AM_I is register 0x00 and reads 0x68
+ *                 (the mainline driver checks (val >> 1) & 0x3f == 0x34).
  *   New 3DS XL    InvenSense ITG-1010, 7-bit 0x69 (AD0 high, GBATEK 2:D2h)
  *                                     or 0x68 (AD0 low, 2:D0h)
  *   New 2DS XL    InvenSense ITG-1010, same strapping
@@ -13,14 +16,15 @@
  *                 the KTR shows exactly that address answering next to the
  *                 IR chip (2:9Ah) and ZL/ZR (2:2Ah).
  *
- * The two parts are not register compatible - the ITG-1010 keeps its output
- * in 0x43..0x48 (big-endian, WHO_AM_I in 0x75), the L3GD20H in 0x28..0x2D
- * (little-endian, WHO_AM_I in 0x0F) - so the driver identifies the part and
- * uses a per-variant register and power sequence.  Neither is compatible
- * with the ITG-3200/ITG-3270 of the Old 3DS either (whose output is at
- * 0x1D..0x22 and whose WHO_AM_I is register 0x00), which is why the mainline
- * itg3200 driver cannot bind to these boards; this driver is the small IIO
- * wrapper the Android sensors HAL reads through sysfs.
+ * The parts are not register compatible - the ITG-3200 keeps its output in
+ * 0x1D..0x22 (big-endian, WHO_AM_I in 0x00), the ITG-1010 in 0x43..0x48
+ * (big-endian, WHO_AM_I in 0x75), the L3GD20H in 0x28..0x2D (little-endian,
+ * WHO_AM_I in 0x0F) - so the driver identifies the part and uses a
+ * per-variant register and power sequence.  The mainline itg3200 driver has
+ * no in_anglvel_en or calibbias attributes (its TODO still lists power
+ * management), so it cannot drive the Android sensors HAL's enable and
+ * zero-rate-offset contract; driving all three parts here gives the Old and
+ * New models the same IIO ABI.
  *
  * The sensor is exposed as a normal IIO angular-velocity device:
  *
@@ -61,6 +65,19 @@
 
 #include <linux/iio/iio.h>
 
+/* InvenSense ITG-3200/ITG-3270: Old 3DS/2DS, 7-bit 0x68 */
+#define ITG3200_ID_REG			0x00
+#define ITG3200_ID			0x68
+#define ITG3200_OUT_XOUT_H		0x1d
+#define ITG3200_SMPLRT_DIV		0x15
+#define ITG3200_DLPF_FS			0x16
+#define  ITG3200_DLPF_FS_2000		0x18	/* FS_SEL = 3 */
+#define  ITG3200_DLPF_1KHZ		0x01	/* DLPF_CFG = 1 */
+#define ITG3200_PWR_MGMT		0x3e
+#define  ITG3200_PWR_RESET		0x80
+#define  ITG3200_PWR_SLEEP		0x40
+#define  ITG3200_PWR_PLL_X		0x01
+
 /* InvenSense ITG-1010: New 3DS XL, GBATEK "2:D2h"/"2:D0h" */
 #define ITG1010_ID_REG			0x75
 #define ITG1010_ID			0x68
@@ -93,8 +110,10 @@
  *
  *   0.06103515625 * pi / 180 = 0.001065264... rad/s
  *   0.070 * pi / 180         = 0.001221730... rad/s
+ *   1 / 14.375 * pi / 180    = 0.001214142... rad/s   (ITG-3200)
  */
 #define CTR_GYRO_SCALE_NANO		1065264
+#define CTR_GYRO_SCALE_NANO_ITG3200	1214142
 #define CTR_GYRO_SCALE_NANO_L3G		1221730
 
 struct ctr_gyro_op {
@@ -108,6 +127,7 @@ struct ctr_gyro_variant {
 	const char *model;		/* for log lines */
 	u8 id_reg;
 	u8 id_val;
+	u8 id_mask;			/* 0 = compare the whole byte */
 	u8 out_reg;			/* first of the six output bytes */
 	bool out_le;			/* ST parts are little-endian */
 	int scale_nano;
@@ -123,6 +143,26 @@ struct ctr_gyro_variant {
 	int n_on;
 	const struct ctr_gyro_op *power_off;
 	int n_off;
+};
+
+/*
+ * Reset, then +/-2000 deg/s, DLPF at 1 kHz and 1 kHz / (9 + 1) = 100 Hz.
+ * PWR_MGMT stays at 0x01 (PLL with X gyro reference) while running; sleep
+ * (0x40) is the only power-off state the ITG-3200 has.
+ */
+static const struct ctr_gyro_op itg3200_init[] = {
+	{ ITG3200_PWR_MGMT, ITG3200_PWR_RESET, 100 },
+	{ ITG3200_DLPF_FS, ITG3200_DLPF_FS_2000 | ITG3200_DLPF_1KHZ, 0 },
+	{ ITG3200_SMPLRT_DIV, 9, 0 },
+	{ ITG3200_PWR_MGMT, ITG3200_PWR_PLL_X, 30 },
+};
+
+static const struct ctr_gyro_op itg3200_off[] = {
+	{ ITG3200_PWR_MGMT, ITG3200_PWR_SLEEP, 0 },
+};
+
+static const struct ctr_gyro_op itg3200_on[] = {
+	{ ITG3200_PWR_MGMT, ITG3200_PWR_PLL_X, 30 },
 };
 
 /* Reset, then +/-2000 deg/s, DLPF at 42 Hz and 1 kHz / (9 + 1) = 100 Hz. */
@@ -168,6 +208,25 @@ static const struct ctr_gyro_op l3gd20h_on[] = {
 };
 
 static const struct ctr_gyro_variant ctr_gyro_variants[] = {
+	{
+		/* Old 3DS first: its ID register (0x00) is also readable on the
+		 * other parts, while their ID registers read as reserved bits. */
+		.name = "itg3200",
+		.model = "ITG-3200",
+		.id_reg = ITG3200_ID_REG,
+		.id_val = ITG3200_ID,
+		.id_mask = 0xfe,	/* 0x68 or 0x69 (AD0 strap) */
+		.out_reg = ITG3200_OUT_XOUT_H,
+		.out_le = false,
+		.reg_incr = 0x00,
+		.scale_nano = CTR_GYRO_SCALE_NANO_ITG3200,
+		.init = itg3200_init,
+		.n_init = ARRAY_SIZE(itg3200_init),
+		.power_on = itg3200_on,
+		.n_on = ARRAY_SIZE(itg3200_on),
+		.power_off = itg3200_off,
+		.n_off = ARRAY_SIZE(itg3200_off),
+	},
 	{
 		.name = "itg1010",
 		.model = "ITG-1010",
@@ -277,6 +336,7 @@ static int ctr_gyro_detect(struct i2c_adapter *adap, u16 addr, u16 flags,
 	const struct ctr_gyro_variant *v;
 	u8 val;
 	int i, ret;
+	u8 mask;
 
 	for (i = 0; i < ARRAY_SIZE(ctr_gyro_variants); i++) {
 		v = &ctr_gyro_variants[i];
@@ -284,7 +344,13 @@ static int ctr_gyro_detect(struct i2c_adapter *adap, u16 addr, u16 flags,
 		if (ret)
 			return ret;
 		*id = val;
-		if (val == v->id_val) {
+		/*
+		 * The ITG-3200 answers 0x68 or 0x69 depending on the AD0 strap
+		 * (mainline masks it the same way); the others use the whole
+		 * byte, which keeps an ITG-1010 at 0x69 from matching.
+		 */
+		mask = v->id_mask ? v->id_mask : 0xff;
+		if ((val & mask) == (v->id_val & mask)) {
 			*var = v;
 			return 0;
 		}
@@ -511,7 +577,7 @@ static bool ctr_gyro_alt_probed;
  * flash.  It only runs when detection failed, uses an address-only (SMBus
  * quick) write that no device acts on, and ctr_gyro.scan_bus=0 disables it.
  */
-static bool scan_bus = true;
+static bool scan_bus;
 module_param(scan_bus, bool, 0444);
 
 static void ctr_gyro_scan_buses(struct device *dev)
@@ -564,8 +630,14 @@ static void ctr_gyro_identify(struct device *dev, struct i2c_adapter *adap,
 		if (!ret)
 			dev_info(dev, "  0x%02x: ID reg 0x%02x = 0x%02x%s\n",
 				 addr, v->id_reg, id,
-				 id == v->id_val ? " (matches)" : "");
+				 (id & (v->id_mask ? v->id_mask : 0xff)) ==
+				 (v->id_val & (v->id_mask ? v->id_mask : 0xff)) ?
+				 " (matches)" : "");
 	}
+
+	ret = ctr_gyro_read_addr(adap, addr, flags, ITG3200_OUT_XOUT_H, blk, 6);
+	if (!ret)
+		dev_info(dev, "  0x%02x: regs 0x1d..0x22: %6ph\n", addr, blk);
 
 	ret = ctr_gyro_read_addr(adap, addr, flags, ITG1010_OUT_XOUT_H, blk, 6);
 	if (!ret)
@@ -787,6 +859,6 @@ static struct i2c_driver ctr_gyro_driver = {
 };
 module_i2c_driver(ctr_gyro_driver);
 
-MODULE_DESCRIPTION("Nintendo New 3DS gyroscope (ITG-1010 on 2:D2h/D0h, L3GD20H on 2:D6h)");
+MODULE_DESCRIPTION("Nintendo 3DS gyroscope (ITG-3200 2:D0h, ITG-1010 2:D2h/D0h, L3GD20H 2:D6h)");
 MODULE_AUTHOR("Android 3DS port");
 MODULE_LICENSE("GPL");

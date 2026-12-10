@@ -4,6 +4,12 @@
 # vendor/cyanogen/products/.  No gsm.mk: no modem, SIM or RIL.
 
 $(call inherit-product, device/nintendo/ctr/ctr.mk)
+
+# Marks installd's dexopt-child-keeps-root patch (fix-cm6-installd-dexopt-root.py)
+# as present, so the boot init may skip its root pre-dexopt on ext4 /data.
+PRODUCT_COPY_FILES += \
+    device/nintendo/ctr/cyano3ds-installd-dexopt-root:system/etc/cyano3ds-installd-dexopt-root
+
 $(call inherit-product, vendor/cyanogen/products/common.mk)
 
 PRODUCT_NAME         := cyanogen_ctr

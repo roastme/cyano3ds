@@ -28,6 +28,10 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 [ -f "$KD/Makefile" ] || die "no kernel tree at $KD"
+# The linux-3ds platform port has to be in place before the overlay: on a
+# vanilla tree it comes from apply-linux3ds-delta.sh.
+[ -d "$KD/drivers/platform/nintendo3ds" ] ||
+	die "$KD has no linux-3ds platform port (drivers/platform/nintendo3ds); run port/scripts/apply-linux3ds-delta.sh \"$KD\" first"
 [ -d "$PORT/kernel" ] || die "unexpected layout, $PORT/kernel missing"
 
 # ---------------------------------------------------------------------------
@@ -144,6 +148,82 @@ if "CTR_LCD_FB" not in s:
     s += "\nobj-$(CONFIG_CTR_LCD_FB)\t+= ctr_lcd_fb.o\n"
     mk.write_text(s)
     print("    drivers/platform/nintendo3ds/Makefile: added ctr_lcd_fb.o")
+PY
+
+# ---------------------------------------------------------------------------
+say "2b/12 3DS LCD backlight brightness driver"
+# ---------------------------------------------------------------------------
+# The backlights are the LCD block's two PWM banks (0x10202200 top,
+# 0x10202A00 bottom), not an MCU command.  Expose them as backlight class
+# devices (max_brightness 255, what Android's lights HAL sends) so the
+# Settings slider and a sysfs file can control them.  The driver is passive
+# at probe; see ctr_backlight.c for the libn3ds/GodMode9 PWM-enable order and
+# why level 0 is not duty 0.
+install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_backlight.c" \
+	"$KD/drivers/platform/nintendo3ds/ctr_backlight.c"
+
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+
+kc = kd / "drivers/platform/nintendo3ds/Kconfig"
+s = kc.read_text()
+if "CTR_BACKLIGHT" not in s:
+    entry = '''
+config CTR_BACKLIGHT
+	tristate "Nintendo 3DS LCD backlight (PWM brightness)"
+	depends on BACKLIGHT_CLASS_DEVICE
+	default y
+	help
+	  Brightness control for the Nintendo 3DS LCD backlights.  Each panel's
+	  PWM lives in the LCD block (0x10202240/0x10202A40 duty, +0x04 period
+	  and enable); this registers the two as backlight class devices with a
+	  0..255 range, which is what Android's lights HAL writes.  The driver
+	  only scales the PWM: switching the backlights on and off stays with
+	  the MCU (ctr_lid.c).  Passive at probe, so the firmware's brightness
+	  survives unless someone writes a level.
+
+'''
+    # must go inside "if NINTENDO3DS_PLATFORM_DEVICES"
+    i = s.rindex("\nendif")
+    s = s[:i] + entry + s[i:]
+    kc.write_text(s)
+    print("    drivers/platform/nintendo3ds/Kconfig: added CTR_BACKLIGHT")
+
+mk = kd / "drivers/platform/nintendo3ds/Makefile"
+s = mk.read_text()
+if "CTR_BACKLIGHT" not in s:
+    s += "obj-$(CONFIG_CTR_BACKLIGHT)\t+= ctr_backlight.o\n"
+    mk.write_text(s)
+    print("    drivers/platform/nintendo3ds/Makefile: added ctr_backlight.o")
+
+dtsi = kd / "arch/arm/boot/dts/nintendo3ds.dtsi"
+s = dtsi.read_text()
+node = '''	/*
+	 * Backlight PWM.  The LCD block has one ABL bank per panel; the top
+	 * bank is at +0x200, the bottom at +0xA00 (duty at +0x40, period and
+	 * PWM enable at +0x44).  This node is only the register window: the
+	 * MCU still owns backlight power (the lid/sleep path), and the driver
+	 * must not be confused with the PDC framebuffer at 0x10400500.
+	 */
+	bl: backlight@10202000 {
+		compatible = "nintendo,3ds-backlight";
+		reg = <0x10202000 0x1000>;
+	};
+
+'''
+node_marker = "\tbl: backlight@10202000 "
+while node_marker in s:
+    i = s.index(node_marker)
+    c = s.rindex("\t/*", 0, i)          # the comment block above it
+    j = s.index("\n\t};\n", i) + len("\n\t};\n")
+    while c > 0 and s[c - 1] == '\n':
+        c -= 1
+    s = s[:c] + s[j:]
+assert "\n\tsoc {\n" in s, "nintendo3ds.dtsi: soc anchor not found"
+s = s.replace("\n\tsoc {\n", "\n" + node + "\tsoc {\n", 1)
+dtsi.write_text(s)
+print("    nintendo3ds.dtsi: backlight@10202000 (nintendo,3ds-backlight) in place")
 PY
 
 # ---------------------------------------------------------------------------
@@ -480,13 +560,15 @@ else:
     print("    dtsi: &i2c3 extrapad@2a (ZL/ZR) added")
 PY
 
-# New 3DS gyroscope (InvenSense ITG-1010 on I2C 2:0xD2/0xD0).  It is not
-# register compatible with the ITG-3200/ITG-3270 the mainline itg3200 driver
-# supports, so add a small IIO driver the Android sensors HAL can poll.
+# 3DS gyroscope: ITG-3200/ITG-3270 on the Old 3DS (I2C 2:0x68), ITG-1010 on
+# the New 3DS XL (2:0xD2/0xD0) and L3GD20H on the small New 3DS (2:0xD6).
+# The mainline itg3200 driver has no in_anglvel_en or calibbias attributes,
+# so use one IIO driver for all three parts; the Android sensors HAL needs
+# the same ABI on both models.
 #
-# The chip's address comes from the AD0 strap (0x69 or 0x68, both seen on New
-# 3DS boards); ctr_gyro.c probes the other one when the node's address does
-# not answer, so it needs ctr_i2c.c to report a NAK instead of returning FF.
+# The address comes from the part/strap (0x68, 0x69 or 0x6B); ctr_gyro.c
+# probes all three when the node's address does not answer, so it needs
+# ctr_i2c.c to report a NAK instead of returning FF.
 python3 "$PORT/scripts/fix-i2c-ack.py" "$KD"
 python3 "$PORT/scripts/add-ctr-gyro.py" "$KD"
 
@@ -585,6 +667,133 @@ install -m 644 "$PORT/kernel/arch/arm/mach-ctr/pm.c" "$KD/arch/arm/mach-ctr/pm.c
 install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_lid.c" \
 	"$KD/drivers/platform/nintendo3ds/ctr_lid.c"
 python3 "$PORT/scripts/add-ctr-sleep.py" "$KD"
+
+# Android wakelocks: mainline 5.11 already has the sysfs wakeup-source
+# interface CONFIG_PM_WAKELOCKS provides (/sys/power/wake_lock, wake_unlock),
+# which is the same surface CM7's hardware/libhardware_legacy/power uses.
+# Only three bits differ from Android 2.3: the timeout unit (mainline uses
+# ns, Android ms), CAP_BLOCK_SUSPEND (did not exist in GB, so system_server
+# and mediaserver do not have it), and the file modes (GB needs to open them
+# O_RDWR as uid 1000/1003).  Patch those in place, then let the platform
+# suspend ops ask whether a userspace lock is holding.  fb-wait.c above is
+# the early-suspend transport: its PM notifier asks SurfaceFlinger to stop
+# drawing before tasks are frozen and lets it draw again after resume.
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+
+p = kd / "kernel/power/wakelock.c"
+s = p.read_text()
+if "cyano3ds: Android units" not in s:
+    old = "\tif (!capable(CAP_BLOCK_SUSPEND))\n\t\treturn -EPERM;\n"
+    assert s.count(old) == 2, "wakelock.c: expected two CAP_BLOCK_SUSPEND checks"
+    s = s.replace(old,
+        "\t/* cyano3ds: Android 2.3 has no CAP_BLOCK_SUSPEND; system_server\n"
+        "\t * (uid 1000) and mediaserver open these 0666 files. */\n")
+    assert "\tu64 timeout_ns = 0;\n" in s
+    s = s.replace("\tu64 timeout_ns = 0;\n",
+                  "\tu64 timeout_ns = 0, timeout_ms;\n", 1)
+    old = ("\tif (*str && *str != '\\n') {\n"
+           "\t\t/* Find out if there's a valid timeout string appended. */\n"
+           "\t\tret = kstrtou64(skip_spaces(str), 10, &timeout_ns);\n"
+           "\t\tif (ret)\n"
+           "\t\t\treturn -EINVAL;\n"
+           "\t}\n")
+    assert old in s, "wakelock.c: timeout parse block not found"
+    s = s.replace(old,
+        "\tif (*str && *str != '\\n') {\n"
+        "\t\t/* cyano3ds: Android units (ms), not mainline's ns. */\n"
+        "\t\tret = kstrtou64(skip_spaces(str), 10, &timeout_ms);\n"
+        "\t\tif (ret || timeout_ms > (u64)(-1) / NSEC_PER_MSEC)\n"
+        "\t\t\treturn -EINVAL;\n"
+        "\t\ttimeout_ns = timeout_ms * NSEC_PER_MSEC;\n"
+        "\t}\n", 1)
+    # Android's wake_unlock of a name that was never locked is a no-op;
+    # mainline returns -EINVAL.  Keep CM7's (noisy) HAL quiet.
+    old = ("\twl = wakelock_lookup_add(buf, len, false);\n"
+           "\tif (IS_ERR(wl)) {\n"
+           "\t\tret = PTR_ERR(wl);\n"
+           "\t\tgoto out;\n"
+           "\t}\n")
+    assert old in s, "wakelock.c: lookup-add block not found"
+    s = s.replace(old,
+        "\twl = wakelock_lookup_add(buf, len, false);\n"
+        "\tif (IS_ERR(wl)) {\n"
+        "\t\t/* cyano3ds: unknown lock is a no-op, not an error */\n"
+        "\t\tret = PTR_ERR(wl) == -EINVAL ? 0 : PTR_ERR(wl);\n"
+        "\t\tgoto out;\n"
+        "\t}\n", 1)
+    anchor = "int pm_wake_unlock(const char *buf)\n"
+    assert anchor in s, "wakelock.c: pm_wake_unlock not found"
+    helper = '''/**
+ * pm_wakelocks_active() - is any userspace wakelock currently holding?
+ *
+ * The platform suspend ops (arch/arm/mach-ctr/pm.c) use this to refuse a
+ * suspend while CM7 still holds a lock.  Only the sysfs-created locks count:
+ * kernel wakeup sources for devices are managed by their own drivers.
+ */
+bool pm_wakelocks_active(void)
+{
+	struct rb_node *node;
+	bool active = false;
+
+	mutex_lock(&wakelocks_lock);
+	for (node = rb_first(&wakelocks_tree); node; node = rb_next(node)) {
+		struct wakelock *wl = rb_entry(node, struct wakelock, node);
+
+		if (wl->ws->active) {
+			active = true;
+			break;
+		}
+	}
+	mutex_unlock(&wakelocks_lock);
+	return active;
+}
+EXPORT_SYMBOL_GPL(pm_wakelocks_active);
+
+/* cyano3ds: Android units */
+'''
+    s = s.replace(anchor, helper + anchor, 1)
+    p.write_text(s)
+    print("    kernel/power/wakelock.c: ms units, no CAP check, pm_wakelocks_active()")
+else:
+    print("    kernel/power/wakelock.c: already patched")
+
+p = kd / "kernel/power/main.c"
+s = p.read_text()
+if "cyano3ds: 0664" not in s:
+    for name in ("state", "wake_lock", "wake_unlock"):
+        old = "power_attr(%s);" % name
+        assert old in s, "main.c: power_attr(%s) not found" % name
+        # sysfs caps a file at 0664: 0666 makes create_files() WARN.  CM7's
+        # init.rc finishes the job with chown radio:system + chmod 0660.
+        new = ("/* cyano3ds: 0664 (sysfs max); CM7 init.rc sets 0660 radio:system. */\n"
+               "static struct kobj_attribute %s_attr = {\n"
+               "\t.attr = { .name = \"%s\", .mode = 0664 },\n"
+               "\t.show = %s_show,\n"
+               "\t.store = %s_store,\n"
+               "};" % (name, name, name, name))
+        s = s.replace(old, new, 1)
+    p.write_text(s)
+    print("    kernel/power/main.c: /sys/power/{state,wake_lock,wake_unlock} 0664")
+else:
+    print("    kernel/power/main.c: already patched")
+
+p = kd / "include/linux/pm_wakeup.h"
+s = p.read_text()
+if "pm_wakelocks_active" not in s:
+    decl = ("\n/* cyano3ds: userspace wakelocks (CONFIG_PM_WAKELOCKS) */\n"
+            "#ifdef CONFIG_PM_WAKELOCKS\n"
+            "bool pm_wakelocks_active(void);\n"
+            "#else\n"
+            "static inline bool pm_wakelocks_active(void) { return false; }\n"
+            "#endif\n")
+    s = s.rstrip("\n") + "\n" + decl
+    p.write_text(s)
+    print("    include/linux/pm_wakeup.h: declared pm_wakelocks_active()")
+else:
+    print("    include/linux/pm_wakeup.h: already patched")
+PY
 
 # Cameras: Android3DS/Octoblimp's MT9V113 capture driver (/dev/ctr_cam).
 install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_cam.c" \

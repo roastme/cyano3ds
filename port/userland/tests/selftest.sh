@@ -155,7 +155,7 @@ else
 	fail "camera HAL in /system/lib/libcameraservice.so (stub camera; is CYANO3DS/libcameraservice.so on the card?)"
 fi
 
-echo "--- motion sensors (MCU accelerometer + ITG-1010/L3GD20H gyroscope) ---"
+echo "--- motion sensors (MCU accelerometer + ITG-3200/ITG-1010/L3GD20H gyroscope) ---"
 # The zero-rate level moves as the part warms up (the datasheet allows
 # 0.03-0.05 dps per degree, a few LSB over the first minutes), so measure it
 # again now that the console has been on for a while.  gyrocal adds to the
@@ -275,10 +275,14 @@ else
 	fail "gyroscope IIO device (no in_anglvel_* channel)"
 fi
 info "gyro driver: $(kmsg '3ds-gyro' | tail -n 2 | strip | tr '\n' ' ')"
-if [ -f /system/lib/hw/sensors.nintendo3ds.so ]; then
-	pass "sensors HAL /system/lib/hw/sensors.nintendo3ds.so"
+SENSORS_HAL=""
+for n in sensors.nintendo3ds sensors.ctr; do
+	[ -f "/system/lib/hw/$n.so" ] && SENSORS_HAL="$n.so"
+done
+if [ -n "$SENSORS_HAL" ]; then
+	pass "sensors HAL /system/lib/hw/$SENSORS_HAL"
 else
-	fail "sensors HAL missing (the device product did not ship sensors.nintendo3ds)"
+	fail "sensors HAL missing (no sensors.nintendo3ds.so or sensors.ctr.so)"
 fi
 for f in accelerometer gyroscope; do
 	check "feature file android.hardware.sensor.$f.xml" \
@@ -306,12 +310,20 @@ if pidof fakevold >/dev/null; then pass "fakevold running"; else fail "fakevold 
 check "/mnt/sdcard is group sdcard_rw (1015)" sh -c '[ "$(stat -c %g /mnt/sdcard)" = 1015 ]'
 
 echo "--- /data persistence ---"
-check "settings/app data tar on the card" test -s /mnt/sd/android/data-cm7.tar
-# (busybox runs `sleep` inside the shell, so the loop has no process to find:
-# every save, and the boot restore, leaves a stamp instead)
-check "saver has run (stamp present)" test -e /mnt/probe/dataflush-state.stamp
-info "last saves: $(tail -n 3 /mnt/sd/CYANO3DS/dataflush.log 2>/dev/null | tr '\n' ' ')"
-info "tars: $(ls -l /mnt/sd/android/*.tar 2>/dev/null | awk '{print $5, $NF}' | tr '\n' ' ')"
+# Installed cards keep /data on the ext4 partition (no tar round-trip), the
+# stock card uses tmpfs + android/data-cm7.tar.
+if grep -q " /mnt/ext4 " /proc/mounts 2>/dev/null; then
+	check "/data is the ext4 partition (persistent)" test -d /data/dalvik-cache
+	info "ext4 /data: $(df -h /data 2>/dev/null | tail -n 1)"
+	info "ext4 fs:   $(df -h /system 2>/dev/null | tail -n 1)"
+else
+	check "settings/app data tar on the card" test -s /mnt/sd/android/data-cm7.tar
+	# (busybox runs `sleep` inside the shell, so the loop has no process to find:
+	# every save, and the boot restore, leaves a stamp instead)
+	check "saver has run (stamp present)" test -e /mnt/probe/dataflush-state.stamp
+	info "last saves: $(tail -n 3 /mnt/sd/CYANO3DS/dataflush.log 2>/dev/null | tr '\n' ' ')"
+	info "tars: $(ls -l /mnt/sd/android/*.tar 2>/dev/null | awk '{print $5, $NF}' | tr '\n' ' ')"
+fi
 
 echo "--- screen timeout ---"
 T=$(/system/xbin/sqlite3 /data/data/com.android.providers.settings/databases/settings.db \
@@ -323,11 +335,11 @@ else
 fi
 
 echo "--- top-screen console log ---"
-if ps | grep -v grep | grep -q "logcat -v time"; then
-	pass "Android log mirrored to the top screen"
+if ps | grep -v grep | grep -q "logdump"; then
+	pass "Android log captured (logdump, one reader -> CYANO3DS/android-log.txt)"
 else
 	if [ -e /mnt/sd/CYANO3DS/noconsolelog ]; then info "console log disabled (CYANO3DS/noconsolelog)"
-	else fail "Android log mirrored to the top screen"; fi
+	else fail "Android log captured (logdump is not running)"; fi
 fi
 
 echo "--- result: $PASS passed, $FAIL failed ---"

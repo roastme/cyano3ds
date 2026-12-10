@@ -88,6 +88,35 @@ need "$DIST/arm9linuxfw.bin"
 need "$DIST/initramfs.cpio.gz"
 need "$FIRM"
 
+# Flavor self-check.  A mix-up here is invisible until boot: the CM6 loader
+# patch forces linux/nintendo3ds_ctr.dtb (128 MB, one 268 MHz core) even on a
+# New 3DS, so a CM7 card staged with Cyano3DS-CM6.firm boots, crawls and looks
+# frozen on a real console.  The flavor is recorded in two places, so both
+# are compared against the request instead of trusting the file names.
+if grep -aq 'linux/nintendo3ds_ktr.dtb' "$FIRM"; then
+	FIRM_FLAVOR=cm7
+else
+	FIRM_FLAVOR=cm6
+fi
+INIT_VER="$(zcat "$DIST/initramfs.cpio.gz" 2>/dev/null \
+	| cpio -i --to-stdout init 2>/dev/null \
+	| grep -oE 'Android 2\.[0-9]+' | sed -n 1p)"
+INIT_FLAVOR="${INIT_VER#Android }"
+case "$INIT_FLAVOR" in
+	2.3*) INIT_FLAVOR=cm7 ;;
+	2.2*) INIT_FLAVOR=cm6 ;;
+	*)    INIT_FLAVOR="unknown ($DIST/initramfs.cpio.gz)" ;;
+esac
+for what in FIRM INIT; do
+	eval "got=\$${what}_FLAVOR"
+	[ "$got" = "$ANDROID_FLAVOR" ] && continue
+	echo "mksd.sh: $what flavor is '$got', but ANDROID_FLAVOR=$ANDROID_FLAVOR." >&2
+	echo "         Use --dist=out/cm6-dist for CM6 (Old 3DS), --dist=out for CM7." >&2
+	echo "         staging $OUT" >&2
+	echo "         CM7 card: Cyano3DS.firm + CM7 initramfs; CM6 card: Cyano3DS-CM6.firm + CM6 initramfs." >&2
+	exit 2
+done
+
 say "creating $OUT"
 mkdir -p "$OUT/linux"
 
@@ -100,6 +129,22 @@ cp "$FIRM"                     "$OUT/Cyano3DS.firm"
 if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 	say "Android disk images"
 	mkdir -p "$OUT/android"
+	# Fix su in the image we are about to stage (and in the build output
+	# itself), so cards, release bundles and the installer all carry it.
+	[ -f "$IMG_DIR/system.img" ] && \
+		bash "$REPO/port/scripts/fix-su.sh" "$IMG_DIR/system.img"
+	# installd's dexopt child must run as root: a non-root dexopt dies with
+	# SIGSEGV on this port (installd logs status=0x000b), which makes every
+	# "install an APK from inside Android" fail.  The source build gets the
+	# same change from fix-cm7-installd-dexopt-root.py; this patches an image
+	# that was built before that.  Not fatal: an unrecognised installd only
+	# means in-Android installs stay broken, and the card is still usable.
+	if [ -f "$IMG_DIR/system.img" ]; then
+		bash "$REPO/port/scripts/fix-installd.sh" "$IMG_DIR/system.img" || {
+			echo "    WARNING: could not patch installd; installing APKs from" >&2
+			echo "             inside Android will fail (dexopt SIGSEGV)." >&2
+		}
+	fi
 	for img in system data; do
 		src="$IMG_DIR/$img.img"
 		if [ -f "$src" ]; then
@@ -144,6 +189,20 @@ To boot it from fastboot3DS:
   4. Hold HOME at power-on if you want the menu back; select any other slot
      (for example your Luma3DS boot.firm) to return to the normal system.
 
+BEFORE THE FIRST BOOT: RUN THE INSTALLER
+  This release boots Android only from the ext4 partition on the card.
+  * Copy the release's installer/ directory here and Cyano3DS-Install.firm
+    (CM6: Cyano3DS-Install-CM6.firm) as well.
+  * Boot that installer FIRM once.  It asks how much space Android should
+    get (192..1024 MiB; 384 on CM6, 512 on CM7), asks A = install / B =
+    cancel (no key also cancels), and whether to check SHA256SUMS (A =
+    check, B = skip), makes the partition, writes /system and /data and
+    powers off.
+  * Then boot Cyano3DS.firm normally.
+  A card without the partition stops on the TOP screen with these steps.
+  For bring-up only, a file CYANO3DS/allow-fat-boot keeps the old FAT-only
+  boot, where /data is RAM and is lost on power-off.
+
 What you should see
   * both screens go glitchy for a few seconds - this is normal;
   * the TOP screen becomes the Linux console;
@@ -163,6 +222,11 @@ FIRST BOOT
     about to show.  A card file CYANO3DS/BOOT-OK.txt is written then.
   * The dexopt result is now cached on the card (android/dalvik.tar), so
     later boots skip it and are much faster.
+  * On a card installed with the ext4 partition, /data survives reboots and
+    the boot re-dexopt is skipped once installd carries the dexopt-root
+    patch: Android then optimizes only the apps that changed.  To force the
+    old full pass (for example when chasing a boot problem), create an empty
+    file CYANO3DS/predexopt on the card.
 
 The boot log is written to CYANO3DS/ on this card (init.log, kmsg.log,
 android-log.txt, late-diag.txt, ...).

@@ -207,10 +207,24 @@ fakeroot -- sh -c '
 	mke2fs -q -t ext4 -O ^has_journal -b 4096 -L system -d "$1" "$2" "$3"
 ' sh "$SYSDIR" "$OUT/android/system.img" "${SYSTEM_IMG_MB}M"
 printf '%-40s %s\n' "system.img" "$(du -h "$OUT/android/system.img" | cut -f1)"
+# The fakeroot chmod above gives su the setuid bit, but the su binary from
+# the source build still reads sdk 0 outside zygote and never asks Superuser.
+bash "$REPO/port/scripts/fix-su.sh" "$OUT/android/system.img"
 
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L data -F \
 	"$OUT/android/data.img" "${DATA_IMG_MB}M"
 printf '%-40s %s\n' "data.img" "$(du -h "$OUT/android/data.img" | cut -f1)"
+
+# ---------------------------------------------------------------------------
+# The camera HAL replaces the framework's stub libcameraservice.so.  It is
+# built against the image just produced and written into it, so a freshly
+# installed card gets a working camera without a CYANO3DS/ card file.
+# ---------------------------------------------------------------------------
+say "3b/6  camera HAL into system.img"
+CM7_DIR="$CM7_DIR" bash "$REPO/port/userland/camera/build-camera-hal.sh" \
+	"$OUT/android/system.img" "$OUT/camera-hal"
+FLAVOR=cm7 HAL_DIR="$OUT/camera-hal" \
+	bash "$REPO/port/scripts/install-system-hals.sh" "$OUT/android/system.img"
 
 # ---------------------------------------------------------------------------
 say "4/6  CM7 boot stage (source-built init + default.prop + patched init.rc)"

@@ -102,11 +102,13 @@ scripts/config --enable  ANDROID_ASHMEM       \
 	       --enable  ANDROID_LOGGER       \
 	       --enable  ANDROID_ALARM_DEV    \
 	       --enable  ANDROID_FB_WAIT      \
+	       --enable  PM_WAKELOCKS         \
 	       --enable  ANDROID             \
 	       --enable  ANDROID_BINDER_IPC  \
 	       --disable ANDROID_BINDERFS    \
 	       --set-str ANDROID_BINDER_DEVICES binder \
 	       --enable  CTR_LCD_FB          \
+	       --enable  CTR_BACKLIGHT       \
 	       --enable  CTR_CPUFREQ         \
 	       --enable  CTR_EXTRAPAD        \
 	       --enable  IIO                 \
@@ -261,6 +263,7 @@ echo "check the Android pieces made it in:"
 "${CROSS_COMPILE}objdump" -h arch/arm/boot/zImage >/dev/null 2>&1 || true
 grep -c "CONFIG_ANDROID_ASHMEM=y" .config | sed 's/^/  CONFIG_ANDROID_ASHMEM=y : /'
 grep -c "CONFIG_ANDROID_BINDER_IPC=y" .config | sed 's/^/  CONFIG_ANDROID_BINDER_IPC=y : /'
+grep -c "CONFIG_PM_WAKELOCKS=y" .config | sed 's/^/  CONFIG_PM_WAKELOCKS=y : /'
 grep -c "CONFIG_CTR_LCD_FB=y" .config | sed 's/^/  CONFIG_CTR_LCD_FB=y : /'
 grep -c "CONFIG_CTR_EXTRAPAD=y" .config | sed 's/^/  CONFIG_CTR_EXTRAPAD=y : /'
 grep -c "CONFIG_CTR_GYRO=y" .config | sed 's/^/  CONFIG_CTR_GYRO=y : /'

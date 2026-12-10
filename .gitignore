@@ -46,7 +46,9 @@
 # --- session scratch: development notes + throwaway scripts (never public) -
 /work/
 /scratch/
+/.scratch/
 /AGENTS.md
+/run.pid
 # --- binaries / archives / images / media ----------------------------------
 *.apk
 *.apks
@@ -82,3 +84,5 @@ desktop.ini
 
 # --- local build output of port/userland/camera/build-camera-hal.sh
 /port/userland/camera/out/
+/port/userland/systest/
+/port/userland/installtest/

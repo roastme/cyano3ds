@@ -17,8 +17,10 @@
 $(call inherit-product, build/target/product/full_base.mk)
 $(call inherit-product, build/target/product/languages_full.mk)
 
-# [3ds] no device/nintendo3ds/overlay directory: we ship no resource
-# overlays, and naming a missing overlay dir makes aapt fail.
+# Resource overlay: enables CM7's software auto-brightness and supplies the
+# lux -> bottom-panel levels.  The sensors HAL reports a time-of-day policy
+# (the 3DS has no addressable ambient-light sensor); see DISPLAY.md.
+DEVICE_PACKAGE_OVERLAYS := device/nintendo/nintendo3ds/overlay
 
 # Software GLES1 + generic fbdev gralloc (no GPU driver on the 3DS).
 PRODUCT_PACKAGES += \
@@ -40,6 +42,14 @@ PRODUCT_PACKAGES += \
 PRODUCT_PACKAGES += \
     sensors.nintendo3ds
 
+# Lights HAL: the backlight half of the CM7 hardware interface.  Without it
+# the Settings > Display > Brightness slider calls into a missing
+# hw_get_module("lights") and writes nowhere; lights.c forwards the level to
+# /sys/class/backlight/ctr-bottom/brightness (kernel ctr_backlight.c, the
+# bottom panel's LCD PWM).
+PRODUCT_PACKAGES += \
+    lights.nintendo3ds
+
 # Permission files: the 3DS has a touchscreen and normal buttons.
 #
 # It is a Wi-Fi-only device, declared the way Gingerbread Wi-Fi-only tablets
@@ -52,7 +62,8 @@ PRODUCT_COPY_FILES += \
     frameworks/base/data/etc/android.hardware.touchscreen.xml:system/etc/permissions/android.hardware.touchscreen.xml \
     frameworks/base/data/etc/android.hardware.wifi.xml:system/etc/permissions/android.hardware.wifi.xml \
     frameworks/base/data/etc/android.hardware.sensor.accelerometer.xml:system/etc/permissions/android.hardware.sensor.accelerometer.xml \
-    frameworks/base/data/etc/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml
+    frameworks/base/data/etc/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml \
+    device/nintendo/nintendo3ds/media_profiles.xml:system/etc/media_profiles.xml
 
 # Wi-Fi: Atheros AR6014G via the in-kernel ath6kl (cfg80211 + CFG80211_WEXT).
 # wpa_supplicant (0.6.x, WEXT) is only built when WPA_SUPPLICANT_VERSION and

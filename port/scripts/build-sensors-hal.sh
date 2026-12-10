@@ -30,8 +30,11 @@ OUT="$REPO/out/sensors-hal"
 SYSTEM_IMG="${SYSTEM_IMG:-/mnt/sdcard/android/system.img}"
 
 # The CM7.2 source tree.  Set CM7_DIR to the checked-out cm7-src (or to a
-# mount of cm7.img); ~/p3ds/cm7 and ~/p3ds/cm7/cm7-src are fallback guesses.
-for d in "${CM7_DIR:-}" "$HOME/p3ds/cm7" "$HOME/p3ds/cm7/cm7-src"; do
+# mount of cm7.img); /mnt/Movies/cc/cm7-mnt/cm7-src is the rootless build's
+# fuse2fs mount of cm7.img (see /mnt/Movies/cc/build-cm7.sh) and ~/p3ds/cm7 is
+# the older plain-tree location.
+for d in "${CM7_DIR:-}" /mnt/Movies/cc/cm7-mnt/cm7-src \
+	 /mnt/Movies/cc/cm7/cm7-src "$HOME/p3ds/cm7" "$HOME/p3ds/cm7/cm7-src"; do
 	[ -n "$d" ] || continue
 	[ -d "$d/hardware/libhardware/include/hardware" ] && CM7_DIR="$d" && break
 done

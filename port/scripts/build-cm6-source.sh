@@ -65,9 +65,24 @@ rm -f "$OUTA/android/system.img" "$OUTA/android/data.img"
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L system -d "$SYSDIR" \
 	"$OUTA/android/system.img" "${SYSTEM_IMG_MB}M"
 printf '%-40s %s\n' "system.img" "$(du -h "$OUTA/android/system.img" | cut -f1)"
+# mke2fs -d copies the build user's 0775 ownership; su also needs the sdk
+# parcel fix (CM6 binary at 0x1288) to reach the Superuser app.
+bash "$REPO/port/scripts/fix-su.sh" "$OUTA/android/system.img"
 mke2fs -q -t ext4 -O ^has_journal -b 4096 -L data -F \
 	"$OUTA/android/data.img" "${DATA_IMG_MB}M"
 printf '%-40s %s\n' "data.img" "$(du -h "$OUTA/android/data.img" | cut -f1)"
+
+# ---------------------------------------------------------------------------
+# lights.ctr/sensors.ctr come from the product build, but the Froyo camera HAL
+# replaces libcameraservice.so and has no Android.mk.  Build the three HALs
+# against the image just produced and write them in, so a card made from this
+# image has brightness, sensors and camera without a runtime card file.
+# ---------------------------------------------------------------------------
+say "3b/4  lights/sensors/camera HALs into system.img"
+CM6_DIR="$CM6_DIR" SYSTEM_IMG="$OUTA/android/system.img" \
+	bash "$REPO/port/scripts/build-cm6-hals.sh" -o "$OUT/cm6-hals"
+FLAVOR=cm6 HAL_DIR="$OUT/cm6-hals" \
+	bash "$REPO/port/scripts/install-system-hals.sh" "$OUTA/android/system.img"
 
 say "4/4  Android boot stage (init + patched init.rc + default.prop)"
 # ---------------------------------------------------------------------------
@@ -106,6 +121,12 @@ cat >> "$STAGE/default.prop" <<'PROPS'
 ro.sf.lcd_density=120
 ro.hardware=ctr
 dalvik.vm.heapsize=32m
+# Froyo sends every /system dex to $ANDROID_CACHE/dalvik-cache unless this is 1
+# (dalvik/libdex/OptInvocation.c).  The port keeps one cache on /data; without
+# this the restored android/dalvik.tar is ignored and every boot re-dexopts
+# all 55 jars and apps into the /cache tmpfs, which costs several minutes and
+# a large part of the 128 MiB of RAM.
+dalvik.vm.dexopt-data-only=1
 PROPS
 
 # init.rc: the authentic Froyo one, patched for a device whose /system, /data
@@ -116,6 +137,14 @@ import re, sys, pathlib
 
 src, dst = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 s = src.read_text()
+
+# 0. Froyo's init.rc exports ANDROID_CACHE=/cache, so the VM and the early
+#    helper processes (am/service/dexopt) look in /cache/dalvik-cache while
+#    the port's pre-dexopt and dalvik.tar keep /data/dalvik-cache.  Point the
+#    environment at /data so there is exactly one cache directory (the
+#    dalvik.vm.dexopt-data-only property in default.prop does the same for
+#    every process the VM starts).
+s = s.replace('export ANDROID_CACHE /cache', 'export ANDROID_CACHE /data')
 
 # 1. disable the storage mounts: our initramfs already mounted them from the
 #    ext4 image files on the SD card.  (Froyo's init keeps running after a

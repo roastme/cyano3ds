@@ -37,17 +37,18 @@ only have the experimental CyanogenMod 6 build; see [CM6.md](CM6.md).
 
 ## Motion sensors
 
-The accelerometer (ST LIS331DLH behind the MCU) and the New 3DS gyroscope
-(InvenSense ITG-1010 on the XL, ST L3GD20H on the small New 3DS; I2C bus 2)
-are exposed to Android by
-`sensors.nintendo3ds.so`, which polls their IIO sysfs attributes. There is no
-magnetometer, so there is no compass or absolute-orientation sensor. The Old
-3DS gyroscope (ITG-3270) is not supported by the CM7 build.
+The accelerometer (ST LIS331DLH behind the MCU) and the gyroscope on I2C bus 2
+(InvenSense ITG-3200/ITG-3270 on the Old 3DS, ITG-1010 on the New 3DS XL, ST
+L3GD20H on the small New 3DS) are exposed to Android by
+`sensors.nintendo3ds.so` (CM7) / `sensors.ctr.so` (CM6), which poll their IIO
+sysfs attributes. There is no magnetometer, so there is no compass or
+absolute-orientation sensor.
 
 ## Camera
 
-CM7 builds its stub camera HAL; the working HAL is built
-separately and installed from the card. See [CM7.md](CM7.md#camera).
+The kernel driver is the real MT9V113 capture path; `build-cm7-source.sh` bakes
+the HAL into `system.img` and a freshly installed card gets it (CM6 builds the
+Froyo HAL the same way). See [CM7.md](CM7.md#camera).
 
 ## Android version ceiling
 

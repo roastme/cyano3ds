@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Resource overlay for the Nintendo 3DS (CM7.2).
+
+  The 3DS has no addressable ambient-light sensor (3dbrew Hardware lists only
+  the accelerometer and gyroscope; no MCU/I2C light command).  The New 3DS's
+  "Auto-Brightness" reuses the inner face-tracking camera, which this port
+  does not expose as a light meter.  The sensors HAL therefore reports a
+  *time-of-day policy* lux value, and CM7's own PowerManagerService does the
+  lux -> backlight mapping below.
+
+  The numbers are the defaults documented in docs/DISPLAY.md.  Keep the zone
+  boundaries in sync with light_levels[] in
+  port/userland/device/nintendo3ds/sensors/sensors_nintendo3ds.c and with
+  LEVELS/LCD in port/scripts/patch-framework-res.py (the prebuilt-image path).
+-->
+<resources>
+    <bool name="config_automatic_brightness_available">true</bool>
+    <integer name="config_lightSensorWarmupTime">0</integer>
+
+    <!-- lux zone boundaries; 5 zones (0..4) -->
+    <integer-array name="config_autoBrightnessLevels">
+        <item>10</item>
+        <item>50</item>
+        <item>200</item>
+        <item>1000</item>
+    </integer-array>
+
+    <!-- bottom panel backlight, max_brightness 255: night 32, day 230 -->
+    <integer-array name="config_autoBrightnessLcdBacklightValues">
+        <item>32</item>
+        <item>56</item>
+        <item>90</item>
+        <item>150</item>
+        <item>230</item>
+    </integer-array>
+
+    <!-- the 3DS has no button/keyboard backlight; keep the arrays the same
+         length so PowerManagerService's index lookup cannot fall off -->
+    <integer-array name="config_autoBrightnessButtonBacklightValues">
+        <item>0</item>
+        <item>0</item>
+        <item>0</item>
+        <item>0</item>
+        <item>0</item>
+    </integer-array>
+    <integer-array name="config_autoBrightnessKeyboardBacklightValues">
+        <item>0</item>
+        <item>0</item>
+        <item>0</item>
+        <item>0</item>
+        <item>0</item>
+    </integer-array>
+</resources>

@@ -30,13 +30,18 @@ PRODUCT_PACKAGES += \
     wpa_supplicant \
     wpa_cli \
     dhcpcd \
-    dhcpcd-run-hooks
+    dhcpcd-run-hooks \
+    lights.ctr \
+    sensors.ctr
 
 
 PRODUCT_COPY_FILES += \
-    frameworks/base/data/etc/handheld_core_hardware.xml:system/etc/permissions/handheld_core_hardware.xml \
+    device/nintendo/ctr/handheld_core_hardware.xml:system/etc/permissions/handheld_core_hardware.xml \
     frameworks/base/data/etc/android.hardware.touchscreen.xml:system/etc/permissions/android.hardware.touchscreen.xml \
     frameworks/base/data/etc/android.hardware.wifi.xml:system/etc/permissions/android.hardware.wifi.xml \
+    device/nintendo/ctr/android.hardware.sensor.accelerometer.xml:system/etc/permissions/android.hardware.sensor.accelerometer.xml \
+    device/nintendo/ctr/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml \
+    device/nintendo/ctr/media_profiles.xml:system/etc/media_profiles.xml \
     device/nintendo/ctr/wifi/wpa_supplicant.conf:system/etc/wifi/wpa_supplicant.conf \
     device/nintendo/ctr/wifi/dhcpcd.conf:system/etc/dhcpcd/dhcpcd.conf
 
