@@ -1,0 +1,149 @@
+# CM6 (CyanogenMod 6 / Android 2.2 "Froyo") source build on GitHub Actions,
+# for the Old 3DS / 2DS.
+#
+# Same shape as cm7.yml: it calls the port's own script, port/scripts/cm6-rootless.sh,
+# so CI runs exactly what a local build runs.
+#
+# Differences from CM7 that matter here:
+#   * the chroot is i386 Ubuntu 12.04 (Froyo's host tools are 32-bit only), so the
+#     debootstrap is --arch=i386 and the tools it needs come from the shared
+#     cm7-rootless.sh tools stage;
+#   * the source is a trimmed froyo-stable manifest that lives in this repo at
+#     port/cm6-manifest/default.xml, so the job creates a tiny local manifest
+#     repo and runs `repo init -u file://...` against it (the same thing the
+#     local tree was made with);
+#   * it is much cheaper than CM7: docs/CM6.md says "about an hour" on a laptop.
+#
+# This workflow has its own concurrency group, so it can run at the same time
+# as CM7.2 without waiting (public repo: up to 20 concurrent jobs, free).
+#
+# Manual trigger:  gh workflow run cm6.yml --ref main
+
+name: CM6
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "30 2 * * *"   # 02:30 UTC nightly
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cm6
+  cancel-in-progress: false
+
+env:
+  BASE: ${{ github.workspace }}/../cm6
+  CM6_DIR: ${{ github.workspace }}/../cm6/src
+  LOCAL: ${{ github.workspace }}/../toolchain/cm6-cache
+  TOOLS: ${{ github.workspace }}/../toolchain/cm7-cache/tools
+  JOBS: "4"
+  BUILD_J: "4"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h /
+          avail=$(df --output=avail -BG /home/runner | tail -1 | tr -dc 0-9)
+          echo "free on /home/runner: ${avail}G"
+          test "$avail" -ge 25
+
+      - name: Host tools
+        run: |
+          nproc; free -h
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fakeroot e2fsprogs cpio
+          command -v repo >/dev/null || curl -fsSL -o /home/runner/repo \
+            https://storage.googleapis.com/git-repo-downloads/repo
+          chmod +x /home/runner/repo
+
+      - name: Restore i386 chroot
+        id: chroot
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.LOCAL }}
+          key: cm6-chroot-${{ hashFiles('port/scripts/cm6-rootless.sh') }}
+
+      - name: Build i386 chroot
+        if: steps.chroot.outputs.cache-hit != 'true'
+        run: |
+          # the shared proot/debootstrap/keyring tools come from the CM7 stage
+          LOCAL="${{ github.workspace }}/../toolchain/cm7-cache" \
+            bash port/scripts/cm7-rootless.sh tools
+          bash port/scripts/cm6-rootless.sh bootstrap chroot
+
+      - name: Save i386 chroot
+        if: steps.chroot.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.LOCAL }}
+          key: cm6-chroot-${{ hashFiles('port/scripts/cm6-rootless.sh') }}
+
+      - name: Sync froyo-stable
+        timeout-minutes: 45
+        run: |
+          # A manifest repo from the checked-in trimmed manifest (repo init -u
+          # wants a git URL, not a file path).
+          M="$HOME/cm6-manifest"
+          mkdir -p "$M"
+          cp port/cm6-manifest/default.xml "$M/"
+          git -C "$M" init -q -b master
+          git -C "$M" -c user.name=ci -c user.email=ci@local add default.xml
+          git -C "$M" -c user.name=ci -c user.email=ci@local commit -qm manifest
+          echo "manifest commit: $(git -C "$M" rev-parse --short HEAD)"
+
+          mkdir -p "$CM6_DIR"
+          cd "$CM6_DIR"
+          export GIT_AUTHOR_NAME=cm6-build GIT_AUTHOR_EMAIL=cm6-build@localhost \
+                 GIT_COMMITTER_NAME=cm6-build GIT_COMMITTER_EMAIL=cm6-build@localhost
+          [ -d .repo/manifests ] || python3 "$HOME/repo" init --no-repo-verify \
+            -u "file://$M" -b master -m default.xml
+          for i in 1 2 3; do
+            echo "repo sync attempt $i"
+            python3 "$HOME/repo" sync -j"$JOBS" -c --no-tags && break
+            sleep $((i * 60))
+          done
+          [ -d build ] || { echo "sync did not produce a tree" >&2; exit 1; }
+
+      - name: Apply port and build
+        timeout-minutes: 240
+        run: |
+          date -u
+          bash port/scripts/cm6-rootless.sh port build
+          date -u
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p artifacts
+          P="$CM6_DIR/out/target/product/ctr"
+          for f in system.img ramdisk.img userdata.img boot.img recovery.img; do
+            [ -f "$P/$f" ] && cp -v "$P/$f" artifacts/
+          done
+          tar -C "$P" -cf artifacts/system-tree.tar system 2>/dev/null || true
+          cp -v out/cm6-logs/*.log artifacts/ 2>/dev/null || true
+          du -sh artifacts/* 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cm6-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: warn
