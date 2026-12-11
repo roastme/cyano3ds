@@ -36,8 +36,8 @@ concurrency:
 env:
   BASE: ${{ github.workspace }}/../cm6
   CM6_DIR: ${{ github.workspace }}/../cm6/src
-  LOCAL: ${{ runner.temp }}/cm6-cache
-  TOOLS: ${{ runner.temp }}/cm7-cache/tools
+  LOCAL: ${{ github.workspace }}/.ci-cache/cm6
+  TOOLS: ${{ github.workspace }}/.ci-cache/cm7tools/tools
   JOBS: "4"
   BUILD_J: "4"
 
@@ -78,15 +78,15 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: |
-            ${{ runner.temp }}/cm6-cache
-            ${{ runner.temp }}/cm7-cache
+            ${{ github.workspace }}/.ci-cache/cm6
+            ${{ github.workspace }}/.ci-cache/cm7tools
           key: cm6-chroot-${{ hashFiles('port/scripts/cm6-rootless.sh') }}
 
       - name: Build i386 chroot
         if: steps.chroot.outputs.cache-hit != 'true'
         run: |
           # the shared proot/debootstrap/keyring tools come from the CM7 stage
-          LOCAL="${{ runner.temp }}/cm7-cache" \
+          LOCAL="${{ github.workspace }}/.ci-cache/cm7tools" \
             bash port/scripts/cm7-rootless.sh tools
           bash port/scripts/cm6-rootless.sh bootstrap chroot
 
@@ -95,8 +95,8 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: |
-            ${{ runner.temp }}/cm6-cache
-            ${{ runner.temp }}/cm7-cache
+            ${{ github.workspace }}/.ci-cache/cm6
+            ${{ github.workspace }}/.ci-cache/cm7tools
           key: cm6-chroot-${{ hashFiles('port/scripts/cm6-rootless.sh') }}
 
       - name: Sync froyo-stable

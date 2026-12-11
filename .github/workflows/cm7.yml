@@ -83,26 +83,26 @@ jobs:
         id: chroot
         uses: actions/cache/restore@v4
         with:
-          path: ${{ runner.temp }}/cm7-cache
+          path: ${{ github.workspace }}/.ci-cache/cm7
           key: cm7-chroot-${{ hashFiles('port/scripts/cm7-rootless.sh') }}
 
       - name: Build 12.04 chroot
         if: steps.chroot.outputs.cache-hit != 'true'
         env:
-          LOCAL: ${{ runner.temp }}/cm7-cache
+          LOCAL: ${{ github.workspace }}/.ci-cache/cm7
         run: bash port/scripts/cm7-rootless.sh tools bootstrap chroot
 
       - name: Save 12.04 chroot
         if: steps.chroot.outputs.cache-hit != 'true' && success()
         uses: actions/cache/save@v4
         with:
-          path: ${{ runner.temp }}/cm7-cache
+          path: ${{ github.workspace }}/.ci-cache/cm7
           key: cm7-chroot-${{ hashFiles('port/scripts/cm7-rootless.sh') }}
 
       - name: Sync 7.2, apply port, droidcore
         timeout-minutes: 330
         env:
-          LOCAL: ${{ runner.temp }}/cm7-cache
+          LOCAL: ${{ github.workspace }}/.ci-cache/cm7
         run: |
           date -u
           bash port/scripts/cm7-rootless.sh sync port build
