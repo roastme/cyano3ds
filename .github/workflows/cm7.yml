@@ -1,0 +1,131 @@
+# CM7.2 (CyanogenMod 7.2, Android 2.3) source build on GitHub Actions.
+#
+# This runs the same stages a local build runs, by calling the port's own
+# script: port/scripts/cm7-rootless.sh.  Nothing here reimplements the build.
+#
+#   tools bootstrap chroot   Ubuntu 12.04 (amd64 + i386 multilib, gcc 4.6,
+#                            OpenJDK 6) in a proot chroot, ~30-45 min the first
+#                            time.  Cached (see below), so later runs skip it.
+#   sync                     repo sync of CyanogenMod 7.2 gb-release-7.2 (~7 GB)
+#   port                     device tree + vendor product + svox staging
+#   build                    lunch cyanogen_nintendo3ds-userdebug && make droidcore
+#
+# Known limits of a hosted runner (public repo => free, 4 vCPU / 16 GB / ~14 GB
+# disk, 6 h per job):
+#   * disk: the default image is too small, so the "Free disk space" step
+#     deletes the preinstalled Android SDK/.NET/ghc before anything is built.
+#     The source tree (~11 GB with .repo), the chroot (~2 GB) and out/ need it.
+#   * time: the 6 h job limit cannot be raised.  If droidcore does not finish,
+#     the build log shows where it stopped; a larger runner (paid) is the only
+#     way to get more time.  `timeout-minutes` is set just under the hard limit
+#     so the failure is a clean timeout instead of a lost step.
+#
+# Manual trigger:
+#   gh workflow run cm7.yml --ref main
+# or Actions -> CM7.2 -> Run workflow.  Uncomment `schedule` for a nightly run,
+# which is the sane mode for a multi-hour build: one full build per run, no
+# incrementality (a restored out/ is older than the freshly synced tree, so
+# make would rebuild everything anyway).
+
+name: CM7.2
+
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: "0 2 * * *"   # 02:00 UTC nightly
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cm7
+  cancel-in-progress: false
+
+env:
+  # Outside the checkout so the tree survives without dirtying the work tree.
+  CM7_DIR: ${{ github.workspace }}/../cm7-src
+  JOBS: "4"
+  BUILD_J: "4"
+
+jobs:
+  droidcore:
+    # Pin the image: the chroot cache holds proot/debootstrap binaries built
+    # from this image's apt, and 24.04 is what the local build is proven on.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h /
+          avail=$(df --output=avail -BG /home/runner | tail -1 | tr -dc 0-9)
+          echo "free on /home/runner: ${avail}G"
+          test "$avail" -ge 25
+
+      - name: Host tools
+        run: |
+          nproc; free -h
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fakeroot e2fsprogs cpio
+          bash port/scripts/check-deps.sh cm7
+
+      - name: Restore 12.04 chroot
+        id: chroot
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ github.workspace }}/../cm7-cache
+          key: cm7-chroot-${{ hashFiles('port/scripts/cm7-rootless.sh') }}
+
+      - name: Build 12.04 chroot
+        if: steps.chroot.outputs.cache-hit != 'true'
+        env:
+          LOCAL: ${{ github.workspace }}/../cm7-cache
+        run: bash port/scripts/cm7-rootless.sh tools bootstrap chroot
+
+      - name: Save 12.04 chroot
+        if: steps.chroot.outputs.cache-hit != 'true' && success()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ github.workspace }}/../cm7-cache
+          key: cm7-chroot-${{ hashFiles('port/scripts/cm7-rootless.sh') }}
+
+      - name: Sync 7.2, apply port, droidcore
+        timeout-minutes: 330
+        env:
+          LOCAL: ${{ github.workspace }}/../cm7-cache
+        run: |
+          date -u
+          bash port/scripts/cm7-rootless.sh sync port build
+          date -u
+
+      - name: Collect
+        if: always()
+        run: |
+          mkdir -p artifacts
+          P="$CM7_DIR/out/target/product/nintendo3ds"
+          for f in system.img ramdisk.img userdata.img boot.img recovery.img; do
+            [ -f "$P/$f" ] && cp -v "$P/$f" artifacts/
+          done
+          # build-cm7-source.sh consumes the tree, so ship it too (no gzip: it is
+          # the uploader's job to compress, and this keeps the step cheap).
+          tar -C "$P" -cf artifacts/system-tree.tar system 2>/dev/null || true
+          cp -v out/cm7-logs/*.log artifacts/ 2>/dev/null || true
+          du -sh artifacts/* 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cm7-${{ github.run_number }}
+          path: artifacts/
+          retention-days: 14
+          if-no-files-found: warn
