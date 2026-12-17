@@ -43,6 +43,13 @@ CONFIG_ARCH_CTR=y
 # CONFIG_CACHE_L2X0 is not set
 CONFIG_SMP=y
 # CONFIG_SMP_ON_UP is not set
+# All cores: 2x ARM11 MPCore on Old 3DS, 4x on New 3DS.  NR_CPUS=4 covers
+# both (the SCU bring-up only enables the cores that exist); HOTPLUG_CPU is
+# what pm.c (ctr_cpu_die/ctr_cpu_kill) and the suspend path (secondaries go
+# offline before PDN/light sleep) need for 2-4 cores.  These used to be
+# injected by build-kernel.sh only; they belong in the tracked defconfig.
+CONFIG_NR_CPUS=4
+CONFIG_HOTPLUG_CPU=y
 # CONFIG_HZ_100=y
 # N3DS_HZ1000: the MIC FIFO holds 32 samples = 3.9 ms at the 8180 Hz
 # divider, drained by a 1 ms soft hrtimer. With no HRES-valid clocksource

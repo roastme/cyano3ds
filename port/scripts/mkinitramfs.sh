@@ -21,11 +21,14 @@
 # screen stays black until Android draws; diag boots (CYANO3DS/diag) also page
 # the log onto the bottom screen with fbsay.
 #
-# Usage: mkinitramfs.sh [out-dir]        (default $HOME/p3ds/dist)
+# Usage: mkinitramfs.sh [out-dir]        (default <repo>/out)
 
 set -euo pipefail
 
-OUT="${1:-$HOME/p3ds/dist}"
+PORT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(cd "$PORT/.." && pwd)"
+. "$PORT/pins.sh"
+OUT="${1:-${OUT:-$REPO/out}}"
 # Absolute, because the verification at the end extracts the artefact from a
 # scratch directory; a relative out-dir would make it gzip the wrong path and
 # report a missing file after a successful build.
@@ -37,8 +40,8 @@ MINIMAL_DIAGNOSTICS="${MINIMAL_DIAGNOSTICS:-0}"
 # userspace files (the boot-stage directory, the /data restore tar name and the
 # user-visible log strings) differ.  Default is CM7.2; ANDROID_FLAVOR=cm6 is the
 # CyanogenMod 6 (Froyo) source build for the Old 3DS (out/cm6-init).  The
-# froyo and gingerbread flavors take a prebuilt boot stage from
-# out/froyo-init or out/gingerbread-init.
+# froyo and gingerbread
+# flavors take a prebuilt boot stage from out/froyo-init or out/gingerbread-init.
 # ---------------------------------------------------------------------------
 ANDROID_FLAVOR="${ANDROID_FLAVOR:-cm7}"
 case "$ANDROID_FLAVOR" in
@@ -69,8 +72,7 @@ case "$ANDROID_FLAVOR" in
 		DATATAR="data-cm7.tar"
 		;;
 esac
-PORT="$(cd "$(dirname "$0")/.." && pwd)"
-SRC="$(cd "$PORT/../src" && pwd)"
+SRC="$(cd "$PORT/.." && pwd)/src"
 ROOT="$(mktemp -d)"
 # mktemp -d gives 0700; the initramfs root entry inherits that and non-root
 # processes (Android's zygote runs as AID_NOBODY/9999 while preloading) then
@@ -107,7 +109,7 @@ say "Wi-Fi firmware (Atheros AR6014G / Octoblimp staging ath6k)"
 # (see port/scripts/fix-wifi-octoblimp.py) and asks for them at
 # ath6k/AR6002/nwm/.  The driver is built into the kernel and probes before the
 # card is mounted, so the firmware has to live in the initramfs rootfs.
-REPO_DIR="$(cd "$PORT/.." && pwd)"
+REPO_DIR="$REPO"
 # NWM_DIR overrides.  Default: firmware/ath6k/AR6002/nwm in the checkout.
 NWM="${NWM_DIR:-$REPO_DIR/firmware/ath6k/AR6002/nwm}"
 # N3DS_WIFI_FW_REQUIRED: the v0.3.0-beta CM7 card shipped without these
@@ -160,8 +162,20 @@ BB="$BBDIR/busybox-armel"
 if [ ! -x "$BB" ]; then
 	mkdir -p "$BBDIR"
 	cd "$BBDIR"
-	[ -d busybox-1.36.1 ] || tar xjf "$SRC/busybox-1.36.1.tar.bz2"
-	cd busybox-1.36.1
+	BB_TAR="$SRC/busybox-$BUSYBOX_VERSION.tar.bz2"
+	if [ ! -d "busybox-$BUSYBOX_VERSION" ]; then
+		[ -f "$BB_TAR" ] || {
+			echo "mkinitramfs.sh: missing $BB_TAR" >&2
+			echo "  download it first (see docs/BUILD.md step 0):" >&2
+			echo "    mkdir -p \"$SRC\"" >&2
+			echo "    wget -P \"$SRC\" $BUSYBOX_TARBALL_URL" >&2
+			exit 1
+		}
+		verify_sha256 "$BB_TAR" "$BUSYBOX_TARBALL_SHA256" "busybox-$BUSYBOX_VERSION.tar.bz2" \
+			|| { echo "mkinitramfs.sh: refusing to unpack $BB_TAR" >&2; exit 1; }
+		tar xjf "$BB_TAR"
+	fi
+	cd "busybox-$BUSYBOX_VERSION"
 	make ARCH=arm CROSS_COMPILE=arm-linux-gnueabi- defconfig >/dev/null
 	sed -i 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' .config
 	sed -i 's/^CONFIG_TC=y/# CONFIG_TC is not set/' .config
@@ -952,7 +966,6 @@ MEDIA_RC
 		echo "    init.rc: media_mounted after boot completes"
 	fi
 	# ---------------------------------------------------------------------
-	# N3DS_CM7_DHCP_PROPERTY_PUBLISHER
 	#
 	# CM7 does not run dhcpcd the way it is documented to be run.  The
 	# framework does not fork it: WifiStateTracker calls
@@ -3761,9 +3774,16 @@ GBCXML
 			# android.policy.jar ... ran before core.jar had a cache, and their
 			# dexopt aborted (the NoClassDefFoundError path SIGSEGVs).  The
 			# later glob entries then skip the BCP jars as "already valid".
+			# Derive the list from the exported BCP: dexopt cuts the child VM's
+			# classpath just before the jar being optimized, so every earlier
+			# BCP jar must already have a valid odex.  A hardcoded list can
+			# skip BCP jars (e.g. core-junit), leaving them with no cache
+			# while later jars are optimized; the child VM then tries to
+			# optimize them recursively and Dalvik refuses it.
 			BCP_FIRST=""
-			for b in core bouncycastle ext framework android.policy services; do
-				BCP_FIRST="$BCP_FIRST /system/framework/$b.jar"
+			for b in $(echo "$BOOTCLASSPATH" | tr ':' ' '); do
+				[ -f "$b" ] || continue
+				BCP_FIRST="$BCP_FIRST $b"
 			done
 			for src in $BCP_FIRST /system/framework/*.jar /system/app/*.apk; do
 				[ -f "$src" ] || continue

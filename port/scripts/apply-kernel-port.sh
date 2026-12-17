@@ -22,10 +22,20 @@ set -euo pipefail
 
 KD="${1:-$HOME/p3ds/src/linux-3ds}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
-SRC="$(cd "$PORT/../src" && pwd)"           # <repo>/src
+SRC="$PORT/../src"                          # <repo>/src (created below if missing)
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# Fresh clones have no src/ (it is gitignored); link the tracked android-staging
+# pointer automatically instead of failing on the first `cd "$SRC"`.
+if [ ! -e "$SRC/android-staging" ]; then
+	mkdir -p "$SRC" || die "cannot create $SRC"
+	ln -sfn ../port/android-staging "$SRC/android-staging" || \
+		die "cannot link $SRC/android-staging"
+	echo "note: linked $SRC/android-staging -> ../port/android-staging"
+fi
+SRC="$(cd "$SRC" && pwd)"
 
 [ -f "$KD/Makefile" ] || die "no kernel tree at $KD"
 # The linux-3ds platform port has to be in place before the overlay: on a
@@ -285,31 +295,39 @@ for name in ("nintendo3ds_ctr.dts", "nintendo3ds_ktr.dts"):
     # confusing/duplicated console output ("tty %d not allocated" style
     # warnings) during bring-up.
     #
-    # maxcpus=1: two separate bugs block SMP, and both are solved in the code
-    # Octoblimp's Android3DS port ships (see docs/CM7.md, "CPU cores and
-    # SMP").  (1) CPU1 is released through the boot ROM's SGI stub and never
-    # EOIs that SGI, so its GIC running priority masks every later IPI; since
-    # the ARM11 MPCore has no TLB broadcast, every user TLB flush is a
-    # synchronous cross-CPU IPI and the boot wedges in flush_tlb_page() -- fix
-    # in firm_linux_loader's start.S.  (2) Android's bionic (API 10) was built
-    # for the single-core ARMv5 "goldfish" target and reads its thread pointer
-    # from the kuser software TLS slot at 0xffff0ff0.  That is ONE fixed
-    # physical address shared by every CPU, so on this 4-core ARM11 any other
-    # core's context switch (to idle or a kernel thread, whose TLS value is 0)
-    # overwrites it while a user thread is running, and the next TLS access
-    # takes a data abort.  Running a single CPU makes the slot unambiguous again; the extra
-    # cores can come back once the userspace uses TPIDRURO
-    # (ARCH_ARM_HAVE_TLS_REGISTER := true in BoardConfig.mk, or a patched
-    # libc.so).  Do not drop this word without both fixes in hand.
+    # SMP (merged from the all-cores branch): no maxcpus word, so the kernel brings up every
+    # core the SCU reports (2 on Old 3DS, 4 on New 3DS; CONFIG_NR_CPUS=4).
+    # This is only safe with BOTH fixes from docs/CM7.md "CPU cores and SMP"
+    # in hand: (1) the loader EOI of CPU1's boot-ROM SGI
+    # (patch-firm-loader-smp-eoi.py, in firm_linux_loader's start.S - without
+    # it CPU1's GIC running priority masks every IPI and TLB flushes wedge),
+    # and (2) hardware-TLS userspace (ARCH_ARM_HAVE_TLS_REGISTER := true in
+    # BoardConfig.mk + TARGET_CPU_SMP := true, rebuilt CM7/CM6) together with
+    # the stock TPIDRURO-only kernel TLS path (fix-tls-slot.py no longer
+    # mirrors into the shared 0xffff0ff0 word, which every core would
+    # overwrite for a different thread).  An SMP DTB + kernel paired with a
+    # pre-rebuild Android image will fault on TLS access.
+    #
+    # Rollback: CYANO3DS_LEGACY_SINGLE_CORE=1 restores maxcpus=1 here (and
+    # pair it with CYANO3DS_LEGACY_KUSER_TLS=1 for the TLS mirror, below).
+    # build-kernel.sh also emits *-maxcpus1.dtb copies of whatever this
+    # script left in the DTS, so a single-core DTB stays available on the
+    # card without rebuilding.
     # No ctr_lcd_fb.debug=1 (the top-screen liveness marker + the softirq
     # stall watchdog that dumps stacks via the slow ARM9 capture path): it
     # fires on busy native games and can stall the UI.  The older command
     # lines in `known` are replaced.
-    want = "maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0"
+    import os as _os
+    if _os.environ.get("CYANO3DS_LEGACY_SINGLE_CORE") == "1":
+        want = "maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0"
+    else:
+        want = "fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0"
     known = [
         "maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0 ctr_lcd_fb.debug=1",
         "maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8",
         "consoleblank=0 maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8",
+        "maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0",
+        "fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0",
         "fbcon=rotate:1 fbcon=font:VGA8x8",
         "keep_bootcon fbcon=rotate:1 fbcon=font:VGA8x8",
         "fbcon=map:1,rotate:1,font:VGA8x8",
@@ -340,22 +358,24 @@ say "3b/9  kernel: New 3DS ARM11 CPU clock + cpufreq driver"
 python3 "$PORT/scripts/add-ctr-cpufreq.py" "$KD"
 
 # ---------------------------------------------------------------------------
-say "4/7  kernel: CM7 TLS (kuser slot + writable vectors page)"
+say "4/7  kernel: TLS for SMP (TPIDRURO only; legacy slot mirror opt-in)"
 # ---------------------------------------------------------------------------
-# Android's bionic reads its thread pointer from the kuser helper page
-# slot at 0xffff0ff0, but on CONFIG_CPU_32v6K the kernel (asm/tls.h:
-# switch_tls_v6k) only ever touches the hardware TLS register.  The syscall
-# tracer showed init dying one instruction after __ARM_NR_set_tls with a
-# store through address 0x8 because of exactly that.
-#
-# Two things are needed:
-#   1. keep 0xffff0ff0 in sync with the thread pointer (fix-tls-slot.py), and
-#   2. make the high-vectors page kernel-writable at all (fix-vectors-rw.py):
-#      the 3DS ARM11 is misdetected as ARMv7, so mmu.c otherwise maps that
-#      page privileged-read-only and step 1's store faults on the first
-#      context switch.
+# Old API-10 bionic read its thread pointer from the shared kuser slot at
+# 0xffff0ff0, so the port mirrored TPIDRURO into it in switch_tls_v6k and
+# set_tls() and made the vectors page kernel-writable for the store.  On SMP
+# that shared word is written by every core for a different thread - the
+# mirror is now REMOVED (stock TPIDRURO context switching) and the vectors
+# forcing undone; hardware-TLS bionic reads the register itself.  HWCAP_TLS
+# is not cleared by elf_hwcap_fixup() for the ARM11 MPCore part (only
+# ARM1136 r1p0 loses it), and the kuser helper page stays for legacy atomics.
+# CYANO3DS_LEGACY_KUSER_TLS=1 (with a maxcpus=1 DTB, above) restores the
+# mirror pair for booting a pre-TLS-rebuild image on one core.
 python3 "$PORT/scripts/fix-tls-slot.py" "$KD"
 python3 "$PORT/scripts/fix-vectors-rw.py" "$KD"
+
+# SMP IPI hardening (Octoblimp): DSB after the GIC SGI write and after a
+# secondary's CPU-interface init, ordering both before anything waits on them.
+python3 "$PORT/scripts/fix-smp-ipi-barriers.py" "$KD"
 
 # The CPU ID makes the generic detector conclude ARMv7 from MMFR0; the ARM11
 # is ARMv6K.  Force the correct answer (fault hooks, alignment decoding,

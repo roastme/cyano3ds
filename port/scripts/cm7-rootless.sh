@@ -36,6 +36,7 @@ set -euo pipefail
 
 PORT_SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$PORT_SCRIPTS/../.." && pwd)"
+. "$PORT_SCRIPTS/../pins.sh"
 
 CM7_DIR="${CM7_DIR:-$HOME/p3ds/cm7}"
 CM7_IMAGE="${CM7_IMAGE:-}"
@@ -62,19 +63,33 @@ FUSE2FS="$TOOLS/usr/bin/fuse2fs"
 DBS="$TOOLS/dbs/usr/sbin/debootstrap"
 export DEBOOTSTRAP_DIR="$TOOLS/dbs/usr/share/debootstrap"
 KEYRING="$TOOLS/kr/usr/share/keyrings/ubuntu-archive-keyring.gpg"
-UBUNTU_MIRROR="http://old-releases.ubuntu.com/ubuntu"
-REPO_LAUNCHER_URL="https://storage.googleapis.com/git-repo-downloads/repo"
 CM_MANIFEST="https://github.com/CyanogenMod/android.git"
 
 say() { echo; echo "==> $*"; }
 die() { echo "FATAL: $*" >&2; exit 1; }
 
 # Downloads retry: the old-releases mirror drops connections (curl exit 52).
+# With a pinned SHA-256 (third argument), the file is verified before use and
+# a cached copy that does not match is re-downloaded.
 fetch() {
-	local url="$1" out="$2" i
-	[ -s "$out" ] && return 0
+	local url="$1" out="$2" want="${3:-}" i
+	if [ -s "$out" ]; then
+		if [ -z "$want" ] || verify_sha256 "$out" "$want" "$out" 2>/dev/null; then
+			return 0
+		fi
+		echo "    cached $out does not match the pinned SHA-256; re-downloading"
+		rm -f "$out"
+	fi
 	for i in 1 2 3 4 5 6; do
-		curl -fsSL --retry 2 -o "$out.part" "$url" && { mv "$out.part" "$out"; return 0; }
+		if curl -fsSL --retry 2 -o "$out.part" "$url"; then
+			if [ -n "$want" ]; then
+				verify_sha256 "$out.part" "$want" "$url" \
+					|| { rm -f "$out.part"; die "downloaded file failed SHA-256 verification: $url"; }
+			fi
+			mv "$out.part" "$out"
+			return 0
+		fi
+		rm -f "$out.part"
 		echo "    download failed (try $i), retrying in $((i * 10))s: $url"
 		sleep $((i * 10))
 	done
@@ -105,15 +120,14 @@ stage_tools() {
 		ls "$p"_*.deb >/dev/null 2>&1 || apt-get download "$p" \
 			|| die "apt-get download $p failed (run: apt-get update)"
 	done
-	fetch "$UBUNTU_MIRROR/pool/main/d/debootstrap/debootstrap_1.0.81ubuntu3.3_all.deb" \
-		debootstrap_1.0.81ubuntu3.3_all.deb
-	fetch "$UBUNTU_MIRROR/pool/main/u/ubuntu-keyring/ubuntu-keyring_2012.05.19_all.deb" \
-		ubuntu-keyring_2012.05.19_all.deb
+	local db_deb="${DEBOOTSTRAP_DEB_URL##*/}" kr_deb="${UBUNTU_KEYRING_DEB_URL##*/}"
+	fetch "$DEBOOTSTRAP_DEB_URL" "$db_deb" "$DEBOOTSTRAP_DEB_SHA256"
+	fetch "$UBUNTU_KEYRING_DEB_URL" "$kr_deb" "$UBUNTU_KEYRING_DEB_SHA256"
 
 	[ -x "$PROOT" ] || { for d in fuse2fs_*.deb proot_*.deb libtalloc2_*.deb; do
 		dpkg -x "$d" "$TOOLS"; done; }
-	[ -x "$DBS" ] || { mkdir -p "$TOOLS/dbs" && dpkg -x debootstrap_1.0.81ubuntu3.3_all.deb "$TOOLS/dbs"; }
-	[ -f "$KEYRING" ] || { mkdir -p "$TOOLS/kr" && dpkg -x ubuntu-keyring_2012.05.19_all.deb "$TOOLS/kr"; }
+	[ -x "$DBS" ] || { mkdir -p "$TOOLS/dbs" && dpkg -x "$db_deb" "$TOOLS/dbs"; }
+	[ -f "$KEYRING" ] || { mkdir -p "$TOOLS/kr" && dpkg -x "$kr_deb" "$TOOLS/kr"; }
 
 	# debootstrap mounts /proc and /sys in the target.  Rootless, proot binds
 	# /proc and /dev instead, so those mount calls are skipped.  Idempotent.
@@ -235,7 +249,7 @@ stage_sync() {
 	say "sync: CM7.2 gb-release-7.2 into $CM7_DIR (host git, host python3)"
 	bash "$PORT_SCRIPTS/check-deps.sh" cm7
 	REPO_LAUNCHER="$LOCAL/repo"
-	fetch "$REPO_LAUNCHER_URL" "$REPO_LAUNCHER"
+	fetch "$REPO_LAUNCHER_URL" "$REPO_LAUNCHER" "$REPO_LAUNCHER_SHA256"
 	chmod +x "$REPO_LAUNCHER"
 	mkdir -p "$SRC_ROOT"
 	mkdir -p "$SRC_ROOT/.repo/local_manifests"
@@ -245,7 +259,8 @@ stage_sync() {
 		GIT_COMMITTER_NAME=cm7-build GIT_COMMITTER_EMAIL=cm7-build@localhost
 	cd "$SRC_ROOT"
 	if [ ! -d .repo/manifests ]; then
-		python3 "$REPO_LAUNCHER" init --no-repo-verify -u "$CM_MANIFEST" -b gb-release-7.2
+		python3 "$REPO_LAUNCHER" init --no-repo-verify --repo-rev "$REPO_TOOL_REV" \
+			-u "$CM_MANIFEST" -b gb-release-7.2
 	fi
 	# GitHub resets connections and rate-limits parallel fetches.  repo resumes
 	# finished projects, so a retry only fetches what is left.  The back-off

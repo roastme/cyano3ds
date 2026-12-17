@@ -2,7 +2,7 @@
 # build-loader.sh - build the FIRM payload + ARM9 firmware for the 3DS
 #
 # Usage: build-loader.sh [src-dir] [out-dir]
-#        defaults: $HOME/p3ds/src  $HOME/p3ds/dist
+#        defaults: $HOME/p3ds/src  <repo>/out
 #
 # Builds, from https://github.com/linux-3ds:
 #   firm_linux_loader.firm   (ARM11 FIRM payload: loads zImage/dtb/initramfs,
@@ -18,13 +18,22 @@
 # firmtool is not on PyPI under that name.  The upstream loader's Dockerfile
 # installs it from git, and this script does the same, into a private venv
 # under $SRC so nothing is installed system-wide (no --break-system-packages).
+# The loader repos and firmtool are checked out at the commits pinned in
+# port/pins.sh.
 
 set -euo pipefail
 
-SRC="${1:-$HOME/p3ds/src}"
-OUT="${2:-$HOME/p3ds/dist}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
-FIRMTOOL_REPO="${FIRMTOOL_REPO:-git+https://github.com/TuxSH/firmtool.git}"
+REPO="$(cd "$PORT/.." && pwd)"
+. "$PORT/pins.sh"
+SRC="${1:-${SRC:-$HOME/p3ds/src}}"
+OUT="${2:-${OUT:-$REPO/out}}"
+if [ -z "${FIRMTOOL_REPO:-}" ]; then
+	FIRMTOOL_REPO="git+${FIRMTOOL_REPO_URL}@${FIRMTOOL_COMMIT}"
+	FIRMTOOL_PINNED=1
+else
+	FIRMTOOL_PINNED=0
+fi
 VENV="$SRC/.venv-firmtool"
 export CC=arm-none-eabi-gcc
 
@@ -34,16 +43,41 @@ bash "$PORT/scripts/check-deps.sh" loader
 
 mkdir -p "$OUT"
 
-echo "==> cloning/updating sources in $SRC"
-for r in firm_linux_loader arm9linuxfw; do
-	if [ ! -d "$SRC/$r" ]; then
-		git clone --depth=1 "https://github.com/linux-3ds/$r.git" "$SRC/$r"
-	else
-		echo "    $r: present"
+# Clone a repo if needed and make sure HEAD is the pinned commit.  Trees with
+# local modifications (the port patches are applied in place) are left alone
+# when they are already at the pin.
+ensure_repo() {
+	local name="$1" url="$2" commit="$3" dir="$SRC/$1" head
+	if [ ! -d "$dir/.git" ]; then
+		[ -e "$dir" ] && die "$dir exists but is not a git checkout"
+		git clone --quiet "$url" "$dir" || die "git clone $url failed"
 	fi
-done
+	head="$(git -C "$dir" rev-parse HEAD 2>/dev/null || true)"
+	if [ "$head" != "$commit" ]; then
+		if [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
+			die "$dir is at ${head:-unknown}, pinned $commit, and has local changes; clean or remove it"
+		fi
+		git -C "$dir" fetch --quiet "$url" \
+			|| die "git fetch $url for $name failed"
+		git -C "$dir" checkout --quiet --detach "$commit" \
+			|| die "cannot check out $name at pinned $commit"
+		echo "    $name: $commit (pinned)"
+	else
+		echo "    $name: $head (pinned)"
+	fi
+}
+
+echo "==> cloning/updating sources in $SRC"
+ensure_repo firm_linux_loader "$FIRM_LINUX_LOADER_URL" "$FIRM_LINUX_LOADER_COMMIT"
+ensure_repo arm9linuxfw "$ARM9LINUXFW_URL" "$ARM9LINUXFW_COMMIT"
 
 echo "==> firmtool (private venv: $VENV)"
+if [ -x "$VENV/bin/firmtool" ] && [ "$FIRMTOOL_PINNED" = 1 ]; then
+	du="$(ls "$VENV"/lib/python*/site-packages/firmtool-*.dist-info/direct_url.json 2>/dev/null | head -n1 || true)"
+	if [ -n "$du" ] && ! grep -q "$FIRMTOOL_COMMIT" "$du"; then
+		die "$VENV has a different firmtool commit; remove $VENV and re-run (pinned: $FIRMTOOL_COMMIT)"
+	fi
+fi
 if [ ! -x "$VENV/bin/firmtool" ]; then
 	python3 -m venv "$VENV" || die "python3 -m venv failed (apt: python3-venv)"
 	"$VENV/bin/pip" install --quiet "$FIRMTOOL_REPO" \
@@ -58,6 +92,10 @@ echo "==> firm_linux_loader"
 # right rate; see patch-firm-loader-clock.py for why this is done here rather
 # than with a runtime cpufreq switch.
 python3 "$PORT/scripts/patch-firm-loader-clock.py" "$SRC/firm_linux_loader"
+# CPU1 must EOI its boot-ROM SGI before entering Linux, or its GIC running
+# priority masks every later IPI and SMP boots wedge in flush_tlb_page().
+# Required for the installer and Android SMP alike (see docs/CM7.md).
+python3 "$PORT/scripts/patch-firm-loader-smp-eoi.py" "$SRC/firm_linux_loader"
 make -C "$SRC/firm_linux_loader" clean >/dev/null 2>&1 \
 	|| echo "    (make clean failed; continuing with the existing objects)"
 make -C "$SRC/firm_linux_loader"

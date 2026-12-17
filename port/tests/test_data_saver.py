@@ -22,7 +22,13 @@ if not have("busybox"):
     skip("no host busybox")
 
 init = read(SCRIPTS / "mkinitramfs.sh")
-script = heredoc(init, "dataflush").replace("@@DATATAR@@", "data-cm7.tar")
+# mkinitramfs.sh writes two /bin/dataflush scripts: the ext4 no-op first and
+# the FAT/tmpfs tar saver second.  Select the one with the tar-save script.
+script = heredoc(init, "dataflush", contains="@@DATATAR@@")
+check(script is not None, "mkinitramfs.sh has no non-ext4 dataflush heredoc")
+if script is None:
+    done()
+script = script.replace("@@DATATAR@@", "data-cm7.tar")
 
 with tempfile.TemporaryDirectory() as td:
     td = pathlib.Path(td)

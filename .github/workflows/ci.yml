@@ -1,0 +1,100 @@
+# Fast host-side checks on every push and pull request.
+#
+# The CM6/CM7 workflows are manual, multi-hour source builds; this workflow
+# covers the pieces that can be verified in seconds before they run:
+# shell/python syntax and the port's host tests (port/tests/run-tests.sh).
+
+name: Host checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: host-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host test tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq busybox-static dosfstools mtools
+
+      - name: Shell syntax
+        run: |
+          bash -n port/scripts/*.sh
+          sh -n port/installer/init.sh port/tests/run-tests.sh
+
+      - name: Python syntax
+        run: python3 -m py_compile port/scripts/*.py port/tests/*.py
+
+      - name: Host tests
+        run: bash port/tests/run-tests.sh
+
+  initramfs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install initramfs build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            busybox-static bzip2 cpio dosfstools file gzip mtools \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
+            libgcc-13-dev-armel-cross qemu-user-static
+
+      - name: Build a bring-up initramfs
+        run: |
+          mkdir -p src tools firmware/ath6k/AR6002/nwm out/cm7-init
+          ln -sfn ../port/android-staging src/android-staging
+          curl -fsSL -o src/busybox-1.36.1.tar.bz2 \
+            https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+
+          # Synthetic NWM blobs at the GBATEK block sizes test_wifi checks.
+          head -c 56   /dev/zero > firmware/ath6k/AR6002/nwm/stub_data.bin
+          head -c 790  /dev/zero > firmware/ath6k/AR6002/nwm/stub_code.bin
+          head -c 488  /dev/zero > firmware/ath6k/AR6002/nwm/database.bin
+          head -c 4096 /dev/zero > firmware/ath6k/AR6002/nwm/main_type4.bin
+
+          # Minimal Android boot stage so mkinitramfs packs the full /init
+          # path without a multi-hour CM7 source build.
+          cat > out/cm7-init/init <<'EOF'
+          #!/bin/sh
+          echo fake android init
+          EOF
+          chmod 0755 out/cm7-init/init
+          cat > out/cm7-init/init.rc <<'EOF'
+          service vold /system/bin/vold
+              class core
+              critical
+          service servicemanager /system/bin/servicemanager
+              class core
+              critical
+          service zygote /system/bin/app_process
+          service media /system/bin/mediaserver
+          service dhcpcd_wlan0 /system/bin/dhcpcd
+          service dhcpcd /system/bin/dhcpcd
+          EOF
+          cat > out/cm7-init/default.prop <<'EOF'
+          ro.secure=0
+          ro.debuggable=1
+          persist.service.adb.enable=1
+          dalvik.vm.heapsize=32m
+          dalvik.vm.heapgrowthlimit=24m
+          EOF
+          bash port/scripts/mkinitramfs.sh out
+
+      - name: Host tests with the built initramfs
+        run: INITRAMFS="$PWD/out/initramfs.cpio.gz" bash port/tests/run-tests.sh

@@ -317,7 +317,14 @@ if [ "$VERIFY" = 1 ]; then
 	if [ -n "$IMG" ]; then
 		verify_rel "installer/${IMG##*/}" || \
 			die "installer/${IMG##*/} is missing"
+		# Parallel-inflate index for the ext4 image (optional: without
+		# it the write below falls back to single-stream gunzip).
+		verify_rel "installer/${IMG##*/}.idx" || true
 	fi
+	# Installer DTBs (all cores).  Optional here: an older installer
+	# directory boots fine with the linux/ DTBs.
+	verify_rel installer/nintendo3ds_ktr.dtb || true
+	verify_rel installer/nintendo3ds_ctr.dtb || true
 	# Not needed by the installer itself, but they are the next boot.
 	verify_rel android/data.img || true
 	verify_rel linux/zImage || true
@@ -423,12 +430,81 @@ if [ "$NEED_IMAGE" = 1 ]; then
 	else
 		step "writing the ext4 image (${EXT4_MIB} MiB)"
 	fi
-	rm -f /tmp/ext4-img.bad
-	( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \
-		/bin/install-progress $FULL write "$PART2" ext4 "$IMG_BYTES"
-	RC=$?
-	if [ "$RC" -ne 0 ] || [ -f /tmp/ext4-img.bad ]; then
-		die "writing the ext4 image failed (rc=$RC); run the installer again"
+	# Parallel path: the image is blocked gzip (independent members +
+	# a .idx sidecar, see blocked-gzip.py), all cores online (installer's
+	# own maxcpus-free DTB).  Inflate up to NCPU members at once, each to
+	# its partition offset; all-zero members are skipped unless a full
+	# write was requested - same UNINIT-group argument as install-progress'
+	# zero-skip above.  Only the decompression portion parallelises: the
+	# SD copy that follows remains I/O-bound.  Without an index (an older
+	# installer directory) fall back to the single-stream pipeline.
+	NCPU=1
+	if [ -r /sys/devices/system/cpu/online ]; then
+		ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null)
+		case "$ONLINE" in
+			*-*) NCPU=$(( ${ONLINE##*-} - ${ONLINE%%-*} + 1 )) ;;
+			''|*[!0-9]*) NCPU=1 ;;
+			*) NCPU=$((ONLINE + 1)) ;;
+		esac
+	fi
+	case "$NCPU" in ''|*[!0-9]*) NCPU=1 ;; esac
+	[ "$NCPU" -ge 1 ] && [ "$NCPU" -le 8 ] || NCPU=1
+
+	RC=0
+	PARALLEL=0
+	if [ "$NCPU" -gt 1 ] && [ -f "$IMG.idx" ]; then
+		PARALLEL=1
+		say "writing the ext4 image in parallel ($NCPU cores, blocked gzip)"
+		rm -f /tmp/chunk.*.rc /tmp/chunk.*
+		NJOBS=0
+		while read M ROFF COFF CLEN ZERO RLEN; do
+			case "$M" in ''|'#'*) continue ;; esac
+			if [ "$ZERO" = 1 ] && [ -z "$FULL" ]; then
+				continue
+			fi
+			(
+				tail -c +$((COFF + 1)) "$IMG" 2>/dev/null \
+				  | head -c "$CLEN" 2>/dev/null \
+				  | gunzip -c > "/tmp/chunk.$M" 2>/dev/null
+				if [ $? -ne 0 ]; then
+					echo 1 > "/tmp/chunk.$M.rc"
+				else
+					dd if="/tmp/chunk.$M" of="$PART2" \
+					  bs=1048576 seek=$((ROFF / 1048576)) \
+					  conv=notrunc 2>/dev/null
+					echo $? > "/tmp/chunk.$M.rc"
+				fi
+				rm -f "/tmp/chunk.$M"
+			) &
+			NJOBS=$((NJOBS + 1))
+			if [ "$NJOBS" -ge "$NCPU" ]; then
+				wait
+				NJOBS=0
+				for f in /tmp/chunk.*.rc; do
+					[ -e "$f" ] || continue
+					[ "$(cat "$f" 2>/dev/null)" = 0 ] || RC=1
+					rm -f "$f"
+				done
+			fi
+		done < "$IMG.idx"
+		[ "$NJOBS" -gt 0 ] && wait
+		for f in /tmp/chunk.*.rc; do
+			[ -e "$f" ] || continue
+			[ "$(cat "$f" 2>/dev/null)" = 0 ] || RC=1
+			rm -f "$f"
+		done
+		rm -f /tmp/chunk.*
+		if [ "$RC" -ne 0 ]; then
+			die "writing the ext4 image failed (parallel inflate); run the installer again"
+		fi
+	else
+		rm -f /tmp/ext4-img.bad
+		( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \
+			/bin/install-progress $FULL write "$PART2" ext4 "$IMG_BYTES"
+		RC=$?
+		if [ "$RC" -ne 0 ] || [ -f /tmp/ext4-img.bad ]; then
+			die "writing the ext4 image failed (rc=$RC); run the installer again"
+		fi
 	fi
 	sync
 fi

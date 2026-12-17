@@ -27,6 +27,7 @@ set -euo pipefail
 
 KD="${1:-$HOME/p3ds/src/linux-3ds-51122}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
+. "$PORT/pins.sh"
 PATCH="$PORT/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch"
 
 say() { printf '\n==> %s\n' "$*"; }
@@ -34,6 +35,8 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 [ -f "$KD/Makefile" ] || die "no kernel tree at $KD"
 [ -f "$PATCH" ] || die "missing $PATCH"
+verify_sha256 "$PATCH" "$LINUX3DS_DELTA_PATCH_SHA256" "linux-3ds delta patch" \
+	|| die "the delta patch does not match the pinned SHA-256 in port/pins.sh"
 
 # Marker: a file the delta adds and nothing else creates.
 if [ -f "$KD/drivers/platform/nintendo3ds/ctr_gpio.c" ] &&

@@ -416,6 +416,20 @@ static int ctr_pm_enter(suspend_state_t state)
 		return -EBUSY;
 	}
 
+	/*
+	 * SMP sleep invariant: the suspend core offlines every non-boot CPU
+	 * (ctr_cpu_die parks it dormant) before calling .enter, and both entry
+	 * paths below are written for the boot CPU alone - the light path
+	 * reprograms CPU0's private TWD as its heartbeat and the deep path
+	 * drops the SCU to dormant.  If a secondary is somehow still online,
+	 * refuse rather than entering WFI/PDN sleep with it running.
+	 */
+	if (num_online_cpus() > 1) {
+		pr_warn("ctr-pm: %u CPUs online, not sleeping\n",
+			num_online_cpus());
+		return -EBUSY;
+	}
+
 	/* an MCU event (lid opened, button) raced with the suspend: stay up */
 	if (!(readw(ctr_gpio3) & GPIO3_MCU_IRQ)) {
 		pr_info("ctr-pm: MCU interrupt pending, not sleeping\n");

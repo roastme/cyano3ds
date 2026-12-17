@@ -45,8 +45,8 @@ linux/zImage                         kernel
 linux/nintendo3ds_ktr.dtb            device tree (New 3DS / XL / New 2DS XL)
 linux/arm9linuxfw.bin                ARM9 firmware
 linux/initramfs.cpio.gz              boot stage (must stay below 8 MiB)
-android/system.img                   CM7.2 /system (ext4, loop-mounted)
-android/data.img                     /data seed
+android/system.img                   CM7.2 /system seed (copied into the ext4 partition by the installer)
+android/data.img                     /data seed (optional)
 ```
 
 ## 2. Copy it to the card

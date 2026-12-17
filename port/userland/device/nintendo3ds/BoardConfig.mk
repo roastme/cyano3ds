@@ -25,6 +25,21 @@ TARGET_ARCH            := arm
 TARGET_ARCH_VARIANT    := armv6-vfp
 TARGET_CPU_ABI         := armeabi-v6l
 TARGET_CPU_ABI2        := armeabi
+
+# --- SMP / hardware TLS (all cores) -----------------------------------------
+# The ARM11 MPCore has a real TLS register (TPIDRURO, ARMv6K).  The armv6-vfp
+# combo file does not set ARCH_ARM_HAVE_TLS_REGISTER, so bionic fell back to
+# reading the thread pointer from the single shared kuser slot at
+# 0xffff0ff0 - correct only on one core.  BoardConfig.mk is read before
+# combo/select.mk, so setting it here is enough for libc/linker/libdl to use
+# `mrc p15, 0, rX, c13, c0, 3` (see docs/CM7.md "CPU cores and SMP", and
+# port/scripts/scan-kuser-tls.py for checking a built tree).  TARGET_CPU_SMP
+# stops libcutils/libdvm defining ANDROID_SMP=0 (compiler-only barriers) and
+# stops dexpreopt --uniprocessor (Dalvik _VOLATILE opcodes).  The public ABI
+# strings above are unchanged.  Requires the loader SGI-EOI fix and a
+# TPIDRURO-only kernel (no 0xffff0ff0 mirror): see apply-kernel-port.sh.
+ARCH_ARM_HAVE_TLS_REGISTER := true
+TARGET_CPU_SMP             := true
 TARGET_BOARD_PLATFORM  := nintendo3ds
 TARGET_BOOTLOADER_BOARD_NAME := nintendo3ds
 

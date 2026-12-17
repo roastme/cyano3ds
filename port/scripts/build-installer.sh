@@ -8,6 +8,8 @@
 #   initramfs.cpio.gz                 the installer /init + busybox + ctr-part
 #   ext4-<MiB>.img.gz                 empty ext4 filesystem, one per offered size
 #   ext4.img.gz                       copy of the default (EXT4_MIB) image
+#   *.img.gz.idx                      blocked-gzip indexes (parallel inflate)
+#   nintendo3ds_{ktr,ctr}.dtb         installer DTBs (all cores, no maxcpus)
 #   production-initramfs.cpio.gz      normal Cyano3DS boot stage
 #   SHA256SUMS                        card-relative checksums of everything the
 #                                     installer reads or writes
@@ -15,9 +17,18 @@
 #   README.txt
 #   Cyano3DS-Install.firm is also copied to <out>/.
 #
-# The installer FIRM is a copy of firm_linux_loader with only
-# INITRAMFS_FILENAME changed to "installer/initramfs.cpio.gz".  The normal
-# Cyano3DS.firm and linux/initramfs.cpio.gz are not touched.
+# The installer FIRM is a copy of firm_linux_loader with INITRAMFS_FILENAME
+# changed to "installer/initramfs.cpio.gz" and the DTB filenames pointed at
+# installer/nintendo3ds_{ctr,ktr}.dtb - installer copies of the DTBs with
+# maxcpus removed, so the installer boots on all cores (2 on Old 3DS, 4 on
+# New 3DS) while the normal Android DTBs in linux/ keep their bootargs.  The
+# installer copy also gets the CPU1 SGI-EOI fix (patch-firm-loader-smp-eoi.py)
+# without which no second core ever answers an IPI.  The normal Cyano3DS.firm
+# and linux/initramfs.cpio.gz are not touched.
+#
+# The ext4 images are blocked (multi-member) gzip with a .idx sidecar, so
+# the installer can inflate members in parallel on all cores; the .gz alone
+# remains a standard gzip stream for the single-stream fallback path.
 #
 # Requirements: arm-linux-gnueabi-gcc, arm-none-eabi-gcc, mke2fs, cpio,
 #               gzip, firmtool (the venv made by build-loader.sh), and a
@@ -46,7 +57,7 @@ case "$ANDROID_FLAVOR" in
 		ANDROID_NAME="Android 2.2 (CyanogenMod 6)"
 		INST="$OUT/cm6-installer"
 		INITRAMFS="${INITRAMFS:-$OUT/cm6-dist/initramfs.cpio.gz}"
-		SYSTEM_IMG="$REPO/out/cm6/android/system.img"
+		SYSTEM_IMG="$OUT/cm6/android/system.img"
 		SYSTEM_HINT="build the CM6 system image (build-cm6-source.sh)"
 		LOADER="$SRC/firm_linux_loader-old3ds"
 		LOADER_HINT="run build-loader.sh (it builds the old-3DS loader by default)"
@@ -59,7 +70,7 @@ case "$ANDROID_FLAVOR" in
 		ANDROID_NAME="Android 2.3.7 (CyanogenMod 7.2)"
 		INST="$OUT/installer"
 		INITRAMFS="${INITRAMFS:-$OUT/initramfs.cpio.gz}"
-		SYSTEM_IMG="$REPO/out/android/system.img"
+		SYSTEM_IMG="$OUT/android/system.img"
 		SYSTEM_HINT="build the CM7 system image"
 		LOADER="$SRC/firm_linux_loader"
 		LOADER_HINT="run build-loader.sh"
@@ -105,6 +116,8 @@ EXT4_SIZES="${NORM# }"
 command -v arm-linux-gnueabi-gcc >/dev/null || die "arm-linux-gnueabi-gcc is not on PATH"
 command -v mke2fs >/dev/null || die "mke2fs is not on PATH"
 command -v cpio >/dev/null || die "cpio is not on PATH"
+[ -x "$PORT/../tools/busybox-armel" ] || \
+	die "$PORT/../tools/busybox-armel is missing (run mkinitramfs.sh first; it builds the static busybox)"
 
 mkdir -p "$INST"
 ROOT="$(mktemp -d)"
@@ -132,7 +145,7 @@ install -m 0755 "$PORT/../tools/busybox-armel" "$ROOT/bin/busybox"
 # list explicit: a symlink to a missing applet fails at the worst moment.
 for a in sh ash mount umount mkdir cat echo sleep sync poweroff reboot \
 	 partprobe mknod blockdev gzip gunzip dd cp mv rm chmod chown \
-	 date uname test [ ls kill sha256sum awk cut tr wc grep stat; do
+	 date uname test [ ls kill sha256sum awk cut tr wc grep stat head tail; do
 	ln -sf busybox "$ROOT/bin/$a"
 done
 arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
@@ -162,13 +175,38 @@ for S in $EXT4_SIZES; do
 	# Keep the image 32-bit and conservative so it also mounts on older kernels.
 	mke2fs -q -t ext4 -F -L CYANO3DS -m 0 -b 4096 \
 		-O ^orphan_file,^metadata_csum_seed,^64bit "$IMG"
-	gzip -9 -c "$IMG" > "$INST/ext4-$S.img.gz"
+	# Blocked gzip: independent members + index, inflatable in parallel on
+	# the installer cores.  Still one valid .gz stream (see blocked-gzip.py).
+	python3 "$PORT/scripts/blocked-gzip.py" "$IMG" \
+		"$INST/ext4-$S.img.gz" "$INST/ext4-$S.img.gz.idx"
 	rm -f "$IMG"
 done
 # Backwards compatibility with an /init or a card flag that names ext4.img.gz:
 # a copy of the default, not a symlink (FAT has no symlinks).
 cp "$INST/ext4-$EXT4_MIB.img.gz" "$INST/ext4.img.gz"
+cp "$INST/ext4-$EXT4_MIB.img.gz.idx" "$INST/ext4.img.gz.idx"
 cp "$INITRAMFS" "$INST/production-initramfs.cpio.gz"
+
+# ---------------------------------------------------------------------------
+# Installer DTBs: copies of the built DTBs with maxcpus removed from
+# /chosen/bootargs, so the installer FIRM boots every core the SCU reports
+# (the kernel is already SMP-capable; busybox/glibc need no TLS work).  The
+# normal linux/*.dtb are left exactly as build-kernel.sh produced them, so
+# the Android fallback (pre-rebuild image, maxcpus=1) is unaffected.  Ship
+# both families: the loader picks by console, and a card made for one model
+# may be moved to the other.
+# ---------------------------------------------------------------------------
+say "installer DTBs (all cores; maxcpus removed)"
+command -v fdtput >/dev/null || \
+	die "fdtput is not on PATH (apt: device-tree-compiler) - needed for the installer DTBs"
+for t in ktr ctr; do
+	[ -f "$OUT/nintendo3ds_$t.dtb" ] || \
+		die "$OUT/nintendo3ds_$t.dtb is missing (run build-kernel.sh)"
+	cp "$OUT/nintendo3ds_$t.dtb" "$INST/nintendo3ds_$t.dtb"
+	fdtput -t s "$INST/nintendo3ds_$t.dtb" /chosen bootargs \
+		"fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0" || \
+		die "fdtput failed on $INST/nintendo3ds_$t.dtb"
+done
 
 # ---------------------------------------------------------------------------
 # Checksums.  Paths are relative to the card root, so the installer can run
@@ -186,8 +224,12 @@ add_sum()
 }
 for S in $EXT4_SIZES; do
 	add_sum "installer/ext4-$S.img.gz" "$INST/ext4-$S.img.gz"
+	add_sum "installer/ext4-$S.img.gz.idx" "$INST/ext4-$S.img.gz.idx"
 done
 add_sum installer/ext4.img.gz "$INST/ext4.img.gz"
+add_sum installer/ext4.img.gz.idx "$INST/ext4.img.gz.idx"
+add_sum installer/nintendo3ds_ktr.dtb "$INST/nintendo3ds_ktr.dtb"
+add_sum installer/nintendo3ds_ctr.dtb "$INST/nintendo3ds_ctr.dtb"
 add_sum installer/production-initramfs.cpio.gz \
 	"$INST/production-initramfs.cpio.gz"
 add_sum android/system.img "$SYSTEM_IMG"
@@ -216,6 +258,16 @@ sed -i 's|^#define INITRAMFS_FILENAME.*|#define INITRAMFS_FILENAME   "installer/
 	"$BUILD/common/linux_config.h"
 grep -q '"installer/initramfs.cpio.gz"' "$BUILD/common/linux_config.h" || \
 	die "could not patch the installer initramfs path"
+# Installer DTBs (all cores) live next to the installer initramfs, not in
+# linux/, so the production Android bootargs are untouched.
+sed -i 's|"linux/nintendo3ds_ctr.dtb"|"installer/nintendo3ds_ctr.dtb"|' \
+	"$BUILD/common/linux_config.h"
+sed -i 's|"linux/nintendo3ds_ktr.dtb"|"installer/nintendo3ds_ktr.dtb"|' \
+	"$BUILD/common/linux_config.h"
+grep -q '"installer/nintendo3ds_ktr.dtb"' "$BUILD/common/linux_config.h" || \
+	die "could not patch the installer DTB path"
+# CPU1 SGI EOI: without it the secondaries never answer IPIs (no SMP at all).
+python3 "$PORT/scripts/patch-firm-loader-smp-eoi.py" "$BUILD"
 make -C "$BUILD" clean >/dev/null 2>&1 || true
 make -C "$BUILD"
 [ -f "$BUILD/firm_linux_loader.firm" ] || die "installer FIRM was not produced"
@@ -236,6 +288,13 @@ and \`android/\` directories in place.
 
 Boot that installer FIRM once from fastboot3DS (Boot from file..., or make a
 temporary boot slot).  The top screen shows the installer log.
+
+The installer FIRM loads installer/nintendo3ds_{ktr,ctr}.dtb - copies of the
+device trees with maxcpus removed - so the installer itself runs on all
+cores (2 on Old 3DS, 4 on New 3DS; look for "Brought up 2/4 CPUs" in the
+kernel log).  The normal linux/*.dtb used by Cyano3DS.firm are not changed
+by the installer.  The ext4 images are parallel-decompressed member by
+member on those cores.
 
 Before anything on the card is touched, the installer lists the ext4 sizes it
 ships (${EXT4_SIZES} MiB; default ${EXT4_MIB}) and asks which one to use:

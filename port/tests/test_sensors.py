@@ -13,8 +13,9 @@ driver = PORT / "kernel/drivers/platform/nintendo3ds/ctr_gyro.c"
 check(driver.is_file(), "kernel/drivers/platform/nintendo3ds/ctr_gyro.c missing")
 if driver.is_file():
     s = read(driver)
-    for probe in ("CTR_GYRO_REG_WHO_AM_I", "0x75", "0x43", "0x69",
-                  "in_anglvel", "IIO_ANGL_VEL", "CTR_GYRO_SCALE_NANO"):
+    for probe in ("ITG3200_ID_REG", "ITG1010_ID_REG", "L3G_ID_REG",
+                  "ITG1010_OUT_XOUT_H", "itg3200", "itg1010", "l3gd20h",
+                  "IIO_ANGL_VEL", "CTR_GYRO_SCALE_NANO"):
         check(probe in s, f"ctr_gyro.c does not mention {probe}")
 
 add = read(SCRIPTS / "add-ctr-gyro.py")
@@ -39,8 +40,8 @@ check(halsrc.is_file(), "device/nintendo3ds/sensors/sensors_nintendo3ds.c missin
 if halsrc.is_file():
     s = read(halsrc)
     for probe in ("SENSORS_HARDWARE_MODULE_ID", "SENSOR_TYPE_ACCELEROMETER",
-                  "SENSOR_TYPE_GYROSCOPE", "in_accel", "in_anglvel",
-                  "HAL_MODULE_INFO_SYM", "map_accel", "map_gyro"):
+                  "SENSOR_TYPE_GYROSCOPE", "SENSOR_TYPE_LIGHT",
+                  "in_accel", "in_anglvel", "HAL_MODULE_INFO_SYM", "map_axis"):
         check(probe in s, f"the sensors HAL does not mention {probe}")
 check((hal / "Android.mk").is_file(), "sensors/Android.mk missing")
 check("LOCAL_MODULE := sensors.nintendo3ds" in read(hal / "Android.mk"),
@@ -69,6 +70,9 @@ with tempfile.TemporaryDirectory() as td:
     (kd / "drivers/platform/nintendo3ds/Makefile").write_text("")
     (kd / "arch/arm/boot/dts/nintendo3ds.dtsi").write_text(
         "&i2c3 {\n\textrapad@2a { };\n};\n")
+    for dts in ("nintendo3ds_ktr.dts", "nintendo3ds_ctr.dts"):
+        (kd / "arch/arm/boot/dts" / dts).write_text(
+            "&i2c3 {\n\textrapad@2a { };\n};\n")
     for _ in range(2):
         r = run(["python3", str(SCRIPTS / "add-ctr-gyro.py"), str(kd)])
         check(r.returncode == 0, "add-ctr-gyro.py failed: " + r.stderr.strip())
@@ -79,6 +83,10 @@ with tempfile.TemporaryDirectory() as td:
     mk = read(kd / "drivers/platform/nintendo3ds/Makefile")
     check(mk.count("ctr_gyro.o") == 1, "ctr_gyro.o Makefile line was duplicated")
     dtsi = read(kd / "arch/arm/boot/dts/nintendo3ds.dtsi")
-    check(dtsi.count("gyro@69") == 1, "gyro@69 DT node was duplicated")
+    check(dtsi.count("gyro@") == 0, "gyro node was left in the shared dtsi")
+    ktr = read(kd / "arch/arm/boot/dts/nintendo3ds_ktr.dts")
+    ctr = read(kd / "arch/arm/boot/dts/nintendo3ds_ctr.dts")
+    check(ktr.count("gyro@69") == 1, "ktr.dts gyro@69 node was not added exactly once")
+    check(ctr.count("gyro@68") == 1, "ctr.dts gyro@68 node was not added exactly once")
 
 done()

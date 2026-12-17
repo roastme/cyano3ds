@@ -27,6 +27,7 @@ set -euo pipefail
 PORT_SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$PORT_SCRIPTS/../.." && pwd)"
 ROOT="$(cd "$REPO/.." && pwd)"
+. "$PORT_SCRIPTS/../pins.sh"
 
 BASE="${BASE:-$ROOT/cm6}"
 CM6_DIR="${CM6_DIR:-$BASE/src}"
@@ -44,7 +45,6 @@ PROOT="$TOOLS/usr/bin/proot"
 DBS="$TOOLS/dbs/usr/sbin/debootstrap"
 export DEBOOTSTRAP_DIR="$TOOLS/dbs/usr/share/debootstrap"
 KEYRING="$TOOLS/kr/usr/share/keyrings/ubuntu-archive-keyring.gpg"
-UBUNTU_MIRROR="http://old-releases.ubuntu.com/ubuntu"
 
 say() { echo; echo "==> $*"; }
 die() { echo "FATAL: $*" >&2; exit 1; }

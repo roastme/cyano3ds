@@ -33,9 +33,15 @@
  * All powered-on cores must be in WFI when the mode is written.  The write is
  * followed by a WFI loop until bit 15 (change acknowledge) reads back set;
  * writing the value back clears it.  IRQ 88 exists to wake the core, but the
- * periodic tick is enough, so no IRQ plumbing is needed (and maxcpus=1 means
- * core 0 is the only one running - the bootloader leaves cores 1-3 parked in
- * WFI).
+ * periodic tick is enough, so no IRQ plumbing is needed.
+ *
+ * SMP: a runtime switch from Linux cannot park the *other* cores in WFI
+ * (they are running tasks), so with more than one core present this driver
+ * does not register at all: the SoC stays at the loader-selected clock
+ * (804/536 MHz New 3DS, 268 MHz Old 3DS) under the performance governor.
+ * The clock provider above still registers (the TWD timer child reads its
+ * rate), it just never switches.  A real SMP switch would need a
+ * stop_machine()/all-CPU WFI handshake plus per-CPU TWD reprogramming.
  */
 
 #define pr_fmt(fmt) "ctr-cpufreq: " fmt
@@ -304,6 +310,20 @@ static int __init ctr_cpufreq_register(void)
 	/* Nothing to scale on a fixed-clock (old 3DS) system. */
 	if (!ctr_cpu || ctr_cpu->rate_fast == ctr_cpu->rate_slow)
 		return 0;
+
+	/*
+	 * SMP: the mode switch needs every powered core in WFI (see the file
+	 * header).  With 2-4 cores online that cannot be guaranteed, so keep
+	 * the loader-selected clock and the performance governor instead of
+	 * registering a scaling driver that would wedge in ctr_cpuclk_wait_ack.
+	 */
+	if (num_present_cpus() > 1) {
+		pr_warn("SMP: %u CPUs present, keeping the loader clock "
+			"(%lu MHz); cpufreq scaling disabled\n",
+			num_present_cpus(),
+			ctr_cpuclk_recalc_rate(&ctr_cpu->hw, 0) / 1000000);
+		return 0;
+	}
 
 	/*
 	 * IRQ 88 (the PDN clock-change interrupt) is the wake-up source the

@@ -1,0 +1,114 @@
+# Kernel + loader build (all-cores SMP) on GitHub Actions.
+#
+# There was no workflow for these pieces: cm6.yml/cm7.yml build the Android
+# userspace (which carries the SMP/TLS BoardConfig flags in-tree), and ci.yml
+# covers host tests + a bring-up initramfs, but nothing compiled the kernel
+# or the FIRM loader.  This job fills that hole for the all-cores (SMP) work:
+# the loader EOI patch, the NR_CPUS=4/HOTPLUG_CPU kernel config, the
+# TPIDRURO-only TLS path and the maxcpus-free DTBs are all exercised here.
+#
+# Everything is fetched from the pins in port/pins.sh (kernel tarball URL +
+# SHA-256, loader repo commits), so a fresh runner reproduces a local build:
+#   apply-linux3ds-delta.sh  vanilla 5.11.22 + tracked linux-3ds delta patch
+#   apply-kernel-port.sh     Cyano3DS overlay (SMP by default)
+#   build-loader.sh          clones pinned firm_linux_loader/arm9linuxfw
+#   build-kernel.sh          zImage + both DTBs (+ *-maxcpus1.dtb rollback)
+#
+# Manual trigger (dispatch after pushing the branch):
+#   gh workflow run kernel.yml --ref patch
+#
+# Note: this proves the SMP tree *compiles*.  Booting it with hardware-TLS
+# CM7/CM6 images still needs the cm7.yml/cm6.yml rebuilds and the
+# scan-kuser-tls.py check on their output trees.
+
+name: Kernel+loader (SMP)
+
+on:
+  workflow_dispatch:
+  # push:
+  #   paths: [port/kernel/**, port/scripts/apply-kernel-port.sh,
+  #           port/scripts/build-kernel.sh, port/scripts/build-loader.sh,
+  #           port/scripts/*smp*.py, port/scripts/fix-tls-slot.py,
+  #           port/scripts/fix-vectors-rw.py, port/pins.sh]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel
+  cancel-in-progress: false
+
+env:
+  # Outside the checkout so build by-products never dirty the work tree.
+  KD: ${{ github.workspace }}/../linux-5.11.22
+  SRC: ${{ github.workspace }}/../p3ds-src
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bison flex bc device-tree-compiler libssl-dev \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
+            libgcc-13-dev-armel-cross \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+            python3-venv patch xz-utils
+          bash port/scripts/check-deps.sh kernel loader
+
+      - name: Fetch pinned kernel tarball
+        run: |
+          set -euo pipefail
+          . port/pins.sh
+          url="$LINUX_TARBALL_URL"
+          tarball="$(dirname "$KD")/$(basename "$url")"
+          [ -f "$tarball" ] || curl -fsSL -o "$tarball" "$url"
+          verify_sha256 "$tarball" "$LINUX_TARBALL_SHA256" "linux tarball"
+          [ -d "$KD" ] || tar xJf "$tarball" -C "$(dirname "$KD")"
+          ls "$KD/Makefile"
+
+      - name: Apply delta + Cyano3DS overlay (SMP default)
+        run: |
+          bash port/scripts/apply-linux3ds-delta.sh "$KD"
+          bash port/scripts/apply-kernel-port.sh "$KD"
+
+      - name: Build loader (fresh pinned clones)
+        run: |
+          mkdir -p "$SRC" out
+          bash port/scripts/build-loader.sh "$SRC" out
+
+      - name: Build kernel + DTBs
+        run: |
+          bash port/scripts/build-kernel.sh "$KD" out
+
+      - name: Assert the SMP configuration actually landed
+        run: |
+          set -euo pipefail
+          grep -qx "CONFIG_NR_CPUS=4" "$KD/.config"
+          grep -qx "CONFIG_HOTPLUG_CPU=y" "$KD/.config"
+          for t in ktr ctr; do
+            args="$(fdtget -t s "out/nintendo3ds_${t}.dtb" /chosen bootargs)"
+            echo "${t} bootargs: $args"
+            case "$args" in *maxcpus*) echo "FAIL: maxcpus in ${t} bootargs" >&2; exit 1;; esac
+            test -s "out/nintendo3ds_${t}-maxcpus1.dtb"
+          done
+          test -s out/zImage
+          test -s out/Cyano3DS.firm
+          test -s out/arm9linuxfw.bin
+          ls -l out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-loader-${{ github.run_number }}
+          path: |
+            out/zImage
+            out/*.dtb
+            out/*.firm
+            out/arm9linuxfw.bin
+          retention-days: 14
+          if-no-files-found: error

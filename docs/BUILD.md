@@ -25,11 +25,11 @@ kernel tree — must live on a Linux filesystem**, not on NTFS — a checkout on
 
 ## 0. Layout and prerequisites
 
-Pick these directories and use them for every step below. One thing to know
-up front: the kernel, loader and initramfs scripts default to writing
-`$HOME/p3ds/dist`, while the CM7 packaging and `mksd.sh` read `<repo>/out`.
-So pass `"$OUT"` (= `<repo>/out`) explicitly to steps 2, 3 and 6, as the
-commands below do — otherwise `mksd.sh` will not find their output.
+Pick these directories and use them for every step below. The build scripts
+default to writing `<repo>/out`, which is where the CM7 packaging and
+`mksd.sh` read; override that with `$OUT` or an explicit output argument.
+The kernel scripts still need the kernel tree path (`$KDIR` / first argument),
+so pass it explicitly as the commands below do.
 
 ```bash
 REPO=~/cyano3ds               # this checkout
@@ -79,9 +79,10 @@ sudo apt-get install -y --no-install-recommends \
   this.
 - The bare-metal ARM9/ARM11 firmware uses `arm-none-eabi`.
 - `firmtool` produces the `.firm` payload. `build-loader.sh` builds it from
-  its git repo (the upstream loader's Dockerfile does the same) into a private
-  venv under `$SRCDIR/.venv-firmtool`. The package is not on PyPI under that
-  name, so there is nothing to install by hand. Override the source with
+  its git repo (the upstream loader's Dockerfile does the same) at the commit
+  pinned in `port/pins.sh`, into a private venv under
+  `$SRCDIR/.venv-firmtool`. The package is not on PyPI under that name, so
+  there is nothing to install by hand. Override the source with
   `FIRMTOOL_REPO=`.
 - `python3-venv` is required for that venv.
 - `default-jre-headless` + `zip` are for `PortHelper` (step 6): without Java
@@ -100,7 +101,8 @@ mkdir -p src tools firmware/ath6k/AR6002/nwm
 ln -sfn ../port/android-staging src/android-staging
 
 # b. Static armel busybox sources — mkinitramfs.sh builds a static busybox
-#    from this tarball automatically on its first run:
+#    from this tarball automatically on its first run (SHA-256 verified
+#    against port/pins.sh):
 wget -P src https://busybox.net/downloads/busybox-1.36.1.tar.bz2
 
 # c. smali — mkinitramfs.sh assembles port/initramfs/PortHelper.smali with it.
@@ -120,9 +122,15 @@ build-local; none of them is committed.)
 | --- | --- |
 | Linux kernel base | <https://cdn.kernel.org/pub/linux/kernel/v5.x/linux-5.11.22.tar.xz> — vanilla **5.11.22**, tag `v5.11.22` (= `b12253cf37981fd8e9c5bbd787683debc5070d4d`) |
 | 3DS platform port | `port/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch` — from <https://github.com/linux-3ds/linux> master `7071ec29f` |
-| `linux-3ds/firm_linux_loader` | <https://github.com/linux-3ds/firm_linux_loader> |
-| `linux-3ds/arm9linuxfw` | <https://github.com/linux-3ds/arm9linuxfw> |
+| `linux-3ds/firm_linux_loader` | <https://github.com/linux-3ds/firm_linux_loader> (pinned commit in `port/pins.sh`) |
+| `linux-3ds/arm9linuxfw` | <https://github.com/linux-3ds/arm9linuxfw> (pinned commit in `port/pins.sh`) |
 | CyanogenMod 7.2 | `repo init -u https://github.com/CyanogenMod/android.git -b gb-release-7.2` |
+
+All fetched build inputs (the precise `.deb` tools, repo launcher and `repo`
+tool revision, linux-3ds loader repos, firmtool, Maven jars, BusyBox and
+kernel tarballs) are pinned by URL/commit and SHA-256 in `port/pins.sh`. The
+scripts verify each download and refuse a mismatch; update the pin there if
+you deliberately bump an upstream input.
 
 ### Kernel base and the linux-3ds delta
 
@@ -138,7 +146,8 @@ The kernel is **vanilla Linux 5.11.22** with two patch layers on top:
    `port/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch`
    (43 files, +5703/−1, 157 943 B, md5 `207d6cd4c23e916c45355a33ba68f5bb`,
    sha256 `0fdf436673e22566c2441307225a0fb77ea077e675b82a1995d4d3ac73fe827f`;
-   the hashes are provenance only — you do not need them to build)
+   `apply-linux3ds-delta.sh` verifies the SHA-256 against `port/pins.sh`
+   before applying)
    and installed by `port/scripts/apply-linux3ds-delta.sh`;
 2. the **Cyano3DS overlay** (ashmem, binder, `/dev/log`, the LCD/backlight
    drivers, Wi-Fi, the DTS changes, …) — installed by
@@ -175,9 +184,9 @@ mkdir -p "$(dirname "$KDIR")"
 (`git clone --depth=1 -b v5.11.22 https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git "$KDIR"`
 also works and gives a tree you can `git diff` against.)
 
-A pre-existing linux-3ds checkout (`~/p3ds/src/linux-3ds`, the old base) is
-*not* what you want here: it already contains the platform port, but only on
-top of 5.11.0-rc1. Use a vanilla 5.11.22 tree in `$KDIR` and apply the tracked
+A pre-existing linux-3ds checkout (the old `linux-3ds` base tree) is *not*
+what you want here: it already contains the platform port, but only on top
+of 5.11.0-rc1. Use a vanilla 5.11.22 tree in `$KDIR` and apply the tracked
 platform-port delta to it.
 
 ## 2. Kernel
@@ -207,8 +216,9 @@ symbols: the only two entries that do not survive `olddefconfig` are
 the build forces) and `CONFIG_CUSE=y` (needs `CONFIG_FUSE_FS`, off since
 linux-3ds) — both behave the same on the old base.
 
-The only device tree is `nintendo3ds_ktr.dtb` (New 3DS / New 3DS XL /
-New 2DS XL).
+`build-kernel.sh` builds both device trees: `nintendo3ds_ktr.dtb` (New 3DS /
+New 3DS XL / New 2DS XL) and `nintendo3ds_ctr.dtb` (Old 3DS / Old 3DS XL /
+2DS, used by the CM6 card).
 
 ### Timekeeping (CONFIG_CTR_TIME=y)
 
@@ -269,8 +279,9 @@ bash port/scripts/build-loader.sh "$SRCDIR" "$OUT"
 ```
 
 This clones `firm_linux_loader` and `arm9linuxfw` into `$SRCDIR` if they are
-not there yet, patches them (writable SD for Linux, the 804 MHz clock), and
-builds the FIRM payload. `Cyano3DS.firm` loads
+not there yet, checks them out at the commits pinned in `port/pins.sh`,
+patches them (writable SD for Linux, the 804 MHz clock), and builds the FIRM
+payload. `Cyano3DS.firm` loads
 `linux/{zImage,nintendo3ds_ktr.dtb,initramfs.cpio.gz,arm9linuxfw.bin}` from
 the SD card.
 
@@ -373,10 +384,10 @@ bring up Wi-Fi. For an initramfs-only bring-up build set
 bash port/scripts/mksd.sh --with-android     # -> out/sd/
 ```
 
-`mksd.sh` reads the artifacts from `<repo>/out`, which is why steps 2, 3 and
-6 must all be told to write there (`"$OUT"`). `out/sd/` is a directory tree;
-copy its contents to the root of the SD card. See
-[docs/INSTALL.md](INSTALL.md).
+`mksd.sh` reads the artifacts from `<repo>/out` by default; the build scripts
+default there too, so pass `"$OUT"` / `--dist=` only when using another
+directory. `out/sd/` is a directory tree; copy its contents to the root of the
+SD card. See [docs/INSTALL.md](INSTALL.md).
 
 ### One-shot ext4 installer (required for 0.3.0)
 
@@ -417,7 +428,7 @@ ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 | `mkinitramfs.sh` cannot find `busybox-1.36.1.tar.bz2` | Step 0 download missing — fetch it into `src/`. |
 | `could not build porthelper.jar` warning | Java/smali/zip missing — install `default-jre-headless` + `zip`, fetch `tools/smali.jar` (step 0). The build still completes, but the screen will time out on device. |
 | `mkinitramfs.sh` stops: no NWM Wi-Fi blobs | Step 4 not done. Dump and carve the blobs, then put `stub_data.bin`, `stub_code.bin`, `main_type4.bin` and `database.bin` in `firmware/ath6k/AR6002/nwm/` (or set `NWM_DIR`). `ALLOW_NO_WIFI_FW=1` builds an initramfs without Wi-Fi, for bring-up only. |
-| `mksd.sh: missing ... (run the build scripts first)` | The kernel, loader and initramfs artifacts went to `~/p3ds/dist` (the script defaults). Re-run steps 2, 3 and 6 with `"$OUT"` set to `$REPO/out`. |
+| `mksd.sh: missing ... (run the build scripts first)` | The artifacts are not in the directory `mksd.sh` reads. The build scripts default to `<repo>/out`; check that steps 2, 3 and 6 wrote there (`"$OUT"` in the commands above), or pass the same directory with `--dist=`. |
 | Kernel checkout on `/mnt/c` fails with odd filename errors | NTFS limitation — move the checkout and `$KDIR` onto a Linux filesystem (step 0). |
 | `debootstrap`: `Release signed by unknown key (key id 40976EAF437D05B5)` | The host's `ubuntu-archive-keyring` no longer trusts the 2012-era precise signing key. Re-add the old key to `/usr/share/keyrings/ubuntu-archive-keyring.gpg` (or use `debootstrap --no-check-gpg`). |
 | `repo: error: Python 2 is no longer supported` | The sync must run on the host with Python 3 (`cm7-rootless.sh sync`). Do not run `repo` inside the Python 2 chroot. |

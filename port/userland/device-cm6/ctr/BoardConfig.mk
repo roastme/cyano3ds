@@ -14,6 +14,16 @@ TARGET_ARCH                := arm
 TARGET_ARCH_VARIANT        := armv6-vfp
 TARGET_CPU_ABI             := armeabi
 TARGET_BOARD_PLATFORM      := ctr
+
+# --- SMP / hardware TLS (2 cores on Old 3DS) --------------------------------
+# Same fix as CM7 (docs/CM7.md "CPU cores and SMP"): the armv6-vfp combo
+# does not set ARCH_ARM_HAVE_TLS_REGISTER, so Froyo bionic reads the thread
+# pointer from the shared kuser slot at 0xffff0ff0, which another core's
+# context switch overwrites.  Use TPIDRURO and build the SMP atomics/barriers
+# (TARGET_CPU_SMP).  Public ABI (armeabi) unchanged.  Check a built tree
+# with port/scripts/scan-kuser-tls.py before dropping maxcpus=1 for CM6.
+ARCH_ARM_HAVE_TLS_REGISTER := true
+TARGET_CPU_SMP             := true
 TARGET_BOOTLOADER_BOARD_NAME := ctr
 
 TARGET_NO_BOOTLOADER       := true

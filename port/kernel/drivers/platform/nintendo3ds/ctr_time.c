@@ -35,11 +35,13 @@
  *
  *  Caveats, deliberate for now:
  *
- *   - the watchdog counter is per CPU.  With maxcpus=1, today's default,
- *     only CPU0's copy is ever read.  With both cores up, CPU1's copy runs
- *     on its own phase and this has to move to a counter that is global
- *     (the ARM9 timer through PXI, or the ARM11 cycle counter with a rule
- *     that it is only read on CPU0).
+ *   - the watchdog counter is per CPU.  It is therefore NOT registered as
+ *     a clocksource on SMP (and, for the HRT-saturation reason below, not
+ *     on single-core either): each core's copy runs on its own phase.
+ *     Re-enabling it needs a global counter first (the ARM9 timer through
+ *     PXI) or a CPU0-only read rule enforced on every read, plus a rate
+ *     notifier for clock switches.  Until then timekeeping stays on
+ *     jiffies at HZ=1000, which is identical on every core.
  *   - the rate follows PERIPHCLK, i.e. the CPU clock.  The port runs the
  *     performance governor at a fixed rate, so the rate is constant; a
  *     runtime clock change would need a rate notifier here (the TWD's own

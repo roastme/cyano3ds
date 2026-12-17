@@ -62,7 +62,7 @@ into the root of the SD card.
 | Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono playback). Microphone capture is unreliable |
 | Storage | `/system` is read-only. Since 0.3.0, `/data` lives on an ext4 partition created by the bundled installer, so apps and settings survive a power cut. The old FAT-only layout (RAM `/data`, restored from a tar snapshot) exists for bring-up only |
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
-| CPU | 804 MHz, **one core** on the New 3DS (`maxcpus=1` in the release boot args). Bringing up the other cores is blocked by two bugs explained in [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
+| CPU | 804 MHz, **one core** on the New 3DS in the shipped release build (`maxcpus=1` in the release boot args). Multi-core (4 on New 3DS, 2 on Old 3DS) is implemented in this tree — loader SGI-EOI fix, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild flags — and awaits its build + hardware verification; see [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
 | Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware. WPA2 association and DHCP work; long-term link stability on hardware is unverified |
 | Sleep | closing the lid suspends; Android wakelocks block it (screens off, CPU stays up); opening the lid resumes. Verified in the 3Beans emulator, not yet on physical hardware |
 | Camera | the MT9V113 kernel driver plus a real HAL. A source-built CM7 image bakes the HAL into `system.img`, so a freshly installed card has a working camera; the optional `CYANO3DS/libcameraservice.so` card file is a test override only and is not in the release zip (it is not needed). See [docs/CM7.md](docs/CM7.md#camera) |
@@ -148,9 +148,10 @@ here (the initramfs) or that stage refuses to build.
 
 ```bash
 # 1. kernel: install the 3DS port into a vanilla 5.11.22 tree and build
-bash port/scripts/apply-linux3ds-delta.sh    # 3DS platform port (tracked patch)
-bash port/scripts/apply-kernel-port.sh       # Cyano3DS overlay
-bash port/scripts/build-kernel.sh            # -> out/zImage, out/nintendo3ds_ktr.dtb
+KDIR=~/p3ds/src/linux-5.11.22
+bash port/scripts/apply-linux3ds-delta.sh "$KDIR"  # 3DS platform port (tracked patch)
+bash port/scripts/apply-kernel-port.sh "$KDIR"     # Cyano3DS overlay
+bash port/scripts/build-kernel.sh "$KDIR"          # -> out/zImage, out/nintendo3ds_ktr.dtb
 
 # 2. FIRM payload + ARM9 firmware
 bash port/scripts/build-loader.sh            # -> out/Cyano3DS.firm, out/arm9linuxfw.bin

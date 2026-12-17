@@ -24,7 +24,9 @@
 #   /linux/arm9linuxfw.bin          ARM9 firmware (SD + PXI/virtio bridge)
 #   /linux/initramfs.cpio.gz        bring-up userspace (max 8 MiB!)
 #   /Cyano3DS.firm                pick this in fastboot3DS
-#   /android/system.img             Android /system (ext4, loop-mounted)
+#   /android/system.img             Android /system seed (the installer copies it
+#                                   into the ext4 partition; FAT-only bring-up
+#                                   loops it)
 #   /android/data.img               Android /data
 #   /ANDROID-3DS-README.txt         these instructions, on the card
 #
@@ -64,7 +66,9 @@ esac
 CARD_TARGET="${CARD_TARGET:-Nintendo 3DS}"
 
 # Per-flavor inputs.  CM6 is the Old 3DS: its own image pair, its own device
-# tree (CTR) and the CM6 FIRM.  The kernel and the ARM9 firmware are shared.
+# tree (CTR) and the CM6 FIRM.  CM7 uses the out/android image pair, the KTR
+# device tree and the standard FIRM.  The kernel and the ARM9 firmware are
+# shared by every flavor.
 case "$ANDROID_FLAVOR" in
 	cm6)
 		IMG_DIR="$REPO/out/cm6/android"
@@ -100,7 +104,7 @@ else
 fi
 INIT_VER="$(zcat "$DIST/initramfs.cpio.gz" 2>/dev/null \
 	| cpio -i --to-stdout init 2>/dev/null \
-	| grep -oE 'Android 2\.[0-9]+' | sed -n 1p)"
+	| grep -oE 'Android [0-9]+\.[0-9]+' | sed -n 1p)"
 INIT_FLAVOR="${INIT_VER#Android }"
 case "$INIT_FLAVOR" in
 	2.3*) INIT_FLAVOR=cm7 ;;

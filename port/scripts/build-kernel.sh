@@ -2,7 +2,7 @@
 # build-kernel.sh - configure and build the Cyano3DS (CM7.2) capable 3DS kernel
 #
 # Usage: build-kernel.sh [kernel-tree] [dist-dir]
-#        defaults: $HOME/p3ds/src/linux-3ds  $HOME/p3ds/dist
+#        defaults: $HOME/p3ds/src/linux-3ds  <repo>/out
 #
 # Produces (in dist/):
 #   zImage                    - Linux kernel, loaded by firm_linux_loader
@@ -13,9 +13,10 @@
 
 set -euo pipefail
 
-KD="${1:-$HOME/p3ds/src/linux-3ds}"
-OUT="${2:-$HOME/p3ds/dist}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO="$(cd "$PORT/.." && pwd)"
+KD="${1:-${KD:-$HOME/p3ds/src/linux-3ds}}"
+OUT="${2:-${OUT:-$REPO/out}}"
 DEF=nintendo3ds_android_defconfig
 
 export ARCH=arm
@@ -118,6 +119,7 @@ scripts/config --enable  ANDROID_ASHMEM       \
 	       --enable  CTR_CAM             \
 	       --enable  SUSPEND             \
 	       --enable  HOTPLUG_CPU         \
+	       --set-val NR_CPUS 4           \
 	       --enable  SOUND               \
 	       --enable  SND                 \
 	       --enable  SND_PCM             \
@@ -145,8 +147,8 @@ scripts/config --disable ATH6KL            \
 # to a slowdown.
 scripts/config --enable  PREEMPT              \
 	       --disable PREEMPT_VOLUNTARY
-# With maxcpus=1 the softlockup/RCU detectors cannot name a hung task, so
-# the hung-task detector does it.
+# The hung-task detector stays on so a wedged task is named in the log
+# even though SMP now gives us the softlockup detector as well.
 scripts/config --enable  DETECT_HUNG_TASK          \
 	       --set-val DEFAULT_HUNG_TASK_TIMEOUT 20
 # Lock debugging, off by default.  A hard freeze with *no* report at all (no
@@ -226,11 +228,13 @@ scripts/config --enable  NET                  \
 # calling the kernel's kuser cmpxchg helper at 0xffff0fc0.
 #
 # Note: do NOT enable TLS_REG_EMUL.  It looks tempting ("TLS emulation") but it
-# means "emulate the TLS *register* via the undefined-instruction trap" and it
-# skips maintaining the kuser software TLS slot that bionic actually reads.  The
-# port instead clears HWCAP_TLS in arch/arm/mach-ctr/main_ctr.c: that makes
-# switch_tls_v6 maintain the slot at 0xffff0ff0 (see the patch in
-# apply-kernel-port.sh).
+# means "emulate the TLS *register* via the undefined-instruction trap" and
+# selects switch_tls_none.  SMP builds use the stock TPIDRURO path
+# (switch_tls_v6k, HWCAP_TLS advertised for the MPCore part) and do NOT
+# mirror into the shared kuser slot at 0xffff0ff0 - hardware-TLS bionic
+# (ARCH_ARM_HAVE_TLS_REGISTER in BoardConfig.mk) reads the register.  The
+# legacy single-core mirror returns only with CYANO3DS_LEGACY_KUSER_TLS=1
+# (see fix-tls-slot.py / apply-kernel-port.sh).
 # ANDROID_BINDERFS must be OFF: mainline binder only creates the /dev/binder
 # misc device when binderfs is disabled
 # ("if (!IS_ENABLED(CONFIG_ANDROID_BINDERFS) && ...)" in drivers/android/binder.c).
@@ -248,6 +252,22 @@ cp arch/arm/boot/dts/nintendo3ds_ktr.dtb "$OUT/" 2>/dev/null || true
 cp arch/arm/boot/dts/nintendo3ds_ctr.dtb "$OUT/" 2>/dev/null || true
 cp ctr_lcd_fb_stamp 2>/dev/null || true
 
+# Rollback DTBs: copies of the just-built trees with maxcpus=1 restored in
+# /chosen/bootargs, for booting a pre-TLS-rebuild Android image (or a known
+# good single-core baseline) without rebuilding the kernel.  The standard
+# DTBs above carry whatever apply-kernel-port.sh selected (SMP by default).
+if command -v fdtput >/dev/null 2>&1; then
+	for t in ktr ctr; do
+		src="$OUT/nintendo3ds_$t.dtb"
+		dst="$OUT/nintendo3ds_$t-maxcpus1.dtb"
+		[ -f "$src" ] || continue
+		cp "$src" "$dst"
+		fdtput -t s "$dst" /chosen bootargs \
+			"maxcpus=1 fbcon=rotate:1 fbcon=font:VGA8x8 consoleblank=0" \
+			2>/dev/null || rm -f "$dst"
+	done
+fi
+
 echo
 echo "==> artifacts in $OUT"
 ls -l "$OUT"
@@ -258,6 +278,8 @@ grep -c "CONFIG_ANDROID_ASHMEM=y" .config | sed 's/^/  CONFIG_ANDROID_ASHMEM=y :
 grep -c "CONFIG_ANDROID_BINDER_IPC=y" .config | sed 's/^/  CONFIG_ANDROID_BINDER_IPC=y : /'
 grep -c "CONFIG_PM_WAKELOCKS=y" .config | sed 's/^/  CONFIG_PM_WAKELOCKS=y : /'
 grep -c "CONFIG_CTR_LCD_FB=y" .config | sed 's/^/  CONFIG_CTR_LCD_FB=y : /'
+grep -c "CONFIG_NR_CPUS=4" .config | sed 's/^/  CONFIG_NR_CPUS=4 : /'
+grep -c "CONFIG_HOTPLUG_CPU=y" .config | sed 's/^/  CONFIG_HOTPLUG_CPU=y : /'
 grep -c "CONFIG_CTR_EXTRAPAD=y" .config | sed 's/^/  CONFIG_CTR_EXTRAPAD=y : /'
 grep -c "CONFIG_CTR_GYRO=y" .config | sed 's/^/  CONFIG_CTR_GYRO=y : /'
 grep -c "CONFIG_CTR_SND=y" .config | sed 's/^/  CONFIG_CTR_SND=y : /'

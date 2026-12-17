@@ -149,6 +149,31 @@ register — plus, ideally, the SMP memory-barrier rebuild described at the
 end of this section. The L2 cache is a separate experiment, not part of
 enabling SMP. The rest of this section is the analysis behind that summary.
 
+**Status (merged into this tree from the former `all-cores` branch):
+implemented in source, not yet built or hardware-tested** (compilation
+deliberately deferred to a night run).
+`port/scripts/patch-firm-loader-smp-eoi.py` adds the CPU1 SGI EOI to the
+loader (applied by `build-loader.sh` and to the installer FIRM copy);
+`fix-tls-slot.py`/`fix-vectors-rw.py` now *remove* the shared
+`0xffff0ff0` mirror (stock TPIDRURO path; `CYANO3DS_LEGACY_KUSER_TLS=1` +
+`CYANO3DS_LEGACY_SINGLE_CORE=1` restore the single-core pair, and
+`build-kernel.sh` emits `*-maxcpus1.dtb` rollback DTBs); `CONFIG_NR_CPUS=4`
+and `CONFIG_HOTPLUG_CPU=y` moved into the tracked defconfig;
+`fix-smp-ipi-barriers.py` adds the two GIC DSBs; `ctr_cpufreq` no longer
+registers scaling with >1 CPU present (loader clock + performance governor)
+and `ctr_time` stays unregistered (per-CPU counter, jiffies on every core);
+`pm.c` refuses suspend with a secondary still online. Both BoardConfig.mk
+files set `ARCH_ARM_HAVE_TLS_REGISTER := true` and
+`TARGET_CPU_SMP := true`; `port/scripts/scan-kuser-tls.py` checks a built
+tree for leftover `0xffff0ff0` references. The installer already runs
+all-core today: its FIRM loads `installer/nintendo3ds_{ktr,ctr}.dtb`
+(maxcpus stripped by `build-installer.sh`) and inflates its blocked-gzip
+ext4 images in parallel (`blocked-gzip.py` + index, `installer/init.sh`).
+**Night sequence:** build loader → apply kernel port → build kernel →
+rebuild CM7 (and CM6) → `scan-kuser-tls.py` on the result → hardware test
+(`Brought up 2/4 CPUs`, launcher, `CYANO3DS/selftest.txt`, lid cycles) with
+the `maxcpus=1` DTB as rollback if anything wedges.
+
 The hardware really is multi-core: 3dbrew lists the Old 3DS as **2x ARM11
 MPCore + 2x VFPv2 at 268 MHz** and the New 3DS as **4x MPCore/VFPv2, up to
 804 MHz**.  `nintendo3ds_ctr.dts` therefore has `cpu@0`/`cpu@1`,
@@ -508,6 +533,7 @@ zero-rate calibration was not applied.
 - Lid sleep is verified in the 3Beans emulator, not yet on physical
   hardware.
 - The microphone is unreliable (see [README.md](../README.md)).
-- Only one CPU core is brought up (`maxcpus=1`); see *CPU cores and SMP*
-  above.
+- Only one CPU core is brought up in the shipped release (`maxcpus=1`); the
+  current tree removes it pending a rebuild + hardware test.  See
+  *CPU cores and SMP* above.
 - No GPU, no second Android screen — see [SCOPE.md](SCOPE.md).

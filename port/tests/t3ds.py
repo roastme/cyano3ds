@@ -40,14 +40,28 @@ def norm(text):
     return " ".join(text.split())
 
 
-def heredoc(text, name):
-    """Body of the  cat > /bin/NAME <<'TAG' ... TAG  block in an init script."""
+def heredoc(text, name, contains=None):
+    """Body of the  cat > /bin/NAME <<'TAG' ... TAG  block in an init script.
+
+    With ``contains``, return the first matching block whose body contains
+    that text (init scripts may emit the same helper more than once).
+    """
     marker = f"cat > /bin/{name} <<'"
-    i = text.index(marker) + len(marker)
-    tag = text[i:text.index("'", i)]
-    start = text.index("\n", i) + 1
-    end = text.index("\n" + tag + "\n", start)
-    return text[start:end + 1]
+    pos = 0
+    while True:
+        try:
+            i = text.index(marker, pos) + len(marker)
+        except ValueError:
+            if contains is None:
+                raise
+            return None
+        tag = text[i:text.index("'", i)]
+        start = text.index("\n", i) + 1
+        end = text.index("\n" + tag + "\n", start)
+        body = text[start:end + 1]
+        if contains is None or contains in body:
+            return body
+        pos = end + len(tag) + 2
 
 
 def skip(reason):

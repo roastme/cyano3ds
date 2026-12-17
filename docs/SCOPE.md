@@ -22,12 +22,16 @@ For what does work, see the status tables in [README.md](../README.md) and
   single screen, so Android uses the bottom screen and the top screen stays
   the kernel console. Dual-screen apps would need framework work that does
   not exist.
-- **One CPU core for now.** The New 3DS has four ARM11 MPCore cores
-  (ARMv6K, no NEON) at up to 804 MHz and the Old 3DS has two at 268 MHz, but
-  the release kernel passes `maxcpus=1`, so only one core comes up on either
-  model. Two independent bugs block multi-core boot; both are analysed in
-  [CM7.md](CM7.md#cpu-cores-and-smp). Code must be `armeabi` (ARMv5) or
-  `armv6`; `armeabi-v7a` will not run.
+- **SMP is implemented but not yet hardware-verified.** The New 3DS has four
+  ARM11 MPCore cores (ARMv6K, no NEON) at up to 804 MHz and the Old 3DS has
+  two at 268 MHz. The current tree boots all cores by default: both known
+  blockers (the loader SGI EOI and bionic's shared kuser-slot TLS) are fixed
+  here, together with the hardware-TLS CM7/CM6 rebuild flags. The shipped
+  release still passes `maxcpus=1`; the all-core build needs its compile and
+  on-hardware verification before it replaces the release boot args.
+  `CYANO3DS_LEGACY_SINGLE_CORE=1` and the `*-maxcpus1.dtb` DTBs remain the
+  rollback; see [CM7.md](CM7.md#cpu-cores-and-smp). Code must be `armeabi`
+  (ARMv5) or `armv6`; `armeabi-v7a` will not run.
 - **256 MiB RAM** on the New 3DS (128 MiB on the Old 3DS), shared with the
   kernel, framebuffer and DMA buffers.
 - **No full-system suspend.** Closing the lid turns the screens off and
@@ -68,16 +72,23 @@ way. Details: [CM7.md](CM7.md#camera).
 
 ## Android version ceiling
 
-**Gingerbread (API 10) is the last Android release that can work here.**
+**Gingerbread (API 10) is the last Android release that works out of the box.
+Ice Cream Sandwich (API 15) is not part of this tree.**
 
-- Android 4.0 (ICS) and later require an **ARMv7** CPU, a **hardware
-  OpenGL ES 2.0** GPU (HWUI is the default renderer and `copybit` was
-  removed) and **≥340 MB** RAM. The New 3DS is ARMv6K with no GPU driver
-  and 256 MiB.
-- Gingerbread is the last release that still runs on the software GLES 1.x
-  stack and the old `/dev/log` logging ABI.
+The older claim that ICS "requires an ARMv7 CPU, a hardware ES2 GPU and
+≥340 MB" was too strong. The real constraint is narrower:
 
-So the app compatibility ceiling is API 10 (API 8 on the CM6 image).
+- **No GLES2 driver exists** (and PICA200 cannot implement one), so HWUI is
+  built out (`USE_OPENGL_RENDERER` unset) and every window is composed by Skia
+  on `libagl`. ES2 apps cannot run; what is lost is hardware 2D and ES2
+  content, not bootability.
+- **ARMv7 is not required in practice** — 4.0.4 targets `armv5te`/`armv6j`
+  fine; the ARMv6 bionic fork only becomes necessary from 4.1 on.
+- **RAM**: 217 MB is below ICS's flagship assumptions, but GPU-less ARMv6
+  devices of the same class (HTC Wildfire 384 MB, Tattoo 256 MB) shipped
+  4.0.4, so memory alone does not rule out booting it.
+
+So the *stable* app compatibility ceiling is API 10.
 
 ## Not an emulator, not a Horizon app
 

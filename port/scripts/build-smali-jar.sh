@@ -15,7 +15,8 @@ set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 TOOLS="$REPO/tools"
-M2=https://repo1.maven.org/maven2
+. "$REPO/port/pins.sh"
+M2="$MAVEN_CENTRAL_URL"
 
 say() { printf '\n==> %s\n' "$*"; }
 
@@ -23,22 +24,26 @@ say "downloading smali + dependencies from Maven Central"
 SB="$(mktemp -d)"
 cd "$SB"
 
-# smali 2.5.2 and its dependencies (versions pinned to the smali 2.5.2 POM).
+# smali 2.5.2 and its dependencies (versions pinned to the smali 2.5.2 POM),
+# each jar verified against the SHA-256 pinned in port/pins.sh.
 download() {
-	local group_path="$1" artifact="$2" version="$3"
+	local group_path="$1" artifact="$2" version="$3" sha="$4"
 	local url="$M2/$group_path/$artifact/$version/$artifact-$version.jar"
+	local file="$artifact-$version.jar"
 	echo "    $artifact-$version"
-	curl -fsSL -o "$artifact-$version.jar" "$url"
+	curl -fsSL -o "$file.part" "$url"
+	verify_sha256 "$file.part" "$sha" "$file" || { rm -f "$file.part"; return 1; }
+	mv "$file.part" "$file"
 }
 
-download org/smali smali 2.5.2
-download org/antlr antlr 3.5.2
-download org/smali util 2.5.2
-download org/smali dexlib2 2.5.2
-download org/antlr antlr-runtime 3.5.2
-download org/antlr stringtemplate 3.2.1
-download com/google/guava guava 27.0.1-jre
-download com/beust jcommander 1.72
+download org/smali smali 2.5.2 "$SMALI_JAR_SHA256"
+download org/antlr antlr 3.5.2 "$ANTLR_JAR_SHA256"
+download org/smali util 2.5.2 "$UTIL_JAR_SHA256"
+download org/smali dexlib2 2.5.2 "$DEXLIB2_JAR_SHA256"
+download org/antlr antlr-runtime 3.5.2 "$ANTLR_RUNTIME_JAR_SHA256"
+download org/antlr stringtemplate 3.2.1 "$STRINGTEMPLATE_JAR_SHA256"
+download com/google/guava guava 27.0.1-jre "$GUAVA_JAR_SHA256"
+download com/beust jcommander 1.72 "$JCOMMANDER_JAR_SHA256"
 
 say "repackaging into a fat executable jar"
 # Extract all jars into one directory, then re-jar with a Main-Class manifest.
