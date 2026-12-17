@@ -25,11 +25,11 @@ name: Kernel+loader (SMP)
 
 on:
   workflow_dispatch:
-  # push:
-  #   paths: [port/kernel/**, port/scripts/apply-kernel-port.sh,
-  #           port/scripts/build-kernel.sh, port/scripts/build-loader.sh,
-  #           port/scripts/*smp*.py, port/scripts/fix-tls-slot.py,
-  #           port/scripts/fix-vectors-rw.py, port/pins.sh]
+  push:
+    paths: [port/kernel/**, port/scripts/apply-kernel-port.sh,
+            port/scripts/build-kernel.sh, port/scripts/build-loader.sh,
+            port/scripts/*smp*.py, port/scripts/fix-tls-slot.py,
+            port/scripts/fix-vectors-rw.py, port/pins.sh, .github/workflows/kernel.yml]
 
 permissions:
   contents: read
