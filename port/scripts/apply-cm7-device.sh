@@ -60,7 +60,8 @@ else:
     print("    common.mk: already patched")
 PY
 
-say "3/4  libhardware_legacy Wi-Fi HAL (built-in ath6kl)"
+say "3/4  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid)"
+# --- Wi-Fi HAL -------------------------------------------------------------
 # The 3DS driver is built into zImage, so the stock HAL's insmod() always fails
 # and WifiService reports "Failed to load Wi-Fi driver" (Settings -> "Error").
 python3 "$REPO/port/scripts/fix-cm7-wifi.py" "$CM7_DIR"
@@ -70,11 +71,38 @@ python3 "$REPO/port/scripts/fix-cm7-wifi.py" "$CM7_DIR"
 # WifiStateTracker power-cycle Wi-Fi in an on/off loop).
 python3 "$REPO/port/scripts/fix-cm7-wpa-wext.py" "$CM7_DIR"
 
+# --- IME -------------------------------------------------------------------
+# The bottom screen is always landscape, so Gingerbread's InputMethodService
+# would run every text field in fullscreen "extract" mode; its extraction
+# fails on this port and the extract editor eats the keystrokes (that is why
+# typing a Wi-Fi password did nothing).  Always use the inline keyboard.  An
+# already-built image is patched by fix-cm7-ime-fullscreen.py (baksmali/smali
+# on framework.jar); this is the source counterpart, so a full droidcore keeps
+# the fix.
+python3 "$REPO/port/scripts/fix-cm7-ime.py" "$CM7_DIR"
+
+# --- installd --------------------------------------------------------------
 # installd's dexopt child must keep root: a non-root dexopt SIGSEGVs on this
 # port (status 0x000b), so installing an APK from inside Android failed even
 # though the boot init's root pre-dexopt worked.  An already-built image is
 # patched by fix-installd.sh (see mksd.sh); this is the source counterpart.
 python3 "$REPO/port/scripts/fix-cm7-installd-dexopt-root.py" "$CM7_DIR"
+
+# --- ThrottleService -------------------------------------------------------
+# getSubscriberId() in DataRecorder throws SecurityException while the phone
+# process is starting after a system_server restart, crash-looping
+# system_server in its own init.  An already-built image is patched by
+# fix-throttle-services.py (baksmali/smali on services.jar); this is the
+# source counterpart, so a full rebuild keeps the fix.
+python3 "$REPO/port/scripts/fix-cm7-throttle.py" "$CM7_DIR"
+
+# --- ThemeManager gid ------------------------------------------------------
+# platform.xml maps ACCESS_DRM_THEME to the nonexistent AID group
+# "theme_manager"; getGidForName() returns -1 and every thememanager
+# zygote child aborts in setgroups() (deadd00d) -- on every APK install.
+# An already-built image is patched by fix-platform-xml-gid.py; this is
+# the source counterpart.
+python3 "$REPO/port/scripts/fix-cm7-theme-manager-gid.py" "$CM7_DIR"
 
 say "4/4  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"

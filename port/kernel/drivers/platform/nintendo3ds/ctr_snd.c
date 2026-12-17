@@ -516,6 +516,7 @@ struct ctr_snd {
 	ktime_t pr_t0;
 	u32 pr_words, pr_lo_dead, pr_hi_dead, pr_same;
 	u32 pr_ones[32], pr_nsign[32], pr_eq[32];
+	u32 pr_overruns;		/* cap_overruns when the window began */
 	bool pr_done;
 };
 
@@ -1189,6 +1190,7 @@ static void mic_probe_reset(struct ctr_snd *snd)
 	snd->pr_lo_dead = 0;
 	snd->pr_hi_dead = 0;
 	snd->pr_same = 0;
+	snd->pr_overruns = snd->cap_overruns;
 	memset(snd->pr_ones, 0, sizeof(snd->pr_ones));
 	memset(snd->pr_nsign, 0, sizeof(snd->pr_nsign));
 	memset(snd->pr_eq, 0, sizeof(snd->pr_eq));
@@ -1286,6 +1288,18 @@ static bool mic_probe_decide(struct ctr_snd *snd, u32 out_rate)
 	int shift = 0, t, k;
 	u32 meas, rate;
 	bool restart = false;
+
+	/*
+	 * N3DS_MIC_PROBE_CLEAN: a FIFO overrun during the window truncates the
+	 * word stream, so wps under-measures the real rate.  The old path then
+	 * "fixed" it by switching to the fastest divider, after which the live
+	 * layout no longer matched and the recording went quiet.  Throw the
+	 * window away instead and let the next one decide.
+	 */
+	if (snd->pr_overruns != snd->cap_overruns) {
+		mic_probe_reset(snd);
+		return false;
+	}
 
 	snd->pr_done = true;
 

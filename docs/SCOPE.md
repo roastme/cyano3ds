@@ -17,15 +17,19 @@ so they are not mistaken for bugs.
 - **No full-system suspend.** Closing the lid turns the screens off and idles
   the CPU, but the whole-system sleep (`ctr_deep_sleep=1`) does not wake up,
   so it is off by default.
-- **CPU.** The New 3DS runs at 804 MHz (ARM11 MPCore, ARMv6K, no NEON). Code
-  must be `armeabi` (ARMv5) or `armv6`; `armeabi-v7a` will not run.
+- **CPU.** Four ARM11 MPCore cores (ARMv6K, no NEON) at 804 MHz on the New
+  3DS; the Old 3DS has two at 268 MHz. The released kernel brings up **one**
+  core on both models (`maxcpus=1`); see [CM7.md](CM7.md#cpu-cores-and-smp)
+  for the two independent problems that blocks and what enabling SMP takes.
+  Code must be `armeabi` (ARMv5) or `armv6`; `armeabi-v7a` will not run.
 - **RAM.** 256 MiB shared with the kernel, framebuffer and DMA buffers.
 
 ## Supported console
 
 CyanogenMod 7.2 runs on the **New Nintendo 3DS / New 3DS XL / New 2DS XL**
-(`nintendo3ds_ktr.dtb`). The Old 3DS and 2DS (128 MB, one core at 268 MHz)
-only have the experimental CyanogenMod 6 build; see [CM6.md](CM6.md).
+(`nintendo3ds_ktr.dtb`). The Old 3DS and 2DS (128 MB, two ARM11 cores at
+268 MHz, one online) only have the experimental CyanogenMod 6 build; see
+[CM6.md](CM6.md).
 
 ## Wireless
 

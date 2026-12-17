@@ -145,6 +145,36 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 			echo "             inside Android will fail (dexopt SIGSEGV)." >&2
 		}
 	fi
+	# CM7-only image fixes: ThrottleService + ThemeManager gid.
+	if [ "$ANDROID_FLAVOR" = cm7 ] && [ -f "$IMG_DIR/system.img" ]; then
+		# ThrottleService: getSubscriberId() must not kill system_server after
+		# a restart (SecurityException while the phone process is starting).
+		# Source builds get fix-cm7-throttle.py via apply-cm7-device.sh; this
+		# patches an image built before that.  Not fatal, same reasoning as
+		# installd above (a watchdog-killed system_server would crash-loop).
+		python3 "$REPO/port/scripts/fix-throttle-services.py" "$IMG_DIR/system.img" || {
+			echo "    WARNING: could not patch services.jar ThrottleService;" >&2
+			echo "             a watchdog-killed system_server may crash-loop." >&2
+		}
+		# ThemeManager gid: platform.xml's ACCESS_DRM_THEME group must be the
+		# numeric 1300, not the nonexistent "theme_manager" (gid -1 made every
+		# thememanager zygote child abort in setgroups()).  Source builds get
+		# fix-cm7-theme-manager-gid.py; this patches an image built before it.
+		python3 "$REPO/port/scripts/fix-platform-xml-gid.py" "$IMG_DIR/system.img" || {
+			echo "    WARNING: could not patch platform.xml theme gid;" >&2
+			echo "             thememanager will abort on every APK install." >&2
+		}
+	fi
+	# CM6 landscape keyboard: Froyo's InputMethodService refuses the implicit
+	# keyboard request in fullscreen landscape, so no IME opens in Terminal,
+	# Contacts or any other text field.  Patches framework.jar in place
+	# (idempotent).
+	if [ "$ANDROID_FLAVOR" = cm6 ] && [ -f "$IMG_DIR/system.img" ]; then
+		python3 "$REPO/port/scripts/fix-cm6-ime-fullscreen.py" "$IMG_DIR/system.img" || {
+			echo "    WARNING: could not patch CM6 framework.jar IME fullscreen;" >&2
+			echo "             the soft keyboard will not open in landscape." >&2
+		}
+	fi
 	for img in system data; do
 		src="$IMG_DIR/$img.img"
 		if [ -f "$src" ]; then

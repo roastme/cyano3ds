@@ -502,9 +502,11 @@ say "  FAT:  $SDDEV (first, still visible to the 3DS)"
 say "  ext4: $PART2 -> /system and /data (${EXT4_MIB} MiB)"
 say "  next boot: Cyano3DS.firm (not Cyano3DS-Install.firm)"
 
-# Give the user time to read the result before the screen goes dark.
-say "powering off in 15 s"
-for i in 15 14 13 12 11 10 9 8 7 6 5 4 3 2 1; do
+# Give the user a moment to read the result before the screen goes dark.
+# Three seconds is deliberate: the card is already written and synced, and a
+# long countdown just keeps the console on after "install complete".
+say "powering off in 3 s"
+for i in 3 2 1; do
 	/bin/install-progress countdown "$i"
 	sleep 1
 done

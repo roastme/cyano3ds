@@ -326,8 +326,8 @@ backlight class devices, `max_brightness` 255 (what CM7's
 `LightsService.setBrightness` sends):
 
 ```text
-/sys/class/backlight/ctr-bottom/brightness     Android screen
-/sys/class/backlight/ctr-top/brightness        top/console screen (sysfs only)
+/sys/class/backlight/ctr-bottom/brightness     Android (bottom) screen
+/sys/class/backlight/ctr-top/brightness        top/console screen
 /sys/class/backlight/ctr-*/max_brightness      255
 ```
 
@@ -354,12 +354,14 @@ CYANO3DS/brightness       0..255   both panels
 CYANO3DS/brightness_top   0..255   top panel only, wins over the line above
 ```
 
-Only the bottom panel is reachable from Android: the lights HAL
-(`port/userland/device/nintendo3ds/lights/`) forwards
-`LIGHT_ID_BACKLIGHT` to `/sys/class/backlight/ctr-bottom/brightness`; the other
-light ids are no-ops (the 3DS has no keyboard/button/notification LEDs).
-The top screen stays a sysfs knob, so a brightness policy meant for Android
-can never blank the kernel console.
+The lights HAL (`port/userland/device/nintendo3ds/lights/`) forwards
+`LIGHT_ID_BACKLIGHT` to **both** `/sys/class/backlight/ctr-bottom/brightness`
+and `/sys/class/backlight/ctr-top/brightness`, so the Settings brightness
+slider dims the top console and the bottom Android screen together (the init
+opens both class files to system_server).  The other light ids are no-ops
+(the 3DS has no keyboard/button/notification LEDs).  The card flags above are
+still applied before Android starts, then Android's stored brightness sets
+both panels.
 
 Building and installing the HAL without a full CM7 build:
 
@@ -374,13 +376,35 @@ e2fsck -fn system.work.img
 A full build picks it up through `PRODUCT_PACKAGES += lights.nintendo3ds`
 (`device_nintendo3ds.mk`), exactly like the sensors HAL.
 
-Hardware test: boot, Settings > Display > Brightness, move the slider; the
-bottom panel must get brighter/darker and
-`/sys/class/backlight/ctr-bottom/brightness` must read the chosen value.  For
-the top panel: `echo 64 > /sys/class/backlight/ctr-top/brightness` from a root
-shell (or the card flag) and look at the top screen.
+Hardware test: boot, Settings > Display > Brightness, move the slider; both
+the top and bottom panels must get brighter/darker together and both
+`/sys/class/backlight/ctr-bottom/brightness` and
+`/sys/class/backlight/ctr-top/brightness` must read the chosen value.  The
+top panel can still be changed alone with `echo 64 >
+/sys/class/backlight/ctr-top/brightness` from a root shell (or the card flag
+before Android starts).
 
 ### 7.1 Automatic brightness: a time-of-day policy, not a light-sensor loop
+
+**Off in the released builds.**  The feature works, but its five
+steps were worse than the manual slider, so `framework-res.apk` now ships
+`config_automatic_brightness_available=false`: CM7 does not register the
+HAL's light device, Settings shows no checkbox, and the initramfs no longer
+seeds `light_decrease`.  The HAL and its `CYANO3DS/auto_brightness` flag are
+still there for experiments; the rest of this section describes what they do
+and how to turn it back on.
+
+To re-enable without a source rebuild:
+
+```bash
+debugfs -R "dump /framework/framework-res.apk fr.apk" system.img
+python3 port/scripts/patch-framework-res.py fr.apk fr-auto.apk   # sets the bool + arrays
+# sign if the image's platform key is available, then put it back with fuse2fs
+```
+
+`patch-framework-res.py --disable` is the inverse.  A source build follows
+`config.xml` in the resource overlay, where the same bool is `false` and the
+arrays are kept.
 
 **There is no ambient-light sensor this kernel can read.**  The working
 assumption in the task brief was right, with one nuance that matters for
@@ -413,9 +437,9 @@ How it fits together:
 |---|---|
 | guest clock | `time()` + `persist.sys.timezone` (falling back to UTC); the kernel gets the clock from the MCU RTC driver |
 | `sensors.nintendo3ds.so` | virtual light sensor: smooth night/day curve, quantized to 5 zones with a 10% deadband, one event every 5 s |
-| `framework-res.apk` | `config_automatic_brightness_available=true` and the zone/level arrays below |
+| `framework-res.apk` | `config_automatic_brightness_available` (`false` in the releases; `true` + the zone/level arrays re-enables it) |
 | `PowerManagerService` | picks the zone, applies CM7's own decreasing hysteresis and animates the backlight |
-| `lights.nintendo3ds.so` + `ctr_backlight` | writes the resulting level to `/sys/class/backlight/ctr-bottom/brightness` |
+| `lights.nintendo3ds.so` + `ctr_backlight` | writes the resulting level to `/sys/class/backlight/ctr-{bottom,top}/brightness` |
 
 Defaults (all times local to the guest clock):
 
@@ -431,9 +455,10 @@ backlight values `32 56 90 150 230`.  The HAL reports a value in the middle of
 each zone (`2 22 100 450 1500`) and only steps when the continuous curve
 crosses a boundary by 10%, so the panel cannot flap at dusk.  CM7's
 `LIGHT_DECREASE` setting (default 0, i.e. "only go up until the screen turns
-off") would defeat a curve that goes down in the evening; the initramfs seeds
-it to 1 **once** with `INSERT OR IGNORE`, and CMParts' own backlight screen
-remains authoritative afterwards.
+off") would defeat a curve that goes down in the evening; a build that turns
+the feature back on should seed it to 1 **once** with `INSERT OR IGNORE`, as
+the initramfs used to do.  CMParts' own backlight screen remains
+authoritative once the user touches it.
 
 Manual mode is untouched: the slider writes `LIGHT_ID_BACKLIGHT` exactly as
 before.  Switching from automatic to manual writes the slider's current value
@@ -510,10 +535,11 @@ needed (`ctr_backlight` already exists).
 
 #### Hardware test
 
-1. Boot with `CYANO3DS/auto_brightness` absent.  Settings > Display >
-   Brightness must show **Automatic brightness** now.  The panel is at the
-   stored manual level until the box is ticked (the feature does not change
-   the default; the checkbox is the opt-in).
+1. Boot a released card.  Settings > Display > Brightness must show **only the
+   slider** — no "Automatic brightness" checkbox (the HAL's light device is
+   not registered by `PowerManagerService`).  A card with
+   `config_automatic_brightness_available=true` (see the top of this section)
+   shows it again and the steps below apply.
 2. Tick it; at a night clock the panel must step to 32, and at 13:00 to 230
    (via 56/90/150).  `logcat -s Sensors3DS Lights3DS` (or
    `CYANO3DS/android-log.txt`) must show

@@ -5,7 +5,13 @@
 # The release images are built as ext4 files and then shipped as they are, so
 # a HAL that only exists in the source tree never reaches a freshly installed
 # card.  This writes the standalone-built libraries and
-# /system/etc/media_profiles.xml straight into the ext4 image (debugfs).
+# /etc/media_profiles.xml straight into the ext4 image (debugfs).
+#
+# NOTE: MediaProfiles opens the absolute path /etc/media_profiles.xml, and on
+# this port "/" is the initramfs (the image is bind-mounted at /system), so
+# mkinitramfs.sh installs the same file into the initramfs' /etc.  The copy
+# written here is what a chrooted or system-as-root build reads; keep them in
+# step by editing port/userland/device/nintendo3ds/media_profiles.xml only.
 #
 # Usage:
 #   FLAVOR=cm7 bash port/scripts/install-system-hals.sh out/android/system.img
@@ -27,12 +33,14 @@ IMG="${1:-}"
 case "$FLAVOR" in
 	cm7)
 		HAL_DIR="${HAL_DIR:-$REPO/out/camera-hal}"
+		PERM_DIR="$REPO/port/userland/device/nintendo3ds"
 		FILES=(
 			"$HAL_DIR/libcameraservice.so /lib/libcameraservice.so 0100644"
 		)
 		;;
 	cm6)
 		HAL_DIR="${HAL_DIR:-$REPO/out/cm6-hals}"
+		PERM_DIR="$REPO/port/userland/device-cm6/ctr"
 		FILES=(
 			"$HAL_DIR/lights.ctr.so /lib/hw/lights.ctr.so 0100644"
 			"$HAL_DIR/sensors.ctr.so /lib/hw/sensors.ctr.so 0100644"
@@ -44,6 +52,18 @@ esac
 
 MEDIA="$REPO/port/userland/device/nintendo3ds/media_profiles.xml"
 FILES+=("$MEDIA /etc/media_profiles.xml 0100644")
+
+# The accelerometer/gyroscope feature files are what PackageManager (and so
+# Market, the launcher's sensor widgets and most games) uses to decide whether
+# the device *has* those sensors: without them the HAL loads and the data
+# reaches sensor apps, but android.hardware.sensor.accelerometer/gyroscope is
+# false and the apps hide the feature.  A source build copies them through
+# PRODUCT_COPY_FILES; the prebuilt release images this script fixes up were
+# packed before that, and the boot selftest catches it with
+# "FAIL feature file android.hardware.sensor.*.xml".
+for f in accelerometer gyroscope; do
+	FILES+=("$PERM_DIR/android.hardware.sensor.$f.xml /etc/permissions/android.hardware.sensor.$f.xml 0100644")
+done
 
 for f in "${FILES[@]}"; do
 	set -- $f

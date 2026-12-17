@@ -208,6 +208,15 @@ The supplicant and `dhcpcd` configs ship with the device tree
   width and SDIO poll on resume).  Cutting its power makes the SDIO reset time
   out (`AR6002 SDHC request timeout`, `Failed to reset target`), and every
   later scan fails with `Wmi not ready`.
+* **Scans while associated are skipped.**  The firmware leaves the AP's
+  channel to walk a scan list; with CM7 the framework asks for a scan in the
+  same second the 4-way handshake completes, and the target tears the link
+  down (`NWM disconnect reason=3`) about 2 s after the keys.  The WEXT
+  `SIOCSIWSCAN` handler returns success without touching the radio while
+  `arConnected`, so the firmware's BSS table (what `SIOCGIWSCAN` serves)
+  keeps the AP and DHCP completes.  `ar6014_scan_connected=1` on the kernel
+  command line (or in `/sys/module/*/parameters/`) restores the old
+  scan-anywhere behaviour for an A/B run.
 * **Scan results** are reported with `GFP_ATOMIC`, because they are delivered
   under the node-table lock.
 

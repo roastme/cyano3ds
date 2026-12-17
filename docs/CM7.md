@@ -128,6 +128,95 @@ The kernel is the base port plus the CM7-relevant fixes:
   ITG-1010 on I2C bus 2, both exposed as IIO devices and polled by the
   `sensors.nintendo3ds` HAL.
 
+## CPU cores and SMP
+
+The hardware really is multi-core: 3dbrew lists the Old 3DS as **2x ARM11
+MPCore + 2x VFPv2 at 268 MHz** and the New 3DS as **4x MPCore/VFPv2, up to
+804 MHz**.  `nintendo3ds_ctr.dts` therefore has `cpu@0`/`cpu@1`,
+`nintendo3ds_ktr.dts` has `cpu@0..3`, both with
+`enable-method = "nintendo,3ds-smp"`; the built config has `CONFIG_SMP=y`,
+`CONFIG_NR_CPUS=4` and `CONFIG_HOTPLUG_CPU=y`.  `platsmp.c` releases a
+secondary core by writing `ctr_secondary_startup` to `0x1FFFFFF0 + n*4`,
+which is `SYNC_ADDR` in `firm_linux_loader`, so the loader's `smp_boot` loop
+and the kernel agree; `firm_linux_loader`'s `enable_cores23()` powers cores
+2/3 on a New 3DS, and `upclock()` leaves the SoC at 804 MHz with the TWD
+clock scaled by the `nintendo,3ds-cpuclk` provider.
+
+The release still passes `maxcpus=1` in `chosen/bootargs` of **both** DTS
+files.  Removing that word is all the kernel needs to bring the other cores
+up, but two independent bugs made it unsafe, and Octoblimp's Android3DS port
+fixes both:
+
+1. **CPU1 never EOIs its boot-ROM SGI.**  CPU1 is released through the boot
+   ROM stub (`start.S` writes `smp_start` to `0x1FFFFFDC` and sends SGI 1);
+   cores 2/3 go through the loader's own `core23_entry()`, which acks and
+   EOIs its SGI first.  CPU1 enters Linux with SGI 1 still active, so its
+   GIC running priority masks every later IPI.  The ARM11 MPCore has no TLB
+   broadcast (`tlb_ops_need_broadcast()` is true — MMFR3[15:12] == 0), so
+   every user TLB flush is a synchronous cross-CPU IPI round trip: one deaf
+   core wedges the others in `flush_tlb_page()`, and the console repeats
+   `wp_page_reuse`, `flush_tlb_page` and `rcu_gp_kthread` backtraces forever.
+   That is a kernel/IPI failure, not a bionic one, and it is what the
+   original `maxcpus=1` note was protecting against.  Fix (Octoblimp,
+   `patches/firm_linux_loader.diff`): in `smp_start`, after
+   `ands r0, r0, #3`, when `r0 == 1` write 1 to `0x17E00110` (GICC_EOIR) and
+   `mcr p15, 0, r3, c7, c10, 4` (DSB) before falling into `smp_boot`.
+2. **API-10 bionic reads the kuser software TLS slot.**  `libc.so` was built
+   for the single-core ARMv5 goldfish target: `pthread_getspecific`,
+   `__errno` and `__libc_preinit` load the thread pointer from the one global
+   word at `0xffff0ff0`, so a context switch on another core overwrites it
+   (seen on hardware as `init` dying at `pc 0x13028`, `r0=8`).  The kernel
+   side is already right: `switch_tls_v6k` programs TPIDRURO and mirrors it,
+   and `trap_init()` rewrites the `__kuser_get_tls` helper at `0xffff0fe0`
+   to `mrc p15, 0, r0, c13, c0, 3` because ARMv6 advertises `HWCAP_TLS`.
+   Only the library's inline copy is stale.  Build `libc.so`, `linker` and
+   `libdl.so` with `HAVE_ARM_TLS_REGISTER`: add
+   `ARCH_ARM_HAVE_TLS_REGISTER := true` to
+   `device/nintendo/nintendo3ds/BoardConfig.mk` (the variable is read by
+   `bionic/libc/Android.mk` and `bionic/linker/Android.mk`; the armv6-vfp
+   combo file does not set it, and `BoardConfig.mk` is read before
+   `combo/select.mk`, so a device-local line is enough).  Octoblimp passes
+   `-DHAVE_ARM_TLS_REGISTER` to the same three libraries by hand
+   (`scripts/build_{bionic_libc,linker,libdl}.sh`) and proves the register
+   survives a syscall in `scripts/test_tls.sh`.  The alternative, patching
+   the three slot reads in the shipped `libc.so`, avoids a rebuild but has to
+   synthesize an ARM-mode `mrc` for the two Thumb functions.
+   Nothing else in `/system/lib` contains the slot's address: `linker` only
+   calls the (kernel-patched) helper, and `libm`, `libdvm` and `libstdc++`
+   have no TLS access of their own.
+
+One more CM7-specific gap: `TARGET_CPU_SMP` is not set in
+`BoardConfig.mk`, so the build defines `ANDROID_SMP=0` for `libcutils` and
+`libdvm` and passes `--uniprocessor` to dexpreopt.  The atomics themselves
+are still LDREX/STREX, but `android_memory_barrier()` is then only a compiler
+barrier, and the odex quickening skips the `_VOLATILE` opcodes for field
+access (Dalvik's `gDvm.dexOptForSmp`).  On one core that is what every
+upstream build does; on SMP it is a memory-ordering risk (Octoblimp's Eclair
+tree had to replace its UP-only atomics for the same reason).  Closing it is
+a userspace rebuild: `TARGET_CPU_SMP := true` in `BoardConfig.mk`, rebuild
+`libcutils`/`libdvm` and re-odex (or a full `droidcore`, which regenerates
+everything consistently).  Not required for the cores to come up, but it
+belongs in the same change if the goal is a stable SMP card.
+
+Octoblimp also hardens the IPI path itself (`patches/linux.diff`): a `dsb()`
+after the GIC distributor's SGI write and after each secondary's CPU-interface
+init, a re-kick every millisecond in `smp_send_stop()`, and a
+progress-recovery path in `kernel/smp.c` for `smp_call_function_many()`.  The
+two barriers are cheap insurance and belong with the loader fix; the recovery
+path is only needed if a core still drops an IPI.
+
+Deliberately different from Octoblimp's build: `CONFIG_CACHE_L2X0` is **off**
+here.  Their New 3DS tree enables the PL310 (DT node `arm,pl310-cache` at
+`0x17E10000`, `.l2c_aux_val = 0`, `.l2c_aux_mask = ~0UL` in `main_ctr.c`)
+because `enable_fcram_l2()` only powers the block, it does not run the
+cache's own invalidate+enable sequence.  Our kernel leaves it unmanaged, so
+SMP coherency stays SCU-only.  Treat L2 as a separate performance experiment
+with its own A/B boot, not as part of enabling the cores.
+
+3Beans cannot validate any of this (one core, no gyro model, no ARM9 timer).
+The check is on the console: `smp: Brought up 4 CPUs` on a New 3DS (2 on an
+Old 3DS), a normal boot to the launcher, then `CYANO3DS/selftest.txt`.
+
 ## Graphics
 
 CM7 composites in software. `ctr_lcd_fb` presents a normal double-buffered
@@ -164,6 +253,20 @@ CM7's headers and libraries.  `build-cm7-source.sh` runs it and
 `android/system.img` — and therefore a freshly installed card — carries the
 real HAL, `media_profiles.xml` (without it `CamcorderProfile` is null and
 video mode force-closes) and no longer needs a card file.
+
+`media_profiles.xml` is installed twice on purpose: `install-system-hals.sh`
+puts it at `/etc/media_profiles.xml` in the image, and `mkinitramfs.sh` puts
+the same file at `/etc/media_profiles.xml` in the **initramfs**.  CM7's
+`MediaProfiles::getInstance()` opens the absolute path `/etc/media_profiles.xml`,
+and on this port `/` is the initramfs root (the image is only bind-mounted at
+`/system`), so the image copy is never the one that is read.  Without the
+initramfs copy the guest logs `MediaProfiles: could not find media config xml
+file` at boot, every quality (including `hd`, which `isHDCapable()` probes)
+throws, and video mode dies with
+`FATAL EXCEPTION: Error retrieving camcorder profile params`.  Both copies
+carry one `CamcorderProfiles` element per camera id (0 back, 1 front) for the
+same reason: a missing id makes `CamcorderProfile.get()` throw for that
+camera.
 
 `CYANO3DS/libcameraservice.so` still overrides `/system/lib` at boot (the boot
 stage copies card `.so` files over it), which is useful for testing a new HAL
@@ -203,6 +306,20 @@ helper (`com.cyano3ds.PortHelper`, built as `/bin/porthelper.jar` by
 `mkinitramfs.sh`) holds a `SCREEN_BRIGHT_WAKE_LOCK` and
 refreshes user activity, which keeps the screen on. A card file
 `CYANO3DS/nohelper` disables it.
+
+**The keyboard is always inline.** Gingerbread's
+`InputMethodService.onEvaluateFullscreenMode()` answers `true` whenever the
+screen is landscape and the field did not set `IME_FLAG_NO_FULLSCREEN`. The
+bottom screen is always landscape, so every such field got the fullscreen
+"extract" editor, whose `startExtractingText()` fails on this port
+(`mExtractedText = null`) and which then swallowed every keystroke: the
+keyboard appeared, typing into the Wi-Fi password field did nothing, and
+pasting worked. `onEvaluateFullscreenMode()` now always returns `false`.
+`port/scripts/fix-cm7-ime.py` patches the framework source and is run by
+`apply-cm7-device.sh`, so a full `droidcore` keeps it;
+`port/scripts/fix-cm7-ime-fullscreen.py` flips the same return in an
+already-built image's `framework.jar` with baksmali/smali (only
+`classes.dex` is replaced; the jar is unsigned).
 
 ## Motion sensors
 
@@ -303,11 +420,15 @@ logs `accel <x> <y> <z> -> <pose>` whenever the pose changes, so every
 against the reading that caused it - `Setting rotation to 2` while the log says
 `flat, screen up` would mean the map is wrong again.
 
-Install the two feature files
-(`android.hardware.sensor.accelerometer.xml`, `...gyroscope.xml`) from the
-device product so PackageManager and apps see the hardware. There is no
-magnetometer, calibration data or `rotation vector` sensor; games that need
-those still see only the raw accelerometer/gyroscope streams.
+The sensors also need their two feature files
+(`android.hardware.sensor.accelerometer.xml`, `...gyroscope.xml`) in
+`/system/etc/permissions`, or PackageManager reports the hardware as absent
+even though the HAL streams are there: a source build copies them from
+`device/nintendo/nintendo3ds/` through `device_nintendo3ds.mk`, and
+`install-system-hals.sh` writes them into a prebuilt `system.img`.
+`CYANO3DS/selftest.txt` checks both files. There is no magnetometer,
+calibration data or `rotation vector` sensor; games that need those still see
+only the raw accelerometer/gyroscope streams.
 
 `make droidcore` puts the HAL in the build tree as
 `system/lib/hw/sensors.nintendo3ds.so`. When the tree's `out/` is not available

@@ -9,8 +9,11 @@
  * ctr_backlight.c, which exposes each panel's LCD-block PWM as a standard
  * backlight class device (max_brightness 255):
  *
- *   /sys/class/backlight/ctr-bottom/brightness   Android screen
- *   /sys/class/backlight/ctr-top/brightness      kernel console (sysfs only)
+ *   /sys/class/backlight/ctr-bottom/brightness   Android (bottom) screen
+ *   /sys/class/backlight/ctr-top/brightness      top (kernel console) screen
+ *
+ * Both panels are written with the same level so the two screens stay at the
+ * same brightness, like the firmware/Luma setting did before Android ran.
  *
  * LightsService packs the level into all three colour channels (all equal),
  * so the usual weighted average, the formula from lights.h, gives the level
@@ -40,13 +43,19 @@
 #include <string.h>
 #include <unistd.h>
 
-/* The Android (bottom) panel; the top one is only driven from sysfs. */
-static const char *const LCD_FILE =
-	"/sys/class/backlight/ctr-bottom/brightness";
+/*
+ * Both LCD panels.  The top screen is the kernel console, but it is still a
+ * panel of the same console: the Settings brightness slider must drive it
+ * together with the bottom screen instead of leaving it at Luma's boot value.
+ */
+static const char *const LCD_FILES[] = {
+	"/sys/class/backlight/ctr-bottom/brightness",
+	"/sys/class/backlight/ctr-top/brightness",
+};
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_last_brightness = -1;
-static int g_warned;
+static int g_warned[2];
 
 /* lights.h's recommended way to turn an ARGB colour into one brightness. */
 static int rgb_to_brightness(struct light_state_t const *state)
@@ -58,7 +67,7 @@ static int rgb_to_brightness(struct light_state_t const *state)
 		(29 * (color & 0x00ff))) >> 8;
 }
 
-static int write_int(const char *path, int value)
+static int write_int(const char *path, int value, int *warned)
 {
 	char buffer[16];
 	int fd, bytes, amt, saved;
@@ -66,9 +75,9 @@ static int write_int(const char *path, int value)
 	fd = open(path, O_WRONLY);
 	if (fd < 0) {
 		saved = errno;
-		if (!g_warned) {
+		if (!*warned) {
 			LOGE("cannot open %s: %s", path, strerror(saved));
-			g_warned = 1;
+			*warned = 1;
 		}
 		return -saved;
 	}
@@ -88,7 +97,8 @@ static int set_light_backlight(struct light_device_t *dev,
 			       struct light_state_t const *state)
 {
 	int brightness = rgb_to_brightness(state);
-	int ret;
+	int ret = 0, r;
+	size_t i;
 
 	if (brightness < 0)
 		brightness = 0;
@@ -96,9 +106,13 @@ static int set_light_backlight(struct light_device_t *dev,
 		brightness = 255;
 
 	pthread_mutex_lock(&g_lock);
-	ret = write_int(LCD_FILE, brightness);
+	for (i = 0; i < sizeof(LCD_FILES) / sizeof(LCD_FILES[0]); i++) {
+		r = write_int(LCD_FILES[i], brightness, &g_warned[i]);
+		if (r)
+			ret = r;
+	}
 	if (!ret && brightness != g_last_brightness) {
-		LOGI("backlight %d", brightness);
+		LOGI("backlight %d (both panels)", brightness);
 		g_last_brightness = brightness;
 	}
 	pthread_mutex_unlock(&g_lock);

@@ -285,16 +285,23 @@ for name in ("nintendo3ds_ctr.dts", "nintendo3ds_ktr.dts"):
     # confusing/duplicated console output ("tty %d not allocated" style
     # warnings) during bring-up.
     #
-    # maxcpus=1: Android's bionic (API 10) was built for the single-core ARMv5
-    # "goldfish" target and reads its thread pointer from the kuser software
-    # TLS slot at 0xffff0ff0.  That is ONE fixed physical address shared by
-    # every CPU, so on this 4-core ARM11 any other core's context switch (to
-    # idle or a kernel thread, whose TLS value is 0) overwrites it while a
-    # user thread is running, and the next TLS access takes a data abort
-    # (seen on hardware as init dying at pc 0x13028 with r0=8).  Running a
-    # single CPU makes the slot unambiguous again; the 3DS's extra cores can
-    # come back once the userspace is rebuilt to use the hardware TLS
-    # register (TPIDRURO) instead of the legacy slot.
+    # maxcpus=1: two separate bugs block SMP, and both are solved in the code
+    # Octoblimp's Android3DS port ships (see docs/CM7.md, "CPU cores and
+    # SMP").  (1) CPU1 is released through the boot ROM's SGI stub and never
+    # EOIs that SGI, so its GIC running priority masks every later IPI; since
+    # the ARM11 MPCore has no TLB broadcast, every user TLB flush is a
+    # synchronous cross-CPU IPI and the boot wedges in flush_tlb_page() -- fix
+    # in firm_linux_loader's start.S.  (2) Android's bionic (API 10) was built
+    # for the single-core ARMv5 "goldfish" target and reads its thread pointer
+    # from the kuser software TLS slot at 0xffff0ff0.  That is ONE fixed
+    # physical address shared by every CPU, so on this 4-core ARM11 any other
+    # core's context switch (to idle or a kernel thread, whose TLS value is 0)
+    # overwrites it while a user thread is running, and the next TLS access
+    # takes a data abort (seen on hardware as init dying at pc 0x13028 with
+    # r0=8).  Running a single CPU makes the slot unambiguous again; the extra
+    # cores can come back once the userspace uses TPIDRURO
+    # (ARCH_ARM_HAVE_TLS_REGISTER := true in BoardConfig.mk, or a patched
+    # libc.so).  Do not drop this word without both fixes in hand.
     # No ctr_lcd_fb.debug=1 (the top-screen liveness marker + the softirq
     # stall watchdog that dumps stacks via the slow ARM9 capture path): it
     # fires on busy native games and can stall the UI.  The older command
@@ -816,5 +823,100 @@ say "10/10  kernel: Nintendo 3DS WiFi (Octoblimp staging ath6k + AR6014/NWM)"
 # pinned commit and applies port/kernel/patches/ath6k_legacy-cyano3ds.patch.
 # See docs/WIFI.md.
 python3 "$PORT/scripts/fix-wifi-octoblimp.py" "$KD"
+
+# ---------------------------------------------------------------------------
+say "11/11  kernel: ARM9 timer clocksource (high-resolution timers)"
+# ---------------------------------------------------------------------------
+# The kernel had no clocksource driver, so timekeeping used jiffies and
+# CLOCK_SOURCE_VALID_FOR_HRES was never set: high-resolution timers stayed
+# off and every hrtimer ran on the 10 ms tick.  The ARM9 firmware already
+# keeps the four 0x10003000 timers as a 64-bit free-running counter at
+# 67.027964 MHz; ctr_time.c just reads it (the ARM9 owns the programming).
+# This is what makes the MIC 1 ms drain and ctr_cam's sub-millisecond sleep
+# real.  See docs/BUILD.md.
+install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_time.c" \
+	"$KD/drivers/platform/nintendo3ds/ctr_time.c"
+
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+
+kc = kd / "drivers/platform/nintendo3ds/Kconfig"
+s = kc.read_text()
+if "CTR_TIME" not in s:
+    entry = '''
+config CTR_TIME
+	tristate "Nintendo 3DS clocksource (MPCore watchdog timer)"
+	default y
+	help
+	  Run the ARM11 MPCore's per-CPU watchdog timer (0x17E00620) as a
+	  free-running 32-bit counter at PERIPHCLK and register it as the
+	  system clocksource.  Without it the kernel runs on jiffies, which has
+	  10 ms resolution and is not valid for high-resolution timers:
+	  hrtimers never leave tick mode and the MIC/camera drivers miss their
+	  poll deadlines.  The ARM9's 0x10003000 timers cannot be used: they
+	  are ARM9-only IO and an ARM11 read of them hangs the boot.
+
+'''
+    i = s.rindex("\nendif")
+    s = s[:i] + entry + s[i:]
+    kc.write_text(s)
+    print("    drivers/platform/nintendo3ds/Kconfig: added CTR_TIME")
+
+mk = kd / "drivers/platform/nintendo3ds/Makefile"
+s = mk.read_text()
+if "CTR_TIME" not in s:
+    s += "obj-$(CONFIG_CTR_TIME)\t+= ctr_time.o\n"
+    mk.write_text(s)
+    print("    drivers/platform/nintendo3ds/Makefile: added ctr_time.o")
+PY
+
+say "12/12  kernel: print the oops PC/LR again at the end of the dump"
+# ---------------------------------------------------------------------------
+# The top screen is the only console and it scrolls: an ARM dump is ~60 lines
+# while the screen holds ~40, so "Internal error", "PC is at" and the register
+# block are gone long before the panic line is printed - a panic
+# was photographed and the head was simply off-screen.  Repeat the two
+# registers that name the fault (and the faulting address) right before the
+# dump ends, where the photo still has them.
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+
+tr = kd / "arch/arm/kernel/traps.c"
+s = tr.read_text()
+if "OOPS-SUM" not in s:
+    old = '\tif (in_interrupt())\n\t\tpanic("Fatal exception in interrupt");'
+    new = (
+        '\t/* Port: no serial and no adb here - the console has already\n'
+        '\t * scrolled the head of this dump off the top screen, so print the\n'
+        '\t * faulting pair once more at the bottom, where it is photographed. */\n'
+        '\tif (regs)\n'
+        '\t\tpr_emerg("OOPS-SUM: pc=%08lx lr=%08lx sp=%08lx addr=%08lx comm=%s pid=%d\\n",\n'
+        '\t\t\t regs->ARM_pc, regs->ARM_lr, regs->ARM_sp,\n'
+        '\t\t\t current->thread.address, current->comm,\n'
+        '\t\t\t task_pid_nr(current));\n'
+        + old)
+    assert old in s, "traps.c: oops_end panic block not found"
+    tr.write_text(s.replace(old, new, 1))
+    print("    arch/arm/kernel/traps.c: oops_end prints OOPS-SUM")
+
+# OOPS-SUM's addr is current->thread.address, but __do_kernel_fault never
+# set it (only __do_user_fault does), so every kernel-fault photo read
+# addr=00000000 and the FAR was lost with the scrolled-off dump head
+# (the logger panic).  Record it here, where die() is about to run.
+fa = kd / "arch/arm/mm/fault.c"
+s = fa.read_text()
+if "3ds-far" not in s:
+    old = "\tif (fixup_exception(regs))\n\t\treturn;\n"
+    new = (old +
+           "\n\t/* 3ds-far: record the fault address for OOPS-SUM; kernel\n"
+           "\t * faults otherwise leave thread.address stale (zero). */\n"
+           "\tcurrent->thread.address = addr;\n"
+           "\tcurrent->thread.error_code = fsr;\n")
+    assert s.count(old) == 1, "fault.c: fixup_exception anchor not unique"
+    fa.write_text(s.replace(old, new, 1))
+    print("    arch/arm/mm/fault.c: __do_kernel_fault records FAR (3ds-far)")
+PY
 
 say "done - now run build-kernel.sh"

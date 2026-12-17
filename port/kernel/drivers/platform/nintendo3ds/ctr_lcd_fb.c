@@ -302,13 +302,25 @@ static void ctr_lcd_wait_for_current(struct ctr_fb *f, unsigned int idx)
 	 */
 	ktime_t deadline = ktime_add_ms(ktime_get(), 20);
 
-	while (ktime_before(ktime_get(), deadline)) {
+	/*
+	 * Check before the deadline test (do-while shape): with the old
+	 * while(ktime_before(...)) loop, a sleep that carried us past the
+	 * deadline exited without ever re-reading PDC_SELECT, so a latch that
+	 * landed during that last sleep still counted as a timeout.  On the
+	 * Dec 12 boot that was exactly 49173 of 98346 flips -- every other
+	 * flip, phase-locked to the panel frame -- each stalling SurfaceFlinger
+	 * (console_lock held) for the full wait.  One final read after the
+	 * deadline catches the latch; the bound is unchanged.
+	 */
+	do {
 		u32 sel = readl(f->pdc + PDC_SELECT);
 
 		if (!!(sel & PDC_SELECT_CURRENT) == !!idx)
 			return;
+		if (!ktime_before(ktime_get(), deadline))
+			break;
 		usleep_range(1000, 2000);
-	}
+	} while (1);
 	ctr_wait_timeouts++;
 }
 

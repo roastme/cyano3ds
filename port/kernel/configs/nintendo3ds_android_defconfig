@@ -43,7 +43,26 @@ CONFIG_ARCH_CTR=y
 # CONFIG_CACHE_L2X0 is not set
 CONFIG_SMP=y
 # CONFIG_SMP_ON_UP is not set
-CONFIG_HZ_100=y
+# CONFIG_HZ_100=y
+# N3DS_HZ1000: the MIC FIFO holds 32 samples = 3.9 ms at the
+# 8180 Hz divider, and the drain is a 1 ms soft hrtimer.  With no HRES-valid
+# clocksource registered (ctr_time.c stays on jiffies), that hrtimer runs
+# on the tick: at HZ=100 the FIFO overran every tick and capture delivered
+# exactly 3200 of 8000 frames/s.  HZ=1000 makes the tick-mode hrtimer expire
+# every 1 ms, inside the FIFO window -- Octoblimp's proven configuration
+# for the same hardware and driver (their comment: "Polling every tick
+# leaves ~2.9 ms" of slack).  ctr_cam's 0.5-1 ms sleeps also land on the
+# 1 ms tick instead of rounding to 10 ms.  watch Android load on hardware:
+# if the 1 ms tick itself were the Dec 11 problem, this regresses it; the
+# Dec 12 analysis attributes that meltdown mainly to the 3x-fast monotonic
+# clock from ctr_time's unscaled rate (now fixed in ctr_time.c).
+CONFIG_HZ_1000=y
+# N3DS_HIGH_RES_TIMERS: the MIC FIFO holds ~2 ms of 8 kHz audio and the
+# camera thread sleeps 0.5-1 ms between passes; with only a 100 Hz tick both
+# degenerate to 10 ms (mic: 3200 frames/s and a FIFO clear every tick, camera:
+# dropped frames).  The ARM11 MPCore private timer is a proper oneshot
+# clockevent, so high-res timers work here.
+CONFIG_HIGH_RES_TIMERS=y
 # CONFIG_ATAGS is not set
 CONFIG_ZBOOT_ROM_TEXT=0
 CONFIG_ZBOOT_ROM_BSS=0

@@ -38,7 +38,7 @@ the root of the SD card.
 | Area | Status |
 | --- | --- |
 | Boot | fastboot3DS → FIRM payload → Linux → CM7.2 → ADWLauncher + SystemUI on the bottom screen |
-| Display | bottom screen 320x240 RGB565, rotated in the kernel (`ctr_lcd_fb`); software GLES (`libGLES_android`); CM7 backlight brightness through the lights HAL, CM6 kernel-only |
+| Display | bottom screen 320x240 RGB565, rotated in the kernel (`ctr_lcd_fb`); software GLES (`libGLES_android`); backlight brightness through the lights HAL (Settings dims both panels together) |
 | Input | resistive touchscreen (direct-touch evdev) and the full button set |
 | Sensors | accelerometer (MCU/LIS331DLH) and the New 3DS gyroscope (ITG-1010 on the XL, L3GD20H on the small New 3DS) through `sensors.nintendo3ds.so` on CM7; automatic brightness is a time-of-day policy (there is no addressable ambient-light sensor — see [docs/DISPLAY.md](docs/DISPLAY.md#71-automatic-brightness-a-time-of-day-policy-not-a-light-sensor-loop)); CM6 has no sensors HAL installed in the image |
 | Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono); microphone capture is unreliable |

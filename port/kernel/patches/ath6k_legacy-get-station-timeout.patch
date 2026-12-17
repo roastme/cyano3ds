@@ -1,0 +1,27 @@
+--- a/os/linux/cfg80211.c
++++ b/os/linux/cfg80211.c
+@@ -2711,9 +2711,23 @@
+ 		return -EIO;
+ 	}
+ 
++	/*
++	 * N3DS_GET_STATION_TIMEOUT: the NWM firmware never answers
++	 * WMI_GET_STATISTICS_CMDID with WMI_REPORT_STATISTICS_EVENTID (no
++	 * CMDERROR for cmd 0x10 either -- the reply simply never comes), so
++	 * waiting wmitimeout (2 s) here made every SIOCGIWSTATS/SIOCGIWRATE
++	 * from wpa_supplicant cost the full 2 s and fail with -ETIMEDOUT,
++	 * all of it holding arSem.  CM7's WifiHW polls RSSI + LINKSPEED +
++	 * RSSI-APPROX back to back, so the supplicant thread and every
++	 * binder call queued behind arSem (Settings Wi-Fi page and the
++	 * settings widget ANR'd on it, Dec 12 boot) and WifiHW's own
++	 * command timeout fired ret=-2 for minutes at a time.  Cap the
++	 * wait at 100 ms: a stats reply that does arrive is millisecond
++	 * scale, and a miss now fails fast instead of stalling the driver.
++	 */
+ 	left = wait_event_interruptible_timeout(arEvent,
+ 						ar->statsUpdatePending == false,
+-						wmitimeout * HZ);
++						msecs_to_jiffies(100));
+ 
+ 	up(&ar->arSem);
+ 

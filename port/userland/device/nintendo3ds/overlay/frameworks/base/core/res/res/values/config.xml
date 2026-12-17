@@ -15,7 +15,13 @@
   LEVELS/LCD in port/scripts/patch-framework-res.py (the prebuilt-image path).
 -->
 <resources>
-    <bool name="config_automatic_brightness_available">true</bool>
+    <!-- Automatic brightness is off in the released builds:
+         the time-of-day policy below is not a real lux meter and its steps
+         were worse than the manual slider.  The HAL still exposes the
+         virtual light sensor for experiments, but CM7 must not register or
+         apply it.  A source build that wants it back flips this bool and
+         keeps the arrays below. -->
+    <bool name="config_automatic_brightness_available">false</bool>
     <integer name="config_lightSensorWarmupTime">0</integer>
 
     <!-- lux zone boundaries; 5 zones (0..4) -->

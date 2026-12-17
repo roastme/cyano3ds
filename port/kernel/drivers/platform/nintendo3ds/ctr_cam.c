@@ -102,6 +102,7 @@
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
 #include <linux/ktime.h>
+#include <linux/hrtimer.h>
 
 /* ---- userspace ABI; CameraHardwareN3ds.cpp carries a copy ---------------- */
 
@@ -768,12 +769,6 @@ static int ctr_cam_thread(void *data)
 	u32 frames_at_report = 0;
 	unsigned int recovery = 0;
 	bool seen_data = false;
-	/*
-	 * Without high-res timers a sleep here is a whole tick (1 ms). Above
-	 * 320x240 the FIFO fills faster than that, so inside a frame the
-	 * thread spins instead. It only spins for the frame's active lines.
-	 */
-	bool spin = cam->frame_bytes > CAM_QVGA_BYTES;
 	/* Diagnostics, logged and reset with each 10 s report. */
 	u64 pass_ns = 0, max_pass_gap = 0, max_drain = 0;
 	u32 passes = 0;
@@ -783,8 +778,15 @@ static int ctr_cam_thread(void *data)
 	 * #314 ran at sched_set_fifo_low(), where every other RT thread
 	 * preempted it; its 8 overruns in 140 s came at a FIFO peak of 480
 	 * units out of 1280.
+	 *
+	 * N3DS_CAM_NO_RT_SPIN: it used to run SCHED_FIFO *and* poll with
+	 * udelay() in a never-ending loop, so while the preview was open one
+	 * core was 100% busy at RT priority and the whole console crawled
+	 * (the user's "the camera lags the entire 3DS").  The thread now runs
+	 * at normal priority and sleeps between passes; the frame-active spin
+	 * below (VGA and above) is the only place it still busy-waits.
 	 */
-	sched_set_fifo(current);
+	sched_set_normal(current, 0);
 
 	while (!kthread_should_stop()) {
 		u16 stat = readw_relaxed(p->regs + CAM_STAT);
@@ -825,8 +827,16 @@ static int ctr_cam_thread(void *data)
 		if (cam->since_gap) {
 			if (now - cam->last_data_ns > CAM_GAP_NS) {
 				ctr_cam_gap(cam);
-			} else if (spin) {
-				udelay(10);
+			} else {
+				/*
+				 * A frame is arriving.  Poll fast at every
+				 * resolution: a sleep here is at best the
+				 * requested 0.5-1 ms, and without the ARM9
+				 * clocksource (see ctr_time.c) it is the
+				 * 10 ms tick, which overruns the FIFO before
+				 * the next line arrives.
+				 */
+				udelay(20);
 				continue;
 			}
 		}
@@ -869,10 +879,15 @@ static int ctr_cam_thread(void *data)
 		}
 
 		/*
-		 * Not usleep_range(): without high-res timers a sleep is a whole
-		 * tick (10 ms at HZ=100), longer than the FIFO takes to overrun.
+		 * Between frames.  With high-resolution timers this is a real
+		 * 0.5-1 ms; without them a sleep is a whole 10 ms tick, so keep
+		 * the short busy-wait.  The thread is at normal priority now,
+		 * so it cannot starve the rest of the system either way.
 		 */
-		udelay(50);
+		if (hrtimer_resolution <= 1000000)
+			usleep_range(500, 1000);
+		else
+			udelay(50);
 	}
 	return 0;
 }

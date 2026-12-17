@@ -2,8 +2,8 @@
 #
 # hw_get_module("lights") loads /system/lib/hw/lights.<ro.hardware>.so and
 # BoardConfig.mk/system.prop set ro.hardware=nintendo3ds.  Only the backlight
-# is real: the slider writes /sys/class/backlight/ctr-bottom/brightness, which
-# the kernel's ctr_backlight.c turns into the bottom panel's LCD PWM duty.
+# is real: the slider writes /sys/class/backlight/ctr-{bottom,top}/brightness,
+# which the kernel's ctr_backlight.c turns into both panels' LCD PWM duty.
 
 LOCAL_PATH := $(call my-dir)
 

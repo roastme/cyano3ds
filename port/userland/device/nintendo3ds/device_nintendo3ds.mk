@@ -45,8 +45,9 @@ PRODUCT_PACKAGES += \
 # Lights HAL: the backlight half of the CM7 hardware interface.  Without it
 # the Settings > Display > Brightness slider calls into a missing
 # hw_get_module("lights") and writes nowhere; lights.c forwards the level to
-# /sys/class/backlight/ctr-bottom/brightness (kernel ctr_backlight.c, the
-# bottom panel's LCD PWM).
+# both /sys/class/backlight/ctr-bottom/brightness and ctr-top/brightness
+# (kernel ctr_backlight.c, the two LCD PWM banks), so the top console and the
+# bottom Android screen keep the same brightness.
 PRODUCT_PACKAGES += \
     lights.nintendo3ds
 
@@ -61,8 +62,8 @@ PRODUCT_COPY_FILES += \
     frameworks/base/data/etc/handheld_core_hardware.xml:system/etc/permissions/handheld_core_hardware.xml \
     frameworks/base/data/etc/android.hardware.touchscreen.xml:system/etc/permissions/android.hardware.touchscreen.xml \
     frameworks/base/data/etc/android.hardware.wifi.xml:system/etc/permissions/android.hardware.wifi.xml \
-    frameworks/base/data/etc/android.hardware.sensor.accelerometer.xml:system/etc/permissions/android.hardware.sensor.accelerometer.xml \
-    frameworks/base/data/etc/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml \
+    device/nintendo/nintendo3ds/android.hardware.sensor.accelerometer.xml:system/etc/permissions/android.hardware.sensor.accelerometer.xml \
+    device/nintendo/nintendo3ds/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml \
     device/nintendo/nintendo3ds/media_profiles.xml:system/etc/media_profiles.xml
 
 # Wi-Fi: Atheros AR6014G via the in-kernel ath6kl (cfg80211 + CFG80211_WEXT).

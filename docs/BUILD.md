@@ -196,6 +196,52 @@ linux-3ds) — both behave the same on the old base.
 The only device tree is `nintendo3ds_ktr.dtb` (New 3DS / New 3DS XL /
 New 2DS XL).
 
+### Timekeeping: why CONFIG_CTR_TIME exists
+
+The kernel had no clocksource driver: the TWD at
+`0x17E00600` is the clockevent, and 5.11 has no TWD clocksource (upstream
+dropped it because one down-counter cannot be both).  The kernel therefore
+ran on **jiffies**, and `boot_cpu_init()`/`timekeeping` printed
+
+```text
+clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff ...
+sched_clock: 32 bits at 100 Hz, resolution 10000000ns
+```
+
+jiffies does not carry `CLOCK_SOURCE_VALID_FOR_HRES`, so
+`tick_check_oneshot_change()` never let high-resolution timers start: every
+hrtimer ran on the 10 ms tick.  Two drivers depend on sub-tick sleeps —
+`ctr_snd.c`'s 1 ms MIC FIFO drain and `ctr_cam.c`'s frame poll — and both
+missed their deadlines (8000 samples/s became 3040, camera frames 0 with
+overruns climbing).
+
+`port/kernel/drivers/platform/nintendo3ds/ctr_time.c` (`CONFIG_CTR_TIME=y`,
+installed with the rest of the overlay by `apply-kernel-port.sh` §11)
+registers the ARM9 firmware's own time base as the clocksource:
+`arm9linuxfw` starts the four NDS/3DS timers at `0x10003000` as one 64-bit
+free-running counter at 67.027964 MHz
+(`source/hw/timer.c: timer_reset()` and `timer_get_ticks()`).  The driver
+only reads the block and takes a carry-safe snapshot (timer 0 wraps every
+977 µs); the ARM9 keeps ownership, so its `a9cap` poll interval is untouched.
+If the counters are not advancing the driver unregisters itself and says so:
+
+```text
+3ds-time: ARM9 timers are not running (0x0 -> 0x0); staying on jiffies
+```
+
+which is what 3Beans prints — the emulator does not run `timer_reset()`, so
+there the guest still has tick-only timers.  On hardware:
+
+```bash
+cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+# ctr-arm9-timer
+awk '/\.resolution:/ {print $2; exit}' /proc/timer_list
+# 1                (ns)
+```
+
+`port/userland/tests/selftest.sh` checks both lines (PASS/FAIL in
+`CYANO3DS/selftest.txt`).
+
 ## 3. ARM9 firmware and FIRM payload
 
 ```bash
@@ -264,8 +310,10 @@ child (not PID 1), mounts `/system` from the image, seeds `/data`, installs
 APKs dropped in `CYANO3DS/` on the card, and keeps a log on the SD card. It
 asserts the 8 MiB initramfs size limit that `firm_linux_loader` enforces.
 
-Wi-Fi firmware is optional here: without the blobs from step 7 the script
-prints a warning and the build still boots, just without Wi-Fi.
+Wi-Fi firmware is required: without the four NWM blobs from step 7
+`mkinitramfs.sh` stops with an error instead of packing a card that cannot
+bring up Wi-Fi (that is how the v0.3.0-beta card shipped with a dead radio).
+For an initramfs-only bring-up build set `ALLOW_NO_WIFI_FW=1`.
 
 ## 6. Assemble the SD card
 
@@ -309,11 +357,11 @@ old-3DS loader copy (always `nintendo3ds_ctr.dtb`), and writes
 ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 ```
 
-## 7. Firmware (optional — Wi-Fi only)
+## 7. Firmware (required — Wi-Fi only)
 
 Cyano3DS ships no Nintendo firmware. A Wi-Fi-capable build needs four blobs
-from the console's own **NWM** system module. A build without them works;
-only Wi-Fi is missing.
+from the console's own **NWM** system module. The initramfs stage refuses to
+build without them; only an `ALLOW_NO_WIFI_FW=1` bring-up build omits Wi-Fi.
 
 1. Dump the NWM title with GodMode9 using
    `port/gm9/DumpNWMWifi.lua` (it writes the decrypted `.code` to

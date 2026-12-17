@@ -1,0 +1,57 @@
+--- a/os/linux/wireless_ext.c
++++ b/os/linux/wireless_ext.c
+@@ -39,6 +39,17 @@
+ int ar6014_dwell_pas = 150;
+ int ar6014_scanflags = 0x3f;
+ int ar6014_home_dwell = 0;
++/*
++ * N3DS_SCAN_WHILE_CONNECTED: while the station is associated, the NWM
++ * firmware leaves the AP's channel to walk the scan list; buffered frames
++ * miss their deadlines and the firmware tears the link down (reason=3) right
++ * after the 4-way handshake, because CM7 asks for a scan in the same second
++ * it connects.  Suppressing the hardware scan keeps the BSS table
++ * (SIOCGIWSCAN serves it) and the association.  Set to 1 to restore the old
++ * scan-anywhere behaviour for an A/B boot.
++ */
++int ar6014_scan_connected = 0;
++static int n3ds_connected_scan_skips;
+ extern int ar6014_dwell_min, ar6014_dwell_act, ar6014_dwell_pas;
+ extern int ar6014_scanflags;
+ extern int ar6014_home_dwell;
+@@ -2520,6 +2531,20 @@
+         return -EIO;
+     }
+ 
++    /*
++     * N3DS_SCAN_WHILE_CONNECTED (see the knob at the top of this file).
++     * Return success and leave the radio alone: wpa_supplicant only needs
++     * SIOCGIWSCAN to see the AP it is on, and the firmware's BSS table still
++     * holds it.  A real scan here is what drops the link in the same second
++     * the 4-way handshake completes.
++     */
++    if (ar->arConnected && !ar6014_scan_connected) {
++        if (n3ds_connected_scan_skips++ < 8) {
++            printk(KERN_INFO "ar6014-scan: scan while associated skipped, cached BSS table kept\n");
++        }
++        return 0;
++    }
++
+     /* If scan is issued in the middle of ongoing scan or connect,
+        dont issue another one */
+     if ( ar->scan_triggered > 0 ) {
+--- a/os/linux/ar6000_drv.c
++++ b/os/linux/ar6000_drv.c
+@@ -171,6 +171,13 @@
+ MODULE_PARM_DESC(n3ds_max_perf,
+     "keep the radio in MAX_PERF_POWER instead of the firmware default (0 = off)");
+ 
++/* N3DS_SCAN_WHILE_CONNECTED: see wireless_ext.c.  0 keeps the association
++ * when CM7 asks for a scan (cached BSS table); 1 restores the old scan. */
++extern int ar6014_scan_connected;
++module_param(ar6014_scan_connected, int, 0644);
++MODULE_PARM_DESC(ar6014_scan_connected,
++    "scan the radio while associated (0 = keep the link, cached results)");
++
+ /* N3DS_AR6014_MAX_PERF_POWER: one place to send it, so init and every
+  * association report the same way. */
+ static void n3ds_set_max_perf(struct ar6_softc *ar, const char *when)

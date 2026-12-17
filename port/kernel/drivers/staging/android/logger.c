@@ -103,6 +103,61 @@ static struct logger_log *file_to_log(struct file *file)
 	return file->private_data;
 }
 
+/*
+ * Ring validation (caller holds log->lock).  The first hardware guard
+ * only checked buffer != NULL and head/tail < size, and hardware still
+ * panicked twice in logger_write_iter at buffer+head (at
+ * ~1355 s and ~1377 s uptime, different kernels): those checks held,
+ * so the wild field was the buffer pointer (or size) itself - or the
+ * mapping behind a sane-looking pointer is gone.  Validate the whole
+ * set (page-aligned vmalloc buffer, exact size, in-range indices);
+ * on any mismatch print every field - that print is what names the
+ * culprit - drop the ring and allocate a fresh one.  Length reads and
+ * ring writes additionally go through the nofault copies, so even a
+ * torn mapping behind a valid-looking pointer cannot panic the box.
+ * Returns false only if a needed fresh allocation failed.
+ */
+static bool logger_ring_realloc(struct logger_log *log)
+{
+	u8 *buf = vzalloc(LOGGER_BUFFER_SIZE);
+
+	if (!buf)
+		return false;
+	log->buffer = buf;
+	log->size = LOGGER_BUFFER_SIZE;
+	log->head = 0;
+	log->tail = 0;
+	return true;
+}
+
+static bool logger_ring_check(struct logger_log *log)
+{
+	bool buffer_ok = log->buffer &&
+		!((unsigned long)log->buffer & (PAGE_SIZE - 1)) &&
+		is_vmalloc_addr(log->buffer);
+
+	if (buffer_ok && log->size == LOGGER_BUFFER_SIZE &&
+	    log->head < log->size && log->tail < log->size)
+		return true;
+
+	pr_err_ratelimited("logger: %s: corrupt ring (buffer %px size %zu head %zu tail %zu), resetting\n",
+			   log->name, log->buffer, log->size, log->head,
+			   log->tail);
+	if (!buffer_ok)
+		return logger_ring_realloc(log);
+	log->size = LOGGER_BUFFER_SIZE;
+	log->head = 0;
+	log->tail = 0;
+	return true;
+}
+
+/* Read the u32 length at ring offset @pos without ever faulting. */
+static bool logger_read_len(struct logger_log *log, size_t pos, u32 *lenp)
+{
+	return !copy_from_kernel_nofault(lenp, log->buffer + pos,
+					 sizeof(*lenp));
+}
+
 /* ---------------------------------------------------------------- write */
 
 static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
@@ -123,7 +178,9 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		payload = LOGGER_ENTRY_MAX_PAYLOAD;
 
 	reclen = hdrlen + payload;
-	if (reclen + sizeof(u32) > log->size)
+	/* Constant, not log->size: that field is read here without the
+	 * lock and may be the corrupt one (see logger_ring_check). */
+	if (reclen + sizeof(u32) > LOGGER_BUFFER_SIZE)
 		return -EINVAL;
 
 	p = kmalloc(reclen, GFP_KERNEL);
@@ -171,11 +228,28 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 
 	mutex_lock(&log->lock);
 
+	/* Validate every ring field before any dereference (see
+	 * logger_ring_check).  Hardware panicked at the buffer+head load
+	 * below twice despite the previous NULL/index
+	 * guard; a corrupt ring is now reset/reallocated, not faulted. */
+	if (unlikely(!logger_ring_check(log))) {
+		mutex_unlock(&log->lock);
+		kfree(p);
+		return -EIO;
+	}
+
 	/* skip corrupted entries, then make room if we would overrun a reader */
 	if (log->head != log->tail) {
 		u32 len;
 
-		memcpy(&len, log->buffer + log->head, sizeof(len));
+		if (!logger_read_len(log, log->head, &len)) {
+			pr_err_ratelimited("logger: %s: buffer+head %px unreadable, reallocating ring\n",
+					   log->name, log->buffer + log->head);
+			logger_ring_realloc(log);
+			mutex_unlock(&log->lock);
+			kfree(p);
+			return -EIO;
+		}
 		if (len + sizeof(u32) > log->size) {
 			log->head = 0;
 			log->tail = 0;
@@ -190,7 +264,15 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			while (log->head != 0 && log->head != log->tail) {
 				u32 len;
 
-				memcpy(&len, log->buffer + log->head, sizeof(len));
+				if (!logger_read_len(log, log->head, &len)) {
+					pr_err_ratelimited("logger: %s: buffer+head %px unreadable in wrap, reallocating ring\n",
+							   log->name,
+							   log->buffer + log->head);
+					logger_ring_realloc(log);
+					mutex_unlock(&log->lock);
+					kfree(p);
+					return -EIO;
+				}
 				if (len + sizeof(u32) > log->size)
 					break;
 				log->head += sizeof(u32) + len;
@@ -201,8 +283,17 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		log->tail = 0;
 	}
 
-	memcpy(log->buffer + log->tail, &reclen, sizeof(u32));
-	memcpy(log->buffer + log->tail + sizeof(u32), p, reclen);
+	if (copy_to_kernel_nofault(log->buffer + log->tail, &reclen,
+				   sizeof(reclen)) ||
+	    copy_to_kernel_nofault(log->buffer + log->tail + sizeof(u32),
+				   p, reclen)) {
+		pr_err_ratelimited("logger: %s: ring buffer %px unwritable, reallocating\n",
+				   log->name, log->buffer);
+		logger_ring_realloc(log);
+		mutex_unlock(&log->lock);
+		kfree(p);
+		return -EIO;
+	}
 	log->tail += sizeof(u32) + reclen;
 
 	mutex_unlock(&log->lock);
@@ -225,6 +316,14 @@ static ssize_t logger_read(struct file *file, char __user *buf, size_t count,
 	for (;;) {
 		if (mutex_lock_interruptible(&log->lock))
 			return -ERESTARTSYS;
+
+		/* Validate every ring field before any dereference (see
+		 * logger_ring_check); revalidated on every loop pass
+		 * because the resync paths below drop and retake the lock. */
+		if (unlikely(!logger_ring_check(log))) {
+			mutex_unlock(&log->lock);
+			return -EIO;
+		}
 
 		if (log->head == log->tail) {
 			mutex_unlock(&log->lock);
@@ -250,7 +349,16 @@ static ssize_t logger_read(struct file *file, char __user *buf, size_t count,
 			mutex_unlock(&log->lock);
 			continue;
 		}
-		memcpy(&len, log->buffer + log->head, sizeof(len));
+		if (!logger_read_len(log, log->head, &len)) {
+			pr_err_ratelimited("logger: %s: buffer+head %px unreadable, reallocating ring\n",
+					   log->name, log->buffer + log->head);
+			if (!logger_ring_realloc(log)) {
+				mutex_unlock(&log->lock);
+				return -EIO;
+			}
+			mutex_unlock(&log->lock);
+			continue;
+		}
 		if (len == 0 || len > LOGGER_ENTRY_MAX_LEN) {
 			log->head += sizeof(u32);
 			if (log->head >= log->size)
@@ -313,9 +421,19 @@ static long logger_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case LOGGER_GET_NEXT_ENTRY_LEN:
 		if (log->head == log->tail)
 			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
+		/* Lockless (as before), so validate fields and read
+		 * nofault rather than dereferencing a possibly corrupt
+		 * ring; a bad ring simply reports "no entry". */
+		if (!log->buffer || log->size != LOGGER_BUFFER_SIZE ||
+		    ((unsigned long)log->buffer & (PAGE_SIZE - 1)) ||
+		    !is_vmalloc_addr(log->buffer) ||
+		    log->head >= log->size)
+			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
 		if (log->head + sizeof(u32) > log->size)
 			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
-		memcpy(&len, log->buffer + log->head, sizeof(len));
+		if (copy_from_kernel_nofault(&len, log->buffer + log->head,
+					     sizeof(len)))
+			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
 		return put_user(len, (u32 __user *)arg) ? -EFAULT : 0;
 	case LOGGER_FLUSH_LOG:
 		mutex_lock(&log->lock);

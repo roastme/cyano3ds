@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""patch-framework-res.py - enable CM7 software auto-brightness in a prebuilt
-framework-res.apk without rebuilding it.
+"""patch-framework-res.py - enable or disable CM7 software auto-brightness in a
+prebuilt framework-res.apk without rebuilding it.
 
 The card image ships a framework-res.apk built from a CM7 tree that is not the
 one in this repository (its drawable set differs), so replacing it with a fresh
 build would renumber resources and break every app that links against it.
 This script edits the existing resources.arsc in place instead:
 
-  * android:bool/config_automatic_brightness_available   false -> true
+  * android:bool/config_automatic_brightness_available   false <-> true
   * android:array/config_autoBrightnessLevels            [] -> the lux zones
   * android:array/config_autoBrightnessLcdBacklightValues[] -> the levels
   * android:array/config_autoBrightnessButtonBacklightValues[] -> zeros
@@ -18,8 +18,13 @@ byte the same; only these four entries are rewritten.  The array entries are
 appended to the end of their ResTable_type chunk and the entry offsets are
 redirected, so no existing entry moves.
 
+`--disable` flips the bool back to false and leaves the arrays in place; CM7
+then hides automatic brightness and never registers the sensors HAL's
+time-of-day light policy, so the panel stays at the user's manual level.
+
 Usage:
   python3 port/scripts/patch-framework-res.py IN.apk OUT.apk
+  python3 port/scripts/patch-framework-res.py --disable IN.apk OUT.apk
   python3 port/scripts/patch-framework-res.py --no-sign IN.apk OUT.apk
 
 The output is signed with build/target/product/security/{platform.x509.pem,
@@ -238,6 +243,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("input")
     ap.add_argument("output")
+    ap.add_argument("--disable", action="store_true",
+                    help="turn automatic brightness off instead of on")
     ap.add_argument("--no-sign", action="store_true")
     ap.add_argument("--keys", default=os.environ.get("FRAMEWORK_RES_KEYS", ""))
     args = ap.parse_args()
@@ -255,15 +262,20 @@ def main():
                 data = zin.read(info.filename)
                 if info.filename == "resources.arsc":
                     buf = bytearray(data)
-                    patch_bool(buf, BOOL_AUTO, 1)
-                    added = patch_arrays(buf, [
-                        (ARRAY_LEVELS, LEVELS),
-                        (ARRAY_LCD, LCD),
-                        (ARRAY_BUTTON, BUTTON),
-                        (ARRAY_KEYBOARD, KEYBOARD),
-                    ])
+                    if args.disable:
+                        patch_bool(buf, BOOL_AUTO, 0)
+                        print("patched resources.arsc: "
+                              "config_automatic_brightness_available=false")
+                    else:
+                        patch_bool(buf, BOOL_AUTO, 1)
+                        added = patch_arrays(buf, [
+                            (ARRAY_LEVELS, LEVELS),
+                            (ARRAY_LCD, LCD),
+                            (ARRAY_BUTTON, BUTTON),
+                            (ARRAY_KEYBOARD, KEYBOARD),
+                        ])
+                        print("patched resources.arsc: +%d bytes" % added)
                     data = bytes(buf)
-                    print("patched resources.arsc: +%d bytes" % added)
                 zi = zipfile.ZipInfo(info.filename, info.date_time)
                 zi.compress_type = info.compress_type
                 zi.external_attr = info.external_attr

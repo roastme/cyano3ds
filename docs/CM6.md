@@ -65,7 +65,7 @@ produces the three Froyo HALs the 3DS needs (`build-cm6-source.sh` runs
 
 | library | source | what it does |
 | --- | --- | --- |
-| `/system/lib/hw/lights.ctr.so` | `device/nintendo/ctr/lights` (the same `lights.c` as CM7) | `LIGHT_ID_BACKLIGHT` writes `/sys/class/backlight/ctr-bottom/brightness`, so Settings → Display works |
+| `/system/lib/hw/lights.ctr.so` | `device/nintendo/ctr/lights` (the same `lights.c` as CM7) | `LIGHT_ID_BACKLIGHT` writes both `/sys/class/backlight/ctr-bottom/brightness` and `ctr-top/brightness`, so Settings → Display dims both panels |
 | `/system/lib/hw/sensors.ctr.so` | `port/userland/device-cm6/ctr/sensors/sensors_nintendo3ds.c` | Froyo control/data HAL: MCU LIS331DLH accelerometer + the I2C gyroscope, via the IIO attributes |
 | `/system/lib/libcameraservice.so` | `port/userland/camera/CameraHardwareN3ds.cpp` + Froyo `CameraService.cpp` (RGB565 preview patch) | one camera through Froyo's `openCameraHardware()`; 320×240 RGB565 preview, 640×480 JPEG stills |
 
@@ -93,9 +93,16 @@ writes them into the image.
   `qwerty.kcm` install name does not match what Froyo's `BUILD_KEY_CHAR_MAP`
   expects.
 - The microphone is silent.
-- **Landscape keyboard.** Froyo treats an implicit soft-keyboard request in
-  fullscreen landscape as denied, so the IME never starts in Term or Contacts;
-  the bundled CM7 `build-ate.sh` patch only covers CM7's AndroidTerm.
+- **Landscape keyboard — fixed in v0.3.0-beta3.** Froyo treats an
+  implicit soft-keyboard request in fullscreen landscape as denied, so the IME
+  never starts in Term or Contacts; the CM7 `build-ate.sh` patch only covers
+  CM7's AndroidTerm. `port/scripts/fix-cm6-ime-fullscreen.py` flips
+  `InputMethodService.onEvaluateFullscreenMode()`'s landscape return from true
+  to false in the prebuilt `framework.jar`, so implicit show requests are
+  accepted for every app. It patches a CM6 `system.img` in place and is
+  idempotent:
+  `python3 port/scripts/fix-cm6-ime-fullscreen.py out/cm6/android/system.img`.
+  Verified in 3Beans: stock `Term.apk` opens LatinIME after the patch.
 - `dbus-daemon` restarts about every 5 s (no `/etc/dbus.conf`), which adds
   CPU load and console noise on the first minutes after boot.
 - The 3Beans emulator does not model the cameras, the I2C gyroscope, the LCD

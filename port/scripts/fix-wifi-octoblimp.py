@@ -43,6 +43,13 @@ PORT = pathlib.Path(__file__).resolve().parent.parent   # <repo>/port
 PORT_KERNEL = PORT / "kernel"
 SDHC_SRC = PORT_KERNEL / "drivers/platform/nintendo3ds"
 DRIVER_PATCH = PORT_KERNEL / "patches/ath6k_legacy-cyano3ds.patch"
+# Applied after DRIVER_PATCH: keeps the association when CM7 scans (see the
+# patch header).  Separate file so the big Octoblimp delta stays untouched.
+SCAN_PATCH = PORT_KERNEL / "patches/ath6k_legacy-scan-while-connected.patch"
+# Applied after SCAN_PATCH: caps ar6k_get_station's stats wait (the NWM
+# firmware never answers WMI_GET_STATISTICS, so every RSSI/LINKSPEED poll
+# stalled 2 s holding arSem -- see the patch header).
+GET_STATION_PATCH = PORT_KERNEL / "patches/ath6k_legacy-get-station-timeout.patch"
 
 OCTO_URL = "https://github.com/Octoblimp/Android-Eclair-3DS.git"
 OCTO_SHA = "3227b806deb5bd1a3ba1a03fb4fc94a5bab23162"   # main, pinned
@@ -128,6 +135,18 @@ def fetch_octo_driver(dst):
         die("missing driver delta %s" % DRIVER_PATCH)
     subprocess.run(["patch", "-p1", "--batch", "-d", str(dst),
                     "-i", str(DRIVER_PATCH)], check=True,
+                   stdout=subprocess.DEVNULL)
+
+    if not SCAN_PATCH.exists():
+        die("missing driver delta %s" % SCAN_PATCH)
+    subprocess.run(["patch", "-p1", "--batch", "-d", str(dst),
+                    "-i", str(SCAN_PATCH)], check=True,
+                   stdout=subprocess.DEVNULL)
+
+    if not GET_STATION_PATCH.exists():
+        die("missing driver delta %s" % GET_STATION_PATCH)
+    subprocess.run(["patch", "-p1", "--batch", "-d", str(dst),
+                    "-i", str(GET_STATION_PATCH)], check=True,
                    stdout=subprocess.DEVNULL)
 
 

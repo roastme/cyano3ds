@@ -35,11 +35,45 @@ kmsg() {
 echo "selftest: $(date) (uptime $(cut -d' ' -f1 /proc/uptime) s)"
 echo "kernel: $(cat /proc/version 2>/dev/null)"
 
+echo "--- clocksource / high-resolution timers (ctr_time.c) ---"
+CS=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
+# jiffies is the deliberate state: registering the MPCore
+# watchdog gave real 1 ms hrtimers and Android saturated the single core
+# (load 16, watchdog-killed system_server).  ctr_time.c logs
+# "clocksource NOT registered" when it skips registration on purpose, so
+# accept jiffies only with that line present; ctr-mpcore-wdt passes again
+# if/when HRT is re-enabled after the saturation source is found.
+case "$CS" in
+	ctr-mpcore-wdt) pass "clocksource $CS (MPCore watchdog, 32-bit)" ;;
+	jiffies)
+		if kmsg 'clocksource NOT registered' >/dev/null 2>&1; then
+			pass "clocksource jiffies (by design: HRT saturates Android)"
+		else
+			fail "clocksource jiffies without the NOT-registered line"
+		fi ;;
+	'') fail "clocksource unreadable" ;;
+	*) fail "clocksource $CS (expected ctr-mpcore-wdt or jiffies-by-design)" ;;
+esac
+HRES=$(awk '/\.resolution:/ {print $2; exit}' /proc/timer_list 2>/dev/null)
+if [ "$HRES" = "1" ]; then
+	pass "high-resolution timers active (1 ns resolution)"
+elif [ "$CS" = "jiffies" ]; then
+	info "high-resolution timers inactive (resolution ${HRES:-unknown} ns) -- expected on jiffies"
+else
+	fail "high-resolution timers inactive (resolution ${HRES:-unknown} ns)"
+fi
+
 echo "--- lid sleep (ctr_lid.c, mach-ctr/pm.c) ---"
 LID=$(ls -d /sys/bus/platform/devices/*mcu-lid* 2>/dev/null | head -n 1)
 if [ -n "$LID" ]; then
 	pass "lid driver bound ($LID)"
-	check "sleep on close enabled" grep -qx 1 "$LID/sleep_on_close"
+	if grep -qx 1 "$LID/sleep_on_close"; then
+		pass "sleep on close enabled"
+	elif ! grep -q "PowerManagerService: bootCompleted" /mnt/probe/android-log.txt 2>/dev/null; then
+		info "sleep on close not armed yet (it waits 15 s after bootCompleted, which has not happened; the rest of this report is still valid)"
+	else
+		fail "sleep on close enabled"
+	fi
 	check "sleep hook is /bin/lid-sleep-hook" grep -qx /bin/lid-sleep-hook "$LID/sleep_hook"
 	info "lid closed now: $(cat "$LID/closed" 2>/dev/null)"
 else
@@ -78,6 +112,7 @@ else
 	fail "cipher key format pinned to dsi-45-u0 (n3ds_keyvar=${KV:-missing})"
 fi
 info "associations: $(kmsg 'ASSOCIATED channel' | wc -l), drops: $(kmsg 'NWM disconnect' | wc -l), EAPOL rx: $(kmsg 'EAPOL rx' | wc -l)"
+info "scans skipped while associated: $(kmsg 'scan while associated skipped' | wc -l) (N3DS_SCAN_WHILE_CONNECTED)"
 info "kept powered through sleep: $(kmsg 'AR6002 suspend: keeping the chip powered' | wc -l)x; Wi-Fi dead after a sleep: $(kmsg 'Fail to setup WLAN state|Wmi not ready' | wc -l) lines"
 info "wlan0: $(cat /sys/class/net/wlan0/operstate 2>/dev/null) $(ip -4 addr show wlan0 2>/dev/null | grep -o 'inet [0-9./]*')"
 GP=/system/bin/getprop

@@ -87,6 +87,20 @@ if [ "$MINIMAL_DIAGNOSTICS" = "1" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+say "media profiles (camera app: CamcorderProfile)"
+# ---------------------------------------------------------------------------
+# CM7's MediaProfiles::getInstance() opens the hard-coded path
+# /etc/media_profiles.xml and falls back to a built-in default without any
+# "hd" quality when that open fails.  Here / is this initramfs, not the system
+# image: /system is only a bind mount, so /etc/media_profiles.xml must exist in
+# the rootfs or the guest logs "could not find media config xml file" at boot
+# and the Camera app's video mode dies in readVideoPreferences().  The copy in
+# system.img (/etc/media_profiles.xml, installed by install-system-hals.sh) is
+# kept for a chrooted/system-as-root build and is otherwise never read.
+install -m 644 "$PORT/userland/device/nintendo3ds/media_profiles.xml" \
+	"$ROOT/etc/media_profiles.xml"
+
+# ---------------------------------------------------------------------------
 say "Wi-Fi firmware (Atheros AR6014G / Octoblimp staging ath6k)"
 # ---------------------------------------------------------------------------
 # The Octoblimp driver boots the AR6014 from Nintendo's own four NWM blobs
@@ -96,7 +110,13 @@ say "Wi-Fi firmware (Atheros AR6014G / Octoblimp staging ath6k)"
 REPO_DIR="$(cd "$PORT/.." && pwd)"
 # NWM_DIR overrides.  Default: firmware/ath6k/AR6002/nwm in the checkout.
 NWM="${NWM_DIR:-$REPO_DIR/firmware/ath6k/AR6002/nwm}"
-if [ -f "$NWM/stub_code.bin" ] && [ -f "$NWM/main_type4.bin" ]; then
+# N3DS_WIFI_FW_REQUIRED: the v0.3.0-beta CM7 card shipped without these
+# blobs (the beta2 worktree had no firmware/ directory, and the old warning
+# only went to the build log), so Wi-Fi could never come up: ath6k asked for
+# ath6k/AR6002/nwm/stub_data.bin and got -ENOENT.  Missing blobs are now a
+# build failure; the override is for initramfs-only bring-up work.
+if [ -f "$NWM/stub_data.bin" ] && [ -f "$NWM/stub_code.bin" ] && \
+   [ -f "$NWM/main_type4.bin" ] && [ -f "$NWM/database.bin" ]; then
 	mkdir -p "$ROOT/lib/firmware/ath6k/AR6002/nwm"
 	cp "$NWM/stub_data.bin" "$NWM/stub_code.bin" \
 	   "$NWM/main_type4.bin" "$NWM/database.bin" \
@@ -105,8 +125,15 @@ if [ -f "$NWM/stub_code.bin" ] && [ -f "$NWM/main_type4.bin" ]; then
 	[ -f "$NWM/main_type1.bin" ] && \
 		cp "$NWM/main_type1.bin" "$ROOT/lib/firmware/ath6k/AR6002/nwm/"
 	ls -l "$ROOT/lib/firmware/ath6k/AR6002/nwm" | sed 's/^/    /'
+elif [ "${ALLOW_NO_WIFI_FW:-0}" = 1 ]; then
+	echo "    WARNING: ALLOW_NO_WIFI_FW=1 and no NWM Wi-Fi blobs in $NWM: this initramfs will boot without Wi-Fi" >&2
 else
-	echo "    WARNING: no NWM Wi-Fi blobs in $NWM (set NWM_DIR or copy them to firmware/ath6k/AR6002/nwm/; see docs/BUILD.md step 7) — ath6k will fail its firmware load" >&2
+	echo "    ERROR: the NWM Wi-Fi blobs are missing from $NWM" >&2
+	echo "           (need stub_data.bin, stub_code.bin, main_type4.bin and database.bin)." >&2
+	echo "           See docs/BUILD.md step 7; or set NWM_DIR, or ALLOW_NO_WIFI_FW=1" >&2
+	echo "           for an initramfs-only bring-up build.  Refusing to pack a" >&2
+	echo "           card that cannot bring up Wi-Fi." >&2
+	exit 1
 fi
 # Optional SDK-style AR6014 and generic AR6002 sets, installed when present.
 WFW="${WFW_DIR:-$REPO_DIR/firmware/ath6k/AR6014}"
@@ -1910,7 +1937,9 @@ if [ -n "$SDDEV" ]; then
 		# probe cannot even save its samples).  A single slow flusher below
 		# mirrors tmpfs -> SD, so a wedged write can only stall the flusher.
 		if [ -x /bin/kmsgdump ]; then
-			kmsgdump /mnt/probe/kmsg.log 2>/dev/null &
+			# Second argument: where an oops is mirrored the moment its
+			# header appears (the 10 s flusher is too slow for a panic).
+			kmsgdump /mnt/probe/kmsg.log "$LOGDIR/kmsg-oops.txt" 2>/dev/null &
 		else
 			cat /dev/kmsg > /mnt/probe/kmsg.log 2>/dev/null &
 		fi
@@ -1999,14 +2028,11 @@ for b in /sys/class/backlight/*; do
 	[ -e "$b/brightness" ] || continue
 	say "$b: brightness=$(cat $b/brightness 2>/dev/null)/$(cat $b/max_brightness 2>/dev/null)"
 done
-# The time-of-day auto-brightness policy is read by the sensors HAL from
-# CYANO3DS/auto_brightness; log the first line so a boot shows which curve is
-# in effect.  No file is the documented default (time curve, 2..1500 lux).
-if [ -s "$LOGDIR/auto_brightness" ]; then
-	say "auto-brightness: $(head -n 1 "$LOGDIR/auto_brightness" 2>/dev/null)"
-else
-	say "auto-brightness: default curve (no CYANO3DS/auto_brightness)"
-fi
+# Auto-brightness is off in these builds: framework-res.apk ships
+# config_automatic_brightness_available=false (the time-of-day curve was not
+# worth the steps).  A card file is ignored; report the state so a boot log
+# cannot be mistaken for the old behaviour.
+say "auto-brightness: disabled (config_automatic_brightness_available=false)"
 say "--- input devices ---"
 for f in /sys/class/input/event*; do
 	[ -e "$f" ] || continue
@@ -2586,25 +2612,10 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		else
 			say "animation scale: no settings.db yet (first boot); set on the next boot"
 		fi
-		# CM7's software auto-brightness only ever raises the panel level
-		# unless "allow light decrease" is on (PowerManagerService's
-		# LIGHT_DECREASE, default 0): it keeps the maximum lux seen since
-		# the screen turned on.  A time-of-day curve must be allowed to go
-		# down in the evening, so seed the row with 1 ONCE.  INSERT OR
-		# IGNORE, not REPLACE: CMParts' backlight screen owns the setting
-		# afterwards, and a user who turns it off keeps it off.  The first
-		# boot has no settings.db yet; the row is written on the next one.
-		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
-			if /system/xbin/sqlite3 "$SETTINGS_DB" \
-				"INSERT OR IGNORE INTO system (name, value) VALUES ('light_decrease', '1');" \
-				2>>"$LOGDIR/init.log"; then
-				say "light_decrease default=1 (or the user's existing value) in settings.db"
-			else
-				say "light_decrease: sqlite3 FAILED"
-			fi
-		else
-			say "light_decrease: no settings.db yet (first boot); set on the next boot"
-		fi
+		# Automatic brightness is disabled in framework-res.apk
+		# (config_automatic_brightness_available=false), so the old
+		# light_decrease seeding is gone: the time-of-day light policy is
+		# neither registered nor applied any more.
 		# "Unknown sources".  Android's built-in default is false
 		# (SettingsProvider/res/values/defaults.xml), and PackageInstaller
 		# then answers every ACTION_VIEW on an APK with
@@ -3346,11 +3357,12 @@ GBCXML
 			chmod 0666 "$f" 2>/dev/null
 		done
 		# The lights HAL runs in system_server (uid 1000) and writes the
-		# Settings brightness level to the kernel's backlight class device.
-		# That class file is 0644 root and the port has no ueventd, so open
-		# only the bottom (Android) one up.  The top screen's file stays
-		# root-only on purpose: Android must never blank the kernel console.
+		# Settings brightness level to both kernel backlight class devices
+		# so the top console and the bottom Android screen stay equally
+		# bright.  Those class files are 0644 root and the port has no
+		# ueventd, so open both up here.
 		chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
+		chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
 		# The gyroscope does not read zero while sitting still (this unit
 		# shows about (-29, +10, -31) LSB, i.e. 2 deg/s), and Android would
 		# integrate that offset forever: a game's aim walks across the screen
@@ -3678,15 +3690,16 @@ GBCXML
 		rm -f /data/wtest 2>/dev/null       # do not litter (ext4) /data
 		# The Froyo HALs run in system_server (uid system): the IIO enable
 		# attributes are 0644 root so it cannot switch the accelerometer or
-		# gyroscope on, and the bottom backlight class file is root-only so
-		# the lights HAL cannot set the brightness.  The port has no ueventd,
-		# so open exactly those up here.  The top screen's backlight file
-		# stays root-only on purpose: Android must never blank the console.
+		# gyroscope on, and the backlight class files are root-only so the
+		# lights HAL cannot set the brightness.  The port has no ueventd, so
+		# open exactly those up here.  Both panels are controlled by the
+		# Settings slider, so both files are opened.
 		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
 			[ -e "$f" ] || continue
 			chmod 0666 "$f" 2>/dev/null
 		done
 		chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
+		chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
 		# --- late diagnostics ------------------------------------------------
 		# The system freezes hard right when the app processes start doing heavy
 		# SD I/O (loop-mounted /system reads + log writes).  Probe output goes
@@ -3979,10 +3992,24 @@ GBCXML
 		if [ -x /bin/selftest ] && [ ! -e "$LOGDIR/noselftest" ]; then
 			(
 				sleep 120
+				# A first boot can take longer than those two minutes to
+				# reach boot completed (the fresh CM7 card did: 196 s).
+				# The lid sleep is armed 15 s *after* bootCompleted, so a
+				# report taken before it says "sleep on close" FAIL when
+				# the console is only not armed yet.  Wait for the marker,
+				# bounded, then give the arming its 15 s.
+				i=0
+				while [ "$i" -lt 180 ]; do
+					grep -q "PowerManagerService: bootCompleted" \
+						/mnt/probe/android-log.txt 2>/dev/null && break
+					i=$((i + 2))
+					sleep 2
+				done
+				[ "$i" -lt 180 ] && sleep 20
 				/bin/selftest > "$LOGDIR/selftest.txt" 2>&1
 				sync
 			) &
-			say "self-test armed (CYANO3DS/selftest.txt about 2 min after Android starts)"
+			say "self-test armed (CYANO3DS/selftest.txt about 2 min after Android starts, after boot completed)"
 		fi
 		# External storage: Android's EXTERNAL_STORAGE is /mnt/sdcard.  Bind
 		# the card there; /bin/fakevold (in place of vold, see init.rc) then

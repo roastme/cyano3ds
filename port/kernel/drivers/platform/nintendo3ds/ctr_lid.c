@@ -72,6 +72,11 @@
 #define MCU_REG_IRQ_STAT	0x10	/* 4 bytes, cleared on read */
 #define MCU_REG_IRQ_MASK	0x18	/* 4 bytes, 1 = masked */
 #define  MCU_IRQ_SHELL_OPEN	BIT(6)
+/* MCU interrupt lines the intc driver defines (mcu/intc.c) */
+#define  MCU_IRQ_POWER		BIT(0)	/* power button press */
+#define  MCU_IRQ_POWER_HELD	BIT(1)	/* power button held */
+#define  MCU_IRQ_HOME		BIT(2)	/* home button press */
+#define  MCU_IRQ_HOME_REL	BIT(3)	/* home button release */
 #define MCU_IRQ_REGS		4
 #define MCU_REG_SYS_PWR		0x20
 #define  MCU_SYS_PWR_SLEEP	BIT(4)
@@ -393,6 +398,16 @@ static void ctr_lid_screen_off(struct ctr_lid *lid)
 	/*
 	 * Only "shell opened" may raise the MCU interrupt line while asleep;
 	 * the LCD/backlight acknowledgements of the writes below must not.
+	 *
+	 * N3DS_SLEEP_BUTTON_WAKE: when the shell is already open, the suspend
+	 * was not started by the lid driver but by Android itself (CM7's power
+	 * HAL writes "mem" to /sys/power/state when the screen turns off).
+	 * Keeping only shell-open unmasked would then make the console
+	 * unwakeable: the lid is already open, and every button is masked, so
+	 * nothing can ever assert the MCU line.  Leave HOME unmasked in that
+	 * case (Gingerbread treats HOME as a wake key, and unlike POWER it is
+	 * not wired to /bin/shutdown); the LCD ack bits (24-29) and the power
+	 * button stay masked either way.
 	 */
 	lid->irq_mask_saved = true;
 	for (i = 0; i < MCU_IRQ_REGS; i++) {
@@ -405,6 +420,8 @@ static void ctr_lid_screen_off(struct ctr_lid *lid)
 	if (lid->irq_mask_saved) {
 		u32 sleep_mask = ~(u32)MCU_IRQ_SHELL_OPEN;
 
+		if (!READ_ONCE(lid->closed))
+			sleep_mask &= ~(u32)(MCU_IRQ_HOME | MCU_IRQ_HOME_REL);
 		for (i = 0; i < MCU_IRQ_REGS; i++)
 			regmap_write(lid->map, MCU_REG_IRQ_MASK + i,
 				     (sleep_mask >> (8 * i)) & 0xff);
