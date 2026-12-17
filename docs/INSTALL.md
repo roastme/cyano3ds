@@ -20,6 +20,15 @@ where the kernel messages appear.
 > - make sure one boot slot still points at your normal `boot.firm` (Luma3DS).
 >   You will use it to get back.
 
+## In this guide
+
+1. Assemble the card contents and copy them to the SD card (sections 1–2).
+2. Run the ext4 installer once — required since 0.3.0 (section 2).
+3. Boot Android and what to expect on first boot (sections 3–4).
+4. Logs, installing apps, where `/data` lives, sleep and diagnostics
+   (sections 5–8).
+5. Troubleshooting (section 9).
+
 ## 1. Assemble the card contents
 
 Build the port (see [BUILD.md](BUILD.md)), then assemble the staging tree:
@@ -181,9 +190,15 @@ hold **START** at power-on to use Luma3DS' chainloader.
 3. The **bottom screen** becomes the Android UI: ADWLauncher, the status bar
    and the notification shade.
 
-The first boot is slow — Dalvik pre-optimises the whole system and
-`PackageManager` scans every package. A couple of minutes is normal. The
-result is cached on the card (`android/dalvik.tar`), so later boots are faster.
+The first boot is slow either way — Dalvik pre-optimises the whole system
+and `PackageManager` scans every package. A couple of minutes is normal.
+Where the optimised cache lives depends on the card:
+
+- **ext4 card (normal since 0.3.0):** the cache stays in
+  `/data/dalvik-cache` on the ext4 partition, so later boots reuse it
+  directly.
+- **FAT-only bring-up card:** `/data` is RAM, so the boot stage saves the
+  cache to `android/dalvik.tar` on the card and restores it next boot.
 
 **Do not power off while the top screen is counting packages.**
 
@@ -220,7 +235,9 @@ not run on the ARM11.
 
 Apps are installed, not auto-launched: open them from the launcher.
 
-**`/data` persistence.** On the ext4 card made by the installer, `/data` is a
+## 7. Where your settings live (`/data`)
+
+On the ext4 card made by the installer, `/data` is a
 normal ext4 directory: settings, accounts, Wi-Fi networks and installed apps
 survive a reboot or a power cut, and there is no tar snapshot to save. The RAM
 `/data` path (a FAT-only bring-up card with `CYANO3DS/allow-fat-boot`) still
@@ -232,6 +249,8 @@ most the last minute.
 
 The card is also Android's external storage (`/mnt/sdcard`): the Camera saves
 to `DCIM/Camera`, and the Gallery and Music apps find files there.
+
+## 8. Sleep, screen timeout and diagnostics
 
 **Sleep:** closing the lid puts the console to sleep; opening it wakes it.
 This is a screen-off sleep: the backlights go off, the power LED breathes
@@ -262,7 +281,7 @@ and errors live; put a logcat level letter (`V D I W E F`) in
 `CYANO3DS/console-log` to change it, or create `CYANO3DS/noconsolelog` to turn
 it off.
 
-## 7. Troubleshooting
+## 9. Troubleshooting
 
 | Symptom | Likely cause |
 | --- | --- |

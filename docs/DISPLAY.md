@@ -1,5 +1,17 @@
 # The Nintendo 3DS display
 
+**TL;DR.** The 3DS panels are wired portrait: the framebuffer the LCD scans
+is 240 px per scanline even though the visible bottom screen is 320×240
+landscape. So `ctr_lcd_fb` shows Android a normal 320×240 RGB565 fbdev and
+rotates each finished frame 90° on the way to the panel. The driver keeps
+the bootloader's panel timing and scanout format (24bpp BGR, stride 720)
+and writes only the two framebuffer addresses and the flip bit — rewriting
+the format or timing registers garbles the panel.
+
+First-read path: this summary, then §1 Orientation, §3 The mapping, §4
+(trust the table) and §5. §2 is the evidence trail and can be skipped until
+something looks wrong; §6 is the hardware test; §7 covers backlight.
+
 Sources: 3dbrew/libctru, and the readable drivers (`firm_linux_loader`, `libctru`).
 
 ## 1. Orientation
@@ -12,7 +24,11 @@ Bottom screen: panel 320x240 (landscape, normal holding),
 framebuffer **240x320**.
 Top screen: panel 400x240 per eye, framebuffer **240x400**.
 
-## 2. The evidence
+## 2. Reference: the evidence for the portrait layout
+
+Five independent sources agree that the scanout buffer is portrait
+(240 px/line). This section records them so the conclusion in §1 does not
+have to be re-derived.
 
 ### 2.1 libctru (the canonical 3DS homebrew library)
 
@@ -382,7 +398,7 @@ top panel can still be changed alone with `echo 64 >
 /sys/class/backlight/ctr-top/brightness` from a root shell (or the card flag
 before Android starts).
 
-### 7.1 Automatic brightness (time-of-day policy)
+### Automatic brightness (time-of-day policy)
 
 **Off in the released builds.**  The feature works, but its five
 steps were worse than the manual slider, so `framework-res.apk` now ships
@@ -404,25 +420,17 @@ python3 port/scripts/patch-framework-res.py fr.apk fr-auto.apk   # sets the bool
 `config.xml` in the resource overlay, where the same bool is `false` and the
 arrays are kept.
 
-**There is no ambient-light sensor this kernel can read.**  The working
-assumption in the task brief was right, with one nuance that matters for
-honesty:
+**There is no ambient-light sensor this kernel can read**, so automatic
+brightness here is a **time-of-day policy**, not a light loop:
 
-* 3dbrew's *Hardware* page lists exactly two motion sensors in the
-  specifications table — the ST LIS331DH accelerometer and the InvenSense gyro
-  — and its MCU section enumerates the MCU's I2C slaves (fuel gauge,
-  accelerometer, PMIC); the SoC's I2C bus carries the MCU, LCD, cameras and the
-  New 3DS QTM.  There is no light sensor on either bus, and the MCU command
-  set has no ambient-light read.
-* The New 3DS and New 3DS XL **do** have an "Auto-Brightness" feature.  It is
-  not a separate ALS: Nintendo reuses the inner face-tracking camera as the
-  light sensor ("The sensor is also used as an ambient light sensor for
-  automatic brightness adjustment", Wikipedia *New Nintendo 3DS*).  The New
-  2DS XL has no inner camera and Nintendo's support page says Auto-Brightness
-  is unavailable on it — the two facts fit each other.
-* This port does not run the camera as a lux meter, so there is no lux value
-  to expose from hardware.  Automatic brightness here is therefore a
-  **time-of-day policy**.  The Android side is still the real path: the
+* No light sensor appears on either I2C bus (MCU: fuel gauge,
+  accelerometer, PMIC; SoC: MCU, LCD, cameras, QTM), and the MCU command
+  set has no ambient-light read (3dbrew, *Hardware* / *MCU Services*).
+* The New 3DS/XL "Auto-Brightness" feature reuses the inner face-tracking
+  camera as its light sensor — which is why it does not exist on the New
+  2DS XL, which has no inner camera.
+* This port does not run a camera as a lux meter, so there is no hardware
+  lux value to expose.  The Android side is still the real path: the
   sensors HAL exposes a `SENSOR_TYPE_LIGHT` device, and CM7's
   `PowerManagerService` performs the lux -> backlight mapping and hysteresis
   exactly as it does for a phone.  The HAL's sensor is named

@@ -4,6 +4,20 @@ Cyano3DS is assembled from four pieces: the Linux kernel, the ARM9/ARM11
 firmware, the CyanogenMod 7.2 userspace and the initramfs/boot stage. The
 scripts live in `port/scripts/`.
 
+**Build order** (the steps below are numbered in this order):
+
+1. **Step 0–1** — set up the host and fetch the sources.
+2. **Step 2** — kernel → `out/zImage`, `out/nintendo3ds_ktr.dtb`.
+3. **Step 3** — FIRM payload + ARM9 firmware → `out/Cyano3DS.firm`,
+   `out/arm9linuxfw.bin`.
+4. **Step 4** — dump the Wi-Fi firmware blobs from your console. Do this
+   before step 6: the initramfs stage refuses to build without them.
+5. **Step 5** — CM7.2 userspace (hours on the first run, resumable) →
+   `out/android/{system,data}.img`.
+6. **Step 6** — initramfs/boot stage → `out/initramfs.cpio.gz`.
+7. **Step 7** — assemble the SD card staging tree under `out/sd/`, and
+   build the ext4 installer (required since 0.3.0).
+
 The build runs on Linux (Ubuntu). **Both checkouts — this repo and the
 kernel tree — must live on a Linux filesystem**, not on NTFS — a checkout on
 `/mnt/c` fails because the kernel contains files whose names (for example
@@ -11,20 +25,19 @@ kernel tree — must live on a Linux filesystem**, not on NTFS — a checkout on
 
 ## 0. Layout and prerequisites
 
-Pick these directories and use them for every step below. Every script takes
-its paths from the environment or its arguments, and the defaults agree:
-kernel, loader and initramfs artifacts go to `$HOME/p3ds/dist` unless you pass
-an argument, and the CM7 packaging and card staging read `<repo>/out`. Pass
-`<repo>/out` explicitly for the kernel, loader and initramfs when you want
-`mksd.sh` to find them.
+Pick these directories and use them for every step below. One thing to know
+up front: the kernel, loader and initramfs scripts default to writing
+`$HOME/p3ds/dist`, while the CM7 packaging and `mksd.sh` read `<repo>/out`.
+So pass `"$OUT"` (= `<repo>/out`) explicitly to steps 2, 3 and 6, as the
+commands below do — otherwise `mksd.sh` will not find their output.
 
 ```bash
 REPO=~/cyano3ds               # this checkout
 KDIR=~/p3ds/src/linux-5.11.22  # vanilla Linux 5.11.22 + the 3DS port (see step 1)
 SRCDIR=~/p3ds/src             # small linux-3ds repos live here (see step 3)
 OUT=$REPO/out                 # every build artifact lands here
-CM7_DIR=~/p3ds/cm7            # CM7.2 source tree (step 4); about 90 GB with out/
-LOCAL=~/.cache/cm7-rootless   # Ubuntu 12.04 chroot + tools (step 4); about 4 GB
+CM7_DIR=~/p3ds/cm7            # CM7.2 source tree (step 5); about 90 GB with out/
+LOCAL=~/.cache/cm7-rootless   # Ubuntu 12.04 chroot + tools (step 5); about 4 GB
 ```
 
 **Nothing in the build needs root.** The only root step is installing the host
@@ -71,7 +84,7 @@ sudo apt-get install -y --no-install-recommends \
   name, so there is nothing to install by hand. Override the source with
   `FIRMTOOL_REPO=`.
 - `python3-venv` is required for that venv.
-- `default-jre-headless` + `zip` are for `PortHelper` (step 5): without Java
+- `default-jre-headless` + `zip` are for `PortHelper` (step 6): without Java
   the initramfs still builds, but the keep-awake helper is skipped and the
   screen will time out on device.
 
@@ -81,16 +94,16 @@ Three things are set up once in the checkout (none of them is in git):
 cd "$REPO"
 mkdir -p src tools firmware/ath6k/AR6002/nwm
 
-# 1. The port's Android staging files live in port/android-staging, but
+# a. The port's Android staging files live in port/android-staging, but
 #    apply-kernel-port.sh and mkinitramfs.sh look for them under src/.
 #    Link them into place:
 ln -sfn ../port/android-staging src/android-staging
 
-# 2. Static armel busybox sources — mkinitramfs.sh builds a static busybox
+# b. Static armel busybox sources — mkinitramfs.sh builds a static busybox
 #    from this tarball automatically on its first run:
 wget -P src https://busybox.net/downloads/busybox-1.36.1.tar.bz2
 
-# 3. smali — mkinitramfs.sh assembles port/initramfs/PortHelper.smali with it.
+# c. smali — mkinitramfs.sh assembles port/initramfs/PortHelper.smali with it.
 #    The Maven Central jar has no Main-Class manifest and needs its deps,
 #    so build a fat executable jar (one-time):
 bash port/scripts/build-smali-jar.sh
@@ -124,7 +137,8 @@ The kernel is **vanilla Linux 5.11.22** with two patch layers on top:
    `MAINTAINERS`. It is tracked in this repo as
    `port/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch`
    (43 files, +5703/−1, 157 943 B, md5 `207d6cd4c23e916c45355a33ba68f5bb`,
-   sha256 `0fdf436673e22566c2441307225a0fb77ea077e675b82a1995d4d3ac73fe827f`)
+   sha256 `0fdf436673e22566c2441307225a0fb77ea077e675b82a1995d4d3ac73fe827f`;
+   the hashes are provenance only — you do not need them to build)
    and installed by `port/scripts/apply-linux3ds-delta.sh`;
 2. the **Cyano3DS overlay** (ashmem, binder, `/dev/log`, the LCD/backlight
    drivers, Wi-Fi, the DTS changes, …) — installed by
@@ -198,6 +212,12 @@ New 2DS XL).
 
 ### Timekeeping (CONFIG_CTR_TIME=y)
 
+**In short:** stock 5.11 has no usable high-resolution clocksource on this
+hardware, so timers run on the 10 ms tick and two drivers that need
+sub-tick sleeps (audio capture, camera) miss their deadlines. `ctr_time.c`
+fixes this by reading the ARM9 firmware's free-running timer block as the
+clocksource. The rest of this section is the evidence and the details.
+
 The TWD at
 `0x17E00600` is the clockevent, and 5.11 has no TWD clocksource (upstream
 dropped it because one down-counter cannot be both).  The kernel therefore
@@ -254,7 +274,40 @@ builds the FIRM payload. `Cyano3DS.firm` loads
 `linux/{zImage,nintendo3ds_ktr.dtb,initramfs.cpio.gz,arm9linuxfw.bin}` from
 the SD card.
 
-## 4. CyanogenMod 7.2 userspace
+## 4. Firmware blobs for Wi-Fi (required by step 6)
+
+Cyano3DS ships no Nintendo firmware. A Wi-Fi-capable build needs four blobs
+from the console's own **NWM** system module. This step comes early because
+the initramfs stage (step 6) refuses to build without them; only an
+`ALLOW_NO_WIFI_FW=1` bring-up build omits Wi-Fi.
+
+1. Dump the NWM title with GodMode9 using
+   `port/gm9/DumpNWMWifi.lua` (it writes the decrypted `.code` to
+   `0:/gm9/out/wifi/`). See [port/gm9/README.md](../port/gm9/README.md).
+2. Carve the blocks on the PC (this writes `stub_data.bin`, `stub_code.bin`,
+   `database.bin`, `main_type1/4/5.bin` plus `blocks.json` into a
+   `<name>.code.blocks/` directory next to the input):
+
+   ```bash
+   python3 port/scripts/nwm-extract.py nwm_*.code
+   ```
+
+3. Install the four files `mkinitramfs.sh` looks for — either into the
+   checkout default or anywhere pointed at by `NWM_DIR`:
+
+   ```bash
+   mkdir -p firmware/ath6k/AR6002/nwm
+   cp <name>.code.blocks/{stub_data.bin,stub_code.bin,main_type4.bin,database.bin} \
+      firmware/ath6k/AR6002/nwm/
+   # optional: also copy main_type1.bin alongside for A/B runs
+   ```
+
+   They are installed at `/lib/firmware/ath6k/AR6002/nwm/` in the initramfs.
+
+Why Type4 (not Type1), why the generic AR6002 firmware will not work, and
+how the chip boots from these blobs are explained in [WIFI.md](WIFI.md).
+
+## 5. CyanogenMod 7.2 userspace
 
 CM7.2 does not build on a modern host (make 4.x, Python 3 and JDK 17 all break
 it). The working setup is a **Ubuntu 12.04 chroot** with the `repo` tool,
@@ -296,7 +349,7 @@ bash port/scripts/cm7-rootless.sh run 'cmd'        # any command inside the 12.0
 is needed here). Dropping APKs into `sd-staging/CYANO3DS/` before running it
 bakes them into `/system`; the directory is optional and may not exist.
 
-## 5. Initramfs
+## 6. Initramfs
 
 ```bash
 bash port/scripts/mkinitramfs.sh "$OUT"   # -> out/initramfs.cpio.gz
@@ -309,19 +362,19 @@ child (not PID 1), mounts `/system` from the image, seeds `/data`, installs
 APKs dropped in `CYANO3DS/` on the card, and keeps a log on the SD card. It
 asserts the 8 MiB initramfs size limit that `firm_linux_loader` enforces.
 
-Wi-Fi firmware is required: without the four NWM blobs from step 7
+Wi-Fi firmware is required: without the four NWM blobs from step 4,
 `mkinitramfs.sh` stops with an error instead of packing a card that cannot
-bring up Wi-Fi (that is how the v0.3.0-beta card shipped with a dead radio).
-For an initramfs-only bring-up build set `ALLOW_NO_WIFI_FW=1`.
+bring up Wi-Fi. For an initramfs-only bring-up build set
+`ALLOW_NO_WIFI_FW=1`.
 
-## 6. Assemble the SD card
+## 7. Assemble the SD card
 
 ```bash
 bash port/scripts/mksd.sh --with-android     # -> out/sd/
 ```
 
 `mksd.sh` reads the artifacts from `<repo>/out`, which is why steps 2, 3 and
-5 must all be told to write there (`"$OUT"`). `out/sd/` is a directory tree;
+6 must all be told to write there (`"$OUT"`). `out/sd/` is a directory tree;
 copy its contents to the root of the SD card. See
 [docs/INSTALL.md](INSTALL.md).
 
@@ -356,38 +409,6 @@ old-3DS loader copy (always `nintendo3ds_ctr.dtb`), and writes
 ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 ```
 
-## 7. Firmware (required — Wi-Fi only)
-
-Cyano3DS ships no Nintendo firmware. A Wi-Fi-capable build needs four blobs
-from the console's own **NWM** system module. The initramfs stage refuses to
-build without them; only an `ALLOW_NO_WIFI_FW=1` bring-up build omits Wi-Fi.
-
-1. Dump the NWM title with GodMode9 using
-   `port/gm9/DumpNWMWifi.lua` (it writes the decrypted `.code` to
-   `0:/gm9/out/wifi/`).
-2. Carve the blocks on the PC (this writes `stub_data.bin`, `stub_code.bin`,
-   `database.bin`, `main_type1/4/5.bin` plus `blocks.json` into a
-   `<name>.code.blocks/` directory next to the input):
-
-   ```bash
-   python3 port/scripts/nwm-extract.py nwm_*.code
-   ```
-
-3. Install the four files `mkinitramfs.sh` looks for — either into the
-   checkout default or anywhere pointed at by `NWM_DIR`:
-
-   ```bash
-   mkdir -p firmware/ath6k/AR6002/nwm
-   cp <name>.code.blocks/{stub_data.bin,stub_code.bin,main_type4.bin,database.bin} \
-      firmware/ath6k/AR6002/nwm/
-   # optional: also copy main_type1.bin alongside for A/B runs
-   ```
-
-   They are installed at `/lib/firmware/ath6k/AR6002/nwm/` in the initramfs.
-
-The details, including which NWM revision is needed, are in
-[docs/WIFI.md](WIFI.md).
-
 ## Troubleshooting
 
 | Symptom | Cause / fix |
@@ -395,8 +416,8 @@ The details, including which NWM revision is needed, are in
 | `apply-kernel-port.sh` fails on `cd .../src` or misses `ashmem-*.c` | Step 0 symlink missing — create `src/android-staging` pointing at `port/android-staging`. |
 | `mkinitramfs.sh` cannot find `busybox-1.36.1.tar.bz2` | Step 0 download missing — fetch it into `src/`. |
 | `could not build porthelper.jar` warning | Java/smali/zip missing — install `default-jre-headless` + `zip`, fetch `tools/smali.jar` (step 0). The build still completes, but the screen will time out on device. |
-| `no .../stub_code.bin (ath6k will fail its firmware load)` | No Wi-Fi blobs — expected without step 7. The build still boots; only Wi-Fi is missing. To silence it, provide `NWM_DIR` or `firmware/ath6k/AR6002/nwm/`. |
-| `mksd.sh: missing ... (run the build scripts first)` | The kernel, loader and initramfs artifacts went to `~/p3ds/dist` (the script defaults). Re-run steps 2, 3 and 5 with `"$OUT"` set to `$REPO/out`. |
+| `mkinitramfs.sh` stops: no NWM Wi-Fi blobs | Step 4 not done. Dump and carve the blobs, then put `stub_data.bin`, `stub_code.bin`, `main_type4.bin` and `database.bin` in `firmware/ath6k/AR6002/nwm/` (or set `NWM_DIR`). `ALLOW_NO_WIFI_FW=1` builds an initramfs without Wi-Fi, for bring-up only. |
+| `mksd.sh: missing ... (run the build scripts first)` | The kernel, loader and initramfs artifacts went to `~/p3ds/dist` (the script defaults). Re-run steps 2, 3 and 6 with `"$OUT"` set to `$REPO/out`. |
 | Kernel checkout on `/mnt/c` fails with odd filename errors | NTFS limitation — move the checkout and `$KDIR` onto a Linux filesystem (step 0). |
 | `debootstrap`: `Release signed by unknown key (key id 40976EAF437D05B5)` | The host's `ubuntu-archive-keyring` no longer trusts the 2012-era precise signing key. Re-add the old key to `/usr/share/keyrings/ubuntu-archive-keyring.gpg` (or use `debootstrap --no-check-gpg`). |
 | `repo: error: Python 2 is no longer supported` | The sync must run on the host with Python 3 (`cm7-rootless.sh sync`). Do not run `repo` inside the Python 2 chroot. |

@@ -9,6 +9,17 @@ This document is the technical record of the CM7 port. For the display and
 Wi-Fi bring-up, see [DISPLAY.md](DISPLAY.md) and [WIFI.md](WIFI.md); for the
 hard limits, [SCOPE.md](SCOPE.md).
 
+**How to read it:** *Building*, *Build pitfalls* and each subsystem's first
+paragraph are the short version. The long register-level detail — the SMP
+analysis, the sensor axis derivation and calibration, and the camera
+`media_profiles.xml` history — is reference material; skip it on a first
+read and come back when something breaks.
+
+**Status in one line:** boots to ADWLauncher + SystemUI with touch, buttons,
+audio, battery, lid sleep (emulator-verified), Wi-Fi (association + DHCP;
+long-term stability unverified) and cameras. The microphone is unreliable
+and only one CPU core is brought up. Details: *Status* at the end.
+
 ## What CM7.2 needs from the platform
 
 CM7 is API 10, 32-bit binder protocol 7, and uses the old `/dev/log` logging
@@ -46,7 +57,7 @@ The chroot and the CM7.2 tree are one-time, cached state. `cm7-rootless.sh`
 creates them once and resumes them. It needs no root: the chroot runs under
 `proot`, and debootstrap's first stage runs under `fakeroot`. The stages are
 `tools`, `bootstrap`, `chroot`, `sync`, `port`, `build` and `package`, and
-`run 'cmd'` runs a command inside the chroot. See [BUILD.md](BUILD.md) step 4.
+`run 'cmd'` runs a command inside the chroot. See [BUILD.md](BUILD.md) step 5.
 
 ```bash
 bash port/scripts/cm7-rootless.sh                 # tools, bootstrap, chroot, sync
@@ -129,6 +140,14 @@ The kernel is the base port plus the CM7-relevant fixes:
   `sensors.nintendo3ds` HAL.
 
 ## CPU cores and SMP
+
+**In short:** the hardware has 4 cores (New 3DS) / 2 (Old 3DS), but the
+release kernel passes `maxcpus=1`, so only one core comes up. Enabling the
+rest needs two independent fixes — a loader fix so CPU1 acknowledges its
+boot interrupt, and a userspace rebuild so bionic uses the hardware TLS
+register — plus, ideally, the SMP memory-barrier rebuild described at the
+end of this section. The L2 cache is a separate experiment, not part of
+enabling SMP. The rest of this section is the analysis behind that summary.
 
 The hardware really is multi-core: 3dbrew lists the Old 3DS as **2x ARM11
 MPCore + 2x VFPv2 at 268 MHz** and the New 3DS as **4x MPCore/VFPv2, up to
@@ -241,6 +260,12 @@ block at 0x10162000, drained by a 1 ms timer) as the card's ALSA capture
 stream, which `AndroidCapture` in `asound.conf` already points at.
 
 ## Camera
+
+**Bottom line:** a source-built image has a working camera — the real HAL
+is baked into `system.img` (first paragraph below). The
+`CYANO3DS/libcameraservice.so` card file mentioned later is a test
+override for trying a new HAL without rebuilding the image; the release
+zip does not contain it and does not need to.
 
 `ctr_cam.c` is Android3DS/Octoblimp's MT9V113 capture driver (`/dev/ctr_cam`,
 one YUYV frame per `read()`). The released image is built with the **stub**
@@ -381,6 +406,13 @@ is 20 ms for the accelerometer, 10 ms for the gyroscope), and reports standard
 ITG-1010 and 0.001221730 on the L3GD20H, and `in_anglvel_scale` reports
 whichever part was found.
 
+### Reference: axis mapping and calibration
+
+The rest of this sensor detail is reference material — how the raw chip
+axes become Android axes, and how the zero-rate offset is calibrated. The
+one formula to know is `accel = gyro = (-raw_x, +raw_y, -raw_z) × scale`
+(below).
+
 The chip axes are not the Android screen axes. Azahar documents the console's
 motion frame in `core/frontend/input.h` (x+ = D-pad left, y+ = out of the
 touch screen, z+ = D-pad up) and `hid.cpp` converts it to the registers as
@@ -449,19 +481,33 @@ zero-rate calibration was not applied.
 
 ## First boot
 
-- The boot stage pre-optimises the system apps and saves the result to
-  `android/dalvik.tar`, so the first boot is slow and later boots are faster.
-- **`/data` is a small tmpfs**, seeded from `data.img` and restored from the
-  `android/data-cm7*.tar` saves (see [INSTALL.md](INSTALL.md)). Watch
-  `No space left on device` in the logs.
+- The first boot is slow: the boot stage pre-optimises the system apps
+  (Dalvik dexopt) and `PackageManager` scans every package. Don't power off
+  while the top screen is counting packages.
+- **Where `/data` lives depends on the card** (see
+  [INSTALL.md](INSTALL.md#7-where-your-settings-live-data)):
+  - since 0.3.0 the normal case is an **ext4 partition** — `/data` is
+    persistent, `/system` is read from it, and the dexopt cache stays in
+    `/data/dalvik-cache`;
+  - on a FAT-only bring-up card (`CYANO3DS/allow-fat-boot`) `/data` is a
+    tmpfs seeded from `data.img` and restored from the
+    `android/data-cm7*.tar` saves, with the dexopt cache in
+    `android/dalvik.tar`. Watch for `No space left on device` in the logs.
 - CM ships extras that need hardware the 3DS does not have (DSPManager, FM,
-  camera, Bluetooth, CMStats/updates, `rild`). They should fail gracefully;
-  anything that crash-loops can be removed from `/system/app`.
+  Bluetooth, CMStats/updates, `rild`). They should fail gracefully; anything
+  that crash-loops can be removed from `/system/app`.
 
 ## Status
 
 - Boots to ADWLauncher + SystemUI; Settings, Contacts and Calculator run.
-- Touch, buttons, audio, the microphone, the battery indicator, Wi-Fi, lid
-  sleep, the cameras and the accelerometer/gyroscope work.
-  `CYANO3DS/selftest.txt`, written after each boot, checks most of them.
+- Touch, buttons, audio playback, the battery indicator, cameras and the
+  accelerometer/gyroscope work. `CYANO3DS/selftest.txt`, written after each
+  boot, checks most of them.
+- Wi-Fi associates and gets a DHCP lease; long-term link stability on
+  hardware is unverified. See [WIFI.md](WIFI.md).
+- Lid sleep is verified in the 3Beans emulator, not yet on physical
+  hardware.
+- The microphone is unreliable (see [README.md](../README.md)).
+- Only one CPU core is brought up (`maxcpus=1`); see *CPU cores and SMP*
+  above.
 - No GPU, no second Android screen — see [SCOPE.md](SCOPE.md).

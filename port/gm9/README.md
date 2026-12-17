@@ -57,4 +57,4 @@ confirm the code base was found correctly.
 Copy the carved `stub_data.bin`, `stub_code.bin`, `main_type4.bin` and
 `database.bin` into `firmware/ath6k/AR6002/nwm/` in the checkout (or set
 `NWM_DIR` to the directory holding them) so `mkinitramfs.sh` picks them up.
-See [docs/BUILD.md](../../docs/BUILD.md#7-firmware-optional-wi-fi-only).
+See [docs/BUILD.md](../../docs/BUILD.md#4-firmware-blobs-for-wi-fi-required-by-step-6).

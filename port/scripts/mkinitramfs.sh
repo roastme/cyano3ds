@@ -130,7 +130,7 @@ elif [ "${ALLOW_NO_WIFI_FW:-0}" = 1 ]; then
 else
 	echo "    ERROR: the NWM Wi-Fi blobs are missing from $NWM" >&2
 	echo "           (need stub_data.bin, stub_code.bin, main_type4.bin and database.bin)." >&2
-	echo "           See docs/BUILD.md step 7; or set NWM_DIR, or ALLOW_NO_WIFI_FW=1" >&2
+	echo "           See docs/BUILD.md step 4; or set NWM_DIR, or ALLOW_NO_WIFI_FW=1" >&2
 	echo "           for an initramfs-only bring-up build.  Refusing to pack a" >&2
 	echo "           card that cannot bring up Wi-Fi." >&2
 	exit 1

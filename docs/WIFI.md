@@ -1,9 +1,19 @@
 # Wi-Fi on the Nintendo 3DS (Atheros AR6014G on SDIO)
 
 Wi-Fi works in Android (CM7.2): the console joins open and WPA/WPA2-Personal
-networks, gets a DHCP lease and hands it to Android.  Almost everything about
-the chip is undocumented upstream, so this document describes how the
-AR6014G is powered, driven and fed its firmware.
+networks, gets a DHCP lease and hands it to Android. Long-term link
+stability on real hardware is not yet fully verified (one hardware run lost
+the link ~2 s after association, before DHCP finished — see §7 for the scan
+behaviour that addresses this).
+
+**TL;DR.** The chip is an Atheros **AR6014G** (AR6002/"hw2" family) on its
+own SDIO host. No mainline or generic firmware works on it: the driver is
+the resurrected pre-mainline staging AR6K, and at every power-up it uploads
+**Nintendo's own NWM firmware blocks** (carved from your console — see
+[BUILD.md](BUILD.md#4-firmware-blobs-for-wi-fi-required-by-step-6)) into the
+chip's RAM over BMI. Almost everything about the chip is undocumented
+upstream, so the rest of this document is the record of how it is powered,
+driven and fed its firmware, and how to debug it when it does not come up.
 
 ## 1. The hardware
 
@@ -101,28 +111,16 @@ image (and keeps `main_type1.bin` alongside for A/B runs when present).
 
 ### Getting it
 
-The port has no NAND driver, so the console itself cannot read the module:
-
-1. Dump it on the console with GodMode9 — `port/gm9/DumpNWMWifi.lua` (modern
-   GM9) or `port/gm9/DumpNWMWifi.gm9` (legacy) — which copies the NWM `.app`
-   and the decrypted, decompressed ExeFS `.code` to `0:/gm9/out/wifi/`.
-   See [port/gm9/README.md](../port/gm9/README.md).
-2. Carve the six Xtensa blocks (`stub_data`, `stub_code`, `database`,
-   `main_type1/4/5`) on the PC with `port/scripts/nwm-extract.py` (GBATEK
-   literal-pool recipe; the invariable block sizes — Stub.data `0x38`,
-   Stub.code `0x316`, Database `0x1E8` — validate the detected code base).
-   This writes `stub_data.bin`, `stub_code.bin`, `database.bin` and
-   `main_type1/4/5.bin` (plus `blocks.json`) into a `<name>.code.blocks/`
-   directory.
-3. Copy the four files the driver needs into `firmware/ath6k/AR6002/nwm/`
-   (or point `NWM_DIR` at a directory holding them): `stub_data.bin`,
-   `stub_code.bin`, `main_type4.bin` and `database.bin`, keeping
-   `main_type1.bin` alongside for A/B runs when present. Use the Type4
-   Main image: newer Type1 revisions hang (see GBATEK NWM). They are
-   installed into the initramfs at `/lib/firmware/ath6k/AR6002/nwm/`.
-
-See [BUILD.md](BUILD.md#7-firmware-optional--wi-fi-only).  Cyano3DS ships
-none of this: it is Nintendo firmware, dumped from your own console.
+The port has no NAND driver, so the console itself cannot read the module.
+The step-by-step dump/carve/copy procedure lives in
+[BUILD.md step 4](BUILD.md#4-firmware-blobs-for-wi-fi-required-by-step-6)
+(and [port/gm9/README.md](../port/gm9/README.md) for the GodMode9 side).
+In short: dump the NWM `.code` with GodMode9, carve the six Xtensa blocks
+with `port/scripts/nwm-extract.py`, and install `stub_data.bin`,
+`stub_code.bin`, `main_type4.bin` (not Type1 — newer revisions hang,
+above) and `database.bin` under `firmware/ath6k/AR6002/nwm/` (or point
+`NWM_DIR` there). Cyano3DS ships none of this: it is Nintendo firmware,
+dumped from your own console.
 
 ## 4. How the AR6014 boots: memory map and upload order
 
