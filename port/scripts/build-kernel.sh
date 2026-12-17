@@ -19,6 +19,11 @@ KD="${1:-${KD:-$HOME/p3ds/src/linux-3ds}}"
 OUT="${2:-${OUT:-$REPO/out}}"
 DEF=nintendo3ds_android_defconfig
 
+# Resolve OUT to an absolute path before cd'ing into the kernel tree; a
+# relative OUT ("out") would otherwise resolve inside $KD, not the caller.
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"
+
 export ARCH=arm
 export CROSS_COMPILE=arm-linux-gnueabi-
 
