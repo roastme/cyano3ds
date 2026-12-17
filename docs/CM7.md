@@ -256,9 +256,13 @@ cache's own invalidate+enable sequence.  Our kernel leaves it unmanaged, so
 SMP coherency stays SCU-only.  Treat L2 as a separate performance experiment
 with its own A/B boot, not as part of enabling the cores.
 
-3Beans cannot validate any of this (one core, no gyro model, no ARM9 timer).
-The check is on the console: `smp: Brought up 4 CPUs` on a New 3DS (2 on an
-Old 3DS), a normal boot to the launcher, then `CYANO3DS/selftest.txt`.
+3Beans validates the core bring-up and UI boot on both New 3DS (4 CPUs) and
+Old 3DS (2 CPUs) once the fork's one-line `ArmInterp::unhalt()` scheduler fix
+is applied (resume at `core.globalCycles`, not 0; otherwise SMP wakeups rewind
+`globalCycles` and starve END_FRAME). It still has no gyro model or ARM9
+timer. The check is on the console: `smp: Brought up 4 CPUs` on a New 3DS
+(2 on an Old 3DS), a normal boot to the launcher, then
+`CYANO3DS/selftest.txt`.
 
 ## Graphics
 
@@ -534,6 +538,7 @@ zero-rate calibration was not applied.
   hardware.
 - The microphone is unreliable (see [README.md](../README.md)).
 - Only one CPU core is brought up in the shipped release (`maxcpus=1`); the
-  current tree removes it pending a rebuild + hardware test.  See
-  *CPU cores and SMP* above.
+  current tree removes it.  CI-built CM7 (4 CPUs) and CM6 (2 CPUs) images
+  boot to the launcher in 3Beans with the fork's `ArmInterp::unhalt()` fix;
+  a hardware test is still pending.  See *CPU cores and SMP* above.
 - No GPU, no second Android screen — see [SCOPE.md](SCOPE.md).
