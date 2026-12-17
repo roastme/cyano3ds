@@ -114,6 +114,8 @@ python3 "$REPO/port/scripts/fix-cm7-wpa-wext.py" "$CM6_DIR"
 python3 "$REPO/port/scripts/fix-cm6-oomadj.py"   "$CM6_DIR"
 # keep 3 hidden apps instead of 15
 python3 "$REPO/port/scripts/fix-cm6-lowmem.py"   "$CM6_DIR"
+# ARMv6K SMP: hardware TLS in Thumb-1 (kuser helper) + mpcore CPU target
+python3 "$REPO/port/scripts/fix-smp-armv6k.py"   "$CM6_DIR"
 
 say "9/9  installd: dexopt child keeps root (ext4 /data pre-dexopt skip)"
 # A non-root dexopt SIGSEGVs on this port.  With a persistent ext4 /data the

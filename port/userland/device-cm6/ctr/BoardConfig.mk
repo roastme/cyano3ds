@@ -12,6 +12,10 @@
 
 TARGET_ARCH                := arm
 TARGET_ARCH_VARIANT        := armv6-vfp
+# ARM11 MPCore = ARMv6K: -mcpu=mpcore emits .arch armv6k so the hardware TLS
+# register access (mrc p15, 0, r0, c13, c0, 3) assembles; arm1136jf-s (the
+# armv6-vfp default) is plain ARMv6J and rejects it.
+TARGET_ARCH_VARIANT_CPU    := mpcore
 TARGET_CPU_ABI             := armeabi
 TARGET_BOARD_PLATFORM      := ctr
 

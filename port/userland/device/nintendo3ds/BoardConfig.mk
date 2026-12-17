@@ -23,6 +23,11 @@ LOCAL_PATH := $(call my-dir)
 
 TARGET_ARCH            := arm
 TARGET_ARCH_VARIANT    := armv6-vfp
+# The CPU is an ARM11 MPCore = ARMv6K, not the plain ARMv6J (arm1136jf-s)
+# that the armv6-vfp combo defaults to.  -mcpu=mpcore emits .arch armv6k,
+# which is what lets the assembler accept the hardware TLS register access
+# (mrc p15, 0, r0, c13, c0, 3) and the ARMv6 CP15 memory barriers.
+TARGET_ARCH_VARIANT_CPU := mpcore
 TARGET_CPU_ABI         := armeabi-v6l
 TARGET_CPU_ABI2        := armeabi
 
@@ -99,7 +104,11 @@ WIFI_DRIVER_MODULE_ARG      := ""
 BOARD_WEXT_NO_COMBO_SCAN    := true
 
 # --- Dalvik ----------------------------------------------------------------
-WITH_JIT                    := true
+# No JIT for the SMP build: Gingerbread's ARMv6 JIT emits Thumb-1 code, which
+# cannot encode the ARM-mode MCR barrier ARMv6K SMP needs (its armv6-vfp
+# ArchVariant #errors with ANDROID_SMP != 0).  The interpreter carries the
+# volatile-field barriers (port/scripts/fix-smp-armv6k.py).
+WITH_JIT                    := false
 ENABLE_JSC_JIT              := true
 JS_ENGINE                   := v8
 

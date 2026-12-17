@@ -104,6 +104,10 @@ python3 "$REPO/port/scripts/fix-cm7-throttle.py" "$CM7_DIR"
 # the source counterpart.
 python3 "$REPO/port/scripts/fix-cm7-theme-manager-gid.py" "$CM7_DIR"
 
+# --- ARMv6K SMP (hardware TLS in Thumb-1, CP15 memory barriers) -----------
+# BoardConfig sets ARCH_ARM_HAVE_TLS_REGISTER/TARGET_CPU_SMP and -mcpu=mpcore.
+python3 "$REPO/port/scripts/fix-smp-armv6k.py" "$CM7_DIR"
+
 say "4/4  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"
 if [ -f "$VS" ] && ! grep -q "cyanogen_nintendo3ds" "$VS"; then
