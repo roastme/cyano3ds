@@ -245,6 +245,14 @@ def patch_continuation_macro(text, name, macro):
 def fix_mterp(root):
     plat = root / "dalvik/vm/mterp/armv5te/platform.S"
     gen = root / "dalvik/vm/mterp/out/InterpAsm-armv6-vfp.S"
+    # Froyo (CM6) mterp predates the upstream ANDROID_SMP barrier macros: its
+    # platform.S has no SMP_DMB and its opcode files have no barrier includes.
+    # Nothing to patch there (only TLS/atomics matter on Froyo).
+    plat_bytes = plat.read_bytes() if plat.exists() else b""
+    if MARK.encode() not in plat_bytes and SMP_DMB_OLD.encode() not in plat_bytes:
+        print("    mterp: no upstream SMP_DMB macro (Froyo layout), skipped")
+        return
+
     for p in (plat, gen):
         if not p.exists():
             print(f"    {p.name}: absent, skipped")
@@ -269,13 +277,16 @@ def fix_mterp(root):
 
     if gen.exists():
         s = gen.read_text()
-        s2 = patch_continuation_macro(s, "OP_IPUT_OBJECT_VOLATILE", "SMP_DMB_R1")
-        s2 = patch_continuation_macro(s2, "OP_SPUT_OBJECT_VOLATILE", "SMP_DMB_R3")
-        if s2 == s:
-            print(f"    {gen.name}: handler barriers already patched")
+        if "/* continuation for OP_IPUT_OBJECT_VOLATILE */" not in s:
+            print(f"    {gen.name}: no volatile handlers, skipped")
         else:
-            gen.write_text(s2)
-            print(f"    {gen.name}: handler barriers patched")
+            s2 = patch_continuation_macro(s, "OP_IPUT_OBJECT_VOLATILE", "SMP_DMB_R1")
+            s2 = patch_continuation_macro(s2, "OP_SPUT_OBJECT_VOLATILE", "SMP_DMB_R3")
+            if s2 == s:
+                print(f"    {gen.name}: handler barriers already patched")
+            else:
+                gen.write_text(s2)
+                print(f"    {gen.name}: handler barriers patched")
 
 
 def main():
