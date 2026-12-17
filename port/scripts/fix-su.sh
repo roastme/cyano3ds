@@ -53,11 +53,25 @@ VARIANTS = {
                 after=bytes.fromhex("31ad049033a8fff7"),
                 sha_old="5dd0414935cd7429fc08f35b00779bc03f8ab45c3a6cefbc014f495332e89707",
                 sha_new="6f62cc8a2ee6499aea652f59468baeb1a47909edec8e26368d5066a9f710496d"),
+    # CM7 built with -mcpu=mpcore (ARMv6K SMP): the same blx atoi at 0x12ea,
+    # but the compiler's scheduling moved the following instructions.
+    "CM7-smp": dict(size=22236, off=0x12EA, old=bytes.fromhex("fff764ee"),
+                before=bytes.fromhex("7844fff760ee281c"),
+                after=bytes.fromhex("049033a8fff766ee"),
+                sha_old="79ab5aad9af50dd12788dcf53b1338b79ff96542781ae6a6c9f3dace4585098b",
+                sha_new="3325951f8a303dac3ef2f922b80be5f0e95b9949d59b7a3142bd439bcb97a6df"),
     "CM6": dict(size=26276, off=0x1288, old=bytes.fromhex("fff79eef"),
                 before=bytes.fromhex("3019fff706ef281c"),
                 after=bytes.fromhex("2dad03902fa8fff7"),
                 sha_old="cf57d8eb0f2c70973b6fb3677b43de9ee059f8fca3ba4fdf8bbd0ffca2b41629",
                 sha_new="ada23dbbcd9115fa0130a1705424ab0defae03a2351dd33f9476d75f5816faff"),
+    # CM6 built with -mcpu=mpcore (ARMv6K SMP): same blx atoi at 0x1288,
+    # compiler scheduling again shifts the following instructions.
+    "CM6-smp": dict(size=26272, off=0x1288, old=bytes.fromhex("fff79eef"),
+                before=bytes.fromhex("3019fff706ef281c"),
+                after=bytes.fromhex("03902fa8fff7a4ee"),
+                sha_old="73f63122ddceea35d0ae54801b9a08a4e3186dac8726a02f02a279d40a1bab72",
+                sha_new="df3a7002a39a984ba1b5be027d26701d20d13b90e4682935a1ab1ca5205351a3"),
 }
 
 # A from-source CM6 build compiles the source fix in activity.cpp
