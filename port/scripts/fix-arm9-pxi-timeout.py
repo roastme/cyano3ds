@@ -1,36 +1,16 @@
 #!/usr/bin/env python3
 """
+
 fix-arm9-pxi-timeout.py - bound the ARM9 PXI interrupt handler's FIFO waits
 
-WHY THIS EXISTS
----------------
-`arm9linuxfw`'s `on_pxi_recv()` (source/main.c) runs as the ARM9's PXI RX
-interrupt handler and services one FIFO word at a time.  Two of its waits are
-unbounded:
+on_pxi_recv() waits unbounded for TX space (read) and for the data word
+of a write, with IRQs off. If the ARM11 stops, the ARM9 never returns to
+its main loop and SD/virtio service stops.
 
-    case 0: // READ REGISTER
-        data = vman_reg_read(dev, reg);
-        while(pxi_is_tx_full());     // <-- unbounded, IRQs off
-        pxi_send(data);
-        break;
+This patch bounds both waits; on timeout the transaction is abandoned
+and the ARM11 side flushes the FIFOs and reports an I/O error.
 
-    case 1: // WRITE REGISTER
-        while(pxi_is_rx_empty());    // <-- unbounded, IRQs off
-        data = pxi_recv();
-
-If the ARM11 stops draining the TX FIFO (or never supplies the data word of a
-write), the ARM9 spins forever inside its own interrupt handler with interrupts
-disabled.  It then stops draining the PXI FIFO *and* never returns to its main
-loop, so the SD/MMC work (and the whole virtio bridge) stops - which on the
-ARM11 looks like the block layer hanging and the system freezing.  This is the
-same class of bug the SD/MMC busy-waits had (fix-arm9-sdmmc-timeout.py); these
-two were simply missed.
-
-This patch bounds both waits.  On timeout the handler abandons the transaction;
-the ARM11 side turns its own PXI timeout into an I/O error and flushes the FIFO
-so the two ends resynchronise.
-
-Idempotent: running it twice changes nothing.  main.c uses CRLF line endings.
+Idempotent. main.c uses CRLF.
 """
 
 import sys

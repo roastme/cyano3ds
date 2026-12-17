@@ -2,27 +2,18 @@
 # fix-cm7-theme-manager-gid.py - give com.tmobile.permission.ACCESS_DRM_THEME
 #                              a gid that exists
 #
-# Why: stock CM7 platforms.xml maps that permission to the group name
+# Stock CM7 platforms.xml maps that permission to the group name
 # "theme_manager", which does not exist in AID (android_filesystem_config.h
 # has no such entry and there is no /etc/group).  PackageManagerService
 # resolves it with Process.getGidForName(), which returns -1 for an unknown
 # name, and stores -1 as thememanager's only supplementary gid.
 #
 # Every fork of com.tmobile.thememanager (uid 1300, the only package granted
-# the permission) then dies in the zygote child:
+# the permission) then dies in setgroups(): Java -1 -> (gid_t)-1 ->
+# INVALID_GID -> EINVAL, and Dalvik aborts the child. PACKAGE_ADDED makes
+# that fire on every install. Latent upstream bug, not a port regression.
 #
-#     ActivityManager: Start proc com.tmobile.thememanager ... gids={-1}
-#     dalvikvm: cannot setgroups(): Invalid argument
-#     DEBUG: signal 11 (SIGSEGV), fault addr deadd00d.
-#
-# (Java -1 -> (gid_t)-1 -> make_kgid() is INVALID_GID -> the kernel's
-# setgroups() correctly returns EINVAL; Dalvik aborts the child.)  Because
-# thememanager is registered for PACKAGE_ADDED, this fired on *every* APK
-# install: ~10 s broadcast timeout, a full ANR dump, and ThemeChooser
-# unusable ("provider in dying process").  Same failure on every kernel;
-# latent upstream bug, not a port regression.
-#
-# Fix: name the numeric gid the permission was always meant to have -- the
+# Name the numeric gid the permission was meant to have -- the
 # shared-user uid 1300 (THEME_MAMANER_GUID in PackageManagerService).
 # Numeric strings bypass getgrnam() in android_util_Process.cpp (atoi), so
 # getGidForName("1300") returns 1300.  gids={1300} is redundant next to the

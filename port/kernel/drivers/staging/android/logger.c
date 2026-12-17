@@ -92,7 +92,7 @@ struct logger_log {
 #define LOGGER_BUFFER_SIZE	(64 * 1024)
 
 /*
- * ARM9 black-box capture (option B): mirror the record into the display
+ * ARM9 black-box capture: mirror the record into the display
  * driver's black-box page, in this caller's own context, so Android's log
  * survives a wedged tmpfs/SD path (see ctr_lcd_fb.c).
  */
@@ -104,12 +104,10 @@ static struct logger_log *file_to_log(struct file *file)
 }
 
 /*
- * Ring validation (caller holds log->lock).  The first hardware guard
- * only checked buffer != NULL and head/tail < size, and hardware still
- * panicked twice in logger_write_iter at buffer+head (at
- * ~1355 s and ~1377 s uptime, different kernels): those checks held,
- * so the wild field was the buffer pointer (or size) itself - or the
- * mapping behind a sane-looking pointer is gone.  Validate the whole
+ * Ring validation (caller holds log->lock).  Checking only
+ * buffer != NULL and head/tail < size is not enough: the buffer pointer
+ * (or size) itself can be wild, and the mapping behind a sane-looking
+ * pointer can be gone.  Validate the whole
  * set (page-aligned vmalloc buffer, exact size, in-range indices);
  * on any mismatch print every field - that print is what names the
  * culprit - drop the ring and allocate a fresh one.  Length reads and
@@ -229,9 +227,7 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	mutex_lock(&log->lock);
 
 	/* Validate every ring field before any dereference (see
-	 * logger_ring_check).  Hardware panicked at the buffer+head load
-	 * below twice despite the previous NULL/index
-	 * guard; a corrupt ring is now reset/reallocated, not faulted. */
+	 * logger_ring_check); a corrupt ring is reset/reallocated, not faulted. */
 	if (unlikely(!logger_ring_check(log))) {
 		mutex_unlock(&log->lock);
 		kfree(p);

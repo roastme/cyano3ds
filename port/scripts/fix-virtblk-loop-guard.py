@@ -1,32 +1,16 @@
 #!/usr/bin/env python3
 """
+
 fix-virtblk-loop-guard.py - bound the virtio-blk completion loop
 
-WHY THIS EXISTS
----------------
-`virtblk_done()` runs with interrupts disabled (it is called from
-`vpxi_irq_worker` under `spin_lock_irqsave(&vpd->lock)` and then takes
-`spin_lock_irqsave(&vblk->vqs[qid].lock)` itself).  Its drain loop is:
+virtblk_done() runs with IRQs off. Its drain loop exits only when
+virtqueue_enable_cb() sees no new used entries; if the used ring
+advances faster than it is drained, the loop never terminates.
 
-    do {
-        virtqueue_disable_cb(vq);
-        while ((vbr = virtqueue_get_buf(...)) != NULL) { ... }
-        if (unlikely(virtqueue_is_broken(vq)))
-            break;
-    } while (!virtqueue_enable_cb(vq));
+Add a generous iteration bound and a rate-limited warning, so a
+runaway drain logs instead of hanging with IRQs off.
 
-The loop only exits when `virtqueue_enable_cb()` sees no new used entries.  If
-the used ring ever advances faster than it is drained (or its index wraps in a
-way the driver mis-reads - the ARM9 side writes `used->last` itself), this loop
-never terminates *with interrupts off*, which is a hard, silent freeze: the
-timer square stops, no hung-task report, no softlockup, no oops - exactly what
-the port sees under heavy SD load.
-
-This patch adds a generous iteration bound and a rate-limited warning, so a
-runaway drain turns into a log line plus (possibly) a stuck request instead of
-a dead machine.
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import sys

@@ -6,8 +6,7 @@
 #
 # Replaces source/vdev/sdcard.c with the port's version, which implements
 # VIRTIO_BLK_T_OUT (writes) and stops advertising VIRTIO_BLK_F_RO, so Linux
-# sees a read-write /dev/vda.  Upstream only implements reads, which is why
-# Android's /data and SD-card logging were impossible until now.
+# sees a read-write /dev/vda (upstream implements reads only).
 #
 # The SDMMC hardware layer already had a working sdmmc_sdcard_writesectors()
 # (firm_linux_loader's FAT stack uses the same routine), so this only wires it
@@ -42,7 +41,7 @@ grep -q "sdmmc_sdcard_writesectors" "$FW/source/vdev/sdcard.c" || \
 	die "patched sdcard.c does not reference sdmmc_sdcard_writesectors"
 echo "    verified: write path present"
 
-# ARM9 black-box capture (option B): the ARM9 polls a page of ARM11 DRAM and
+# ARM9 capture: the ARM9 polls a page of ARM11 DRAM and
 # mirrors it straight to the card, bypassing the Linux block layer.  See
 # port/arm9linuxfw/capture.c and ctr_lcd_fb.c.
 install -m 644 "$PORT/arm9linuxfw/capture.c" "$FW/source/capture.c"

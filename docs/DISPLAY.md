@@ -1,10 +1,8 @@
-# The Nintendo 3DS display, and why this port needs a custom framebuffer driver
+# The Nintendo 3DS display
 
-This is the single most surprising part of the port, so it gets its own
-document. Everything here is either quoted from 3dbrew/libctru or derived from
-the two drivers we can actually read (`firm_linux_loader`, `libctru`).
+Sources: 3dbrew/libctru, and the readable drivers (`firm_linux_loader`, `libctru`).
 
-## 1. The claim
+## 1. Orientation
 
 **The 3DS LCD panels are wired portrait, so the framebuffer the LCD controller
 scans is portrait even though the visible screen is landscape. Any image written
@@ -171,7 +169,7 @@ conversely, to draw a landscape 320x240 image you must store it rotated 90°
 clockwise. Check the corners: `fb(0,0)` → `(X,Y) = (0,239)` = bottom-left ✔
 (exactly what 3dbrew says).
 
-## 4. Why the kernel driver hides it
+## 4. Hiding the rotation in the driver
 
 Android's software-GLES path mmaps the framebuffer and draws straight into it.
 The generic renderer (`libGLES_android` / `framebuffer.cpp`) does this:
@@ -384,7 +382,7 @@ top panel can still be changed alone with `echo 64 >
 /sys/class/backlight/ctr-top/brightness` from a root shell (or the card flag
 before Android starts).
 
-### 7.1 Automatic brightness: a time-of-day policy, not a light-sensor loop
+### 7.1 Automatic brightness (time-of-day policy)
 
 **Off in the released builds.**  The feature works, but its five
 steps were worse than the manual slider, so `framework-res.apk` now ships
@@ -456,8 +454,8 @@ each zone (`2 22 100 450 1500`) and only steps when the continuous curve
 crosses a boundary by 10%, so the panel cannot flap at dusk.  CM7's
 `LIGHT_DECREASE` setting (default 0, i.e. "only go up until the screen turns
 off") would defeat a curve that goes down in the evening; a build that turns
-the feature back on should seed it to 1 **once** with `INSERT OR IGNORE`, as
-the initramfs used to do.  CMParts' own backlight screen remains
+the feature back on should seed it to 1 **once** with `INSERT OR IGNORE`.
+CMParts' own backlight screen remains
 authoritative once the user touches it.
 
 Manual mode is untouched: the slider writes `LIGHT_ID_BACKLIGHT` exactly as

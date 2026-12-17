@@ -4,9 +4,6 @@
  *
  * Part of the Android port to the Nintendo 3DS.
  *
- *
- * WHY THIS DRIVER EXISTS
- * ----------------------
  * The 3DS LCD panels are wired in portrait orientation: the bottom panel is
  * scanned as 240-pixel lines with 320 lines per frame, even though the screen
  * is 320x240 when the console is held normally.  Android renders straight
@@ -18,12 +15,7 @@
  * EGLDisplaySurface::mapFrameBuffer() asks for - and on flip converts and
  * rotates the finished frame into the panel's portrait scanout buffer.
  *
- *
- * WHAT THE HARDWARE ACTUALLY LOOKS LIKE (measured, not assumed)
- * ------------------------------------------------------------
- * Luma3DS is the reference implementation that works on every 3DS
- * (arm11/source/main.c, initScreens()), so this driver deliberately mirrors it
- * instead of guessing.  For the bottom screen (PDC1, registers at 0x10400500):
+ * Bottom-screen registers (PDC1 at 0x10400500, per Luma3DS initScreens()):
  *
  *   0x500 HTotal   = 0x1C2 (450)
  *   0x510 HSync    = 0xCD
@@ -42,16 +34,14 @@
  * from 3dbrew ("the first pixel is in the bottom-left corner") and libctru
  * (GSP_SCREEN_WIDTH 240, GSP_SCREEN_HEIGHT_BOTTOM 320).
  *
- * DESIGN RULE THAT FOLLOWS FROM THIS
- * ----------------------------------
- * The panel's timing and pixel format are *owned by the bootloader* and are
- * known-good.  This driver never touches them: it reads the PDC1 registers,
+ * The panel's timing and pixel format are owned by the bootloader.
+ * This driver never touches them: it reads the PDC1 registers,
  * derives the scanout geometry from them, allocates two buffers of its own,
  * and writes exactly two things - the two buffer addresses (0x568/0x56C) and
  * the select bit (0x578).  Everything else (format, stride, timing) is left
  * untouched, and the blit adapts to whatever format/stride it found.
  *
- * The fbdev side is completely normal, which is the whole point:
+ * fbdev interface:
  *
  *   xres = 320, yres = 240, 16bpp RGB565, line_length = 640,
  *   yres_virtual = 480 (two buffers), FBIOPUT_VSCREENINFO(yoffset) = flip
@@ -303,14 +293,11 @@ static void ctr_lcd_wait_for_current(struct ctr_fb *f, unsigned int idx)
 	ktime_t deadline = ktime_add_ms(ktime_get(), 20);
 
 	/*
-	 * Check before the deadline test (do-while shape): with the old
-	 * while(ktime_before(...)) loop, a sleep that carried us past the
-	 * deadline exited without ever re-reading PDC_SELECT, so a latch that
-	 * landed during that last sleep still counted as a timeout.  On the
-	 * Dec 12 boot that was exactly 49173 of 98346 flips -- every other
-	 * flip, phase-locked to the panel frame -- each stalling SurfaceFlinger
-	 * (console_lock held) for the full wait.  One final read after the
-	 * deadline catches the latch; the bound is unchanged.
+	 * Check before the deadline test (do-while shape): a sleep that
+	 * carries us past the deadline must still re-read PDC_SELECT, or a
+	 * latch landing during that sleep counts as a timeout and stalls
+	 * the flip for the full wait. One final read after the deadline
+	 * catches it; the bound is unchanged.
 	 */
 	do {
 		u32 sel = readl(f->pdc + PDC_SELECT);
@@ -650,11 +637,10 @@ static const struct fb_ops ctr_fb_ops = {
 /* kernel liveness marker (top screen, timer context)                 */
 /* ------------------------------------------------------------------ */
 /*
- * The framework freezes hard ~2 s after the first app process forks, with no
- * hung-task report, no softlockup and no lockdep splat - so it is either an
- * IRQ-off spin (timers stop) or a long non-preemptible kernel loop / stall
- * (timers keep firing).  Those look identical when all you have is a
- * userspace heartbeat, which can itself be starved.
+ * A hard freeze with no hung-task/softlockup report is either an
+ * IRQ-off spin (timers stop) or a long non-preemptible kernel loop
+ * (timers keep firing) -- identical from a userspace heartbeat, which
+ * can itself be starved.
  *
  * This timer paints one 24x24 square in the top-left corner of the TOP screen
  * (registered_fb[0], the simple-framebuffer console), alternating green/red
@@ -671,10 +657,9 @@ static void ctr_wd_sym(struct task_struct *p, unsigned long addr, char *buf, int
 
 /*
  * Last-state capture: every 500 ms record which task the timer interrupted and
- * what code it was executing.  The ctr-diag thread writes the latest value to
- * the SD, so when the machine hard-freezes (the timer square stops, so nothing
- * can run afterwards) the LAST line on the card still names the task and the
- * kernel function that were running at the moment of the stop.
+ * what code it was executing.  The ctr-diag thread writes the latest value
+ * to the SD, so the last line on the card still names the task and kernel
+ * function running when the machine stops.
  */
 static char ctr_last_state[128];
 
@@ -697,11 +682,8 @@ static void ctr_hb_capture(void)
 	 * userspace PC.  (When the task was in the kernel, task_pt_regs() still
 	 * points at the older syscall frame, so the scan below is needed.)
 	 *
-	 * This is the deterministic answer the old code was missing: it scanned
-	 * the stack for a mode-0x13 frame and happily matched stale exception
-	 * frames, so userspace spins were reported as `kern __loop_delay`, and
-	 * the later attempt to also match mode-0x10 words picked up garbage
-	 * (`user 00000004`).
+	 * (Scanning for a mode-0x13 frame instead matches stale exception
+	 * frames and misreports userspace spins as kernel code.)
 	 */
 	if (user_mode(regs)) {
 		unsigned long upc = instruction_pointer(regs);
@@ -814,12 +796,11 @@ static void ctr_hb_tick(struct timer_list *t)
 /*
  * Stall watchdog.
  *
- * On hardware the framework freezes with the top-screen timer square still
- * blinking (so IRQs and the timer softirq run) while every userspace process
- * - including the heartbeat - stops.  That combination means the CPU is not
- * returning to userspace: a spin_lock()/preempt_count hang (IRQs enabled), or
- * a long non-preemptible kernel path.  The hung-task and softlockup detectors
- * are both blind to it (the task is R, and the hrtimer keeps firing).
+ * A freeze where timers still run (top-screen square blinks) but no
+ * userspace process advances means the CPU is not returning to
+ * userspace: a spin_lock()/preempt_count hang (IRQs enabled), or a long
+ * non-preemptible kernel path. Hung-task/softlockup detectors are blind
+ * to it (the task is R, and the hrtimer keeps firing).
  *
  * This watchdog runs from the timer softirq with IRQs on, so it executes even
  * while a task spins with preemption disabled.  If the interrupted task stays
@@ -932,12 +913,8 @@ static void ctr_diag_write_file(const char *text, size_t len)
 }
 
 /*
- * ARM9 black-box capture (option B) -----------------------------------------
- *
- * The 15 s tmpfs->SD flusher (and every other Linux SD writer) wedges on the
- * ARM11/PXI/MMC write path under framework load.  Once it does, every card log
- * stops at once and everything after that is trapped in tmpfs and lost when the
- * console is powered off, so the log of what led up to a hang is gone.
+ * ARM9 black-box capture. If the Linux SD path wedges, card logs stop
+ * and anything still in tmpfs is lost on power-off.
  *
  * The ARM9 is an independent CPU and owns the SD controller.  This driver keeps
  * the latest ctr-diag text in a 4 KiB page of DRAM and hands the ARM9 the
@@ -1373,9 +1350,8 @@ static void ctr_wd_dump(struct task_struct *p, bool user)
 				 * word that looks like an SVC-mode frame), so it is NOT
 				 * guaranteed to be a real stack pointer.  Dereferencing a
 				 * bad address here faults in softirq context and panics
-				 * the machine as "Fatal exception in interrupt" - which
-				 * is exactly what happened on hardware.  Only walk it
-				 * when it really lies inside this kernel stack.
+				 * the machine ("Fatal exception in interrupt"). Only
+				 * walk it when it lies inside this kernel stack.
 				 */
 				unsigned long sbase =
 					(unsigned long)top & ~(THREAD_SIZE - 1UL);
@@ -1555,7 +1531,7 @@ static int ctr_fb_probe(struct platform_device *pdev)
 	if (!f->px_per_line)
 		f->px_per_line = LCD_PXLINES_PORTRAIT;
 
-	/* --- 2. derive a scanout layout consistent with what we found --- */
+	/* Derive the scanout layout from the registers read above. */
 	if (of_property_read_u32(dev->of_node, "nintendo,lcd-bpp", &start) == 0)
 		want_bpp = (int)start;
 
@@ -1563,7 +1539,7 @@ static int ctr_fb_probe(struct platform_device *pdev)
 	f->lcd_w = f->transpose ? LCD_PXLINES_PORTRAIT : LCD_PXLINES_LANDSCAPE;
 	f->lcd_h = f->transpose ? LCD_LINES_PORTRAIT : LCD_LINES_LANDSCAPE;
 
-	/* bytes per pixel the bootloader is using */
+	/* Bytes per pixel, from the bootloader's stride. */
 	if (f->px_per_line && stride % f->px_per_line == 0)
 		f->lcd_bpp = stride / f->px_per_line;
 	if (f->lcd_bpp != 2 && f->lcd_bpp != 3)

@@ -2,11 +2,10 @@
 /*
  * install-menu.c - console prompts for the Cyano3DS installer
  *
- * The installer used to write one fixed partition size that was copied into
- * its /init at build time.  The card's free space, the console (Old 3DS vs
- * New 3DS) and what the user wants to install differ, so the installer now
- * ships one ext4 image per offered size (ext4-<MiB>.img.gz) and this tool
- * asks which one to use before anything on the card is touched.
+ * The installer ships one ext4 image per offered size
+ * (ext4-<MiB>.img.gz); this tool asks which one to use before anything
+ * on the card is touched (free space, console model and user choice
+ * all differ).
  *
  * The top screen is the kernel console (fbcon, rotated: about 30 columns and
  * 25 rows), so the prompts are plain text written straight to /dev/tty0.

@@ -2,11 +2,9 @@
 /*
  * kmsgdump.c - stream the kernel log to a file, durable per message
  *
- * Replaces the initramfs' old "cat /dev/kmsg > file &" for one reason: a hard
- * hang (or an oops that wedges the machine) can happen milliseconds after the
- * interesting message, and with the plain cat the last messages sit in the page
- * cache and never reach the SD card.  That is exactly how the first Android
- * boot attempt lost the "exception" the console showed.
+ * A plain "cat /dev/kmsg > file &" loses the last messages in the page
+ * cache if the machine hangs milliseconds later; they never reach the
+ * SD card. This reader fsyncs per message.
  *
  * This tool:
  *   - opens /dev/kmsg, seeks to the oldest record (so the whole boot log is
@@ -20,9 +18,8 @@
  * An oops disables the world for seconds: on this port the console prints the
  * dump ~140 ms per line, so ~7 s pass between the first "Internal error:" line
  * and the final "Kernel panic".  Android sets panic_on_oops, so the machine
- * stops there and the periodic tmpfs->SD flusher (10 s) never runs again: the
- * panic was lost that way and only the photo of the *tail* of the
- * screen survived.  So when this reader sees an oops header it immediately
+ * stops there and the periodic tmpfs->SD flusher (10 s) never runs again.
+ * So when this reader sees an oops header it immediately
  * copies the tail of the log to the card, and repeats every 2 s for half a
  * minute: the header (PC/LR, the trace) is on the card by the time the panic
  * finishes printing.

@@ -1071,11 +1071,10 @@ static void ctr_snd_outmon_work(struct work_struct *work)
  * it while bit 8 says it is empty.  An overrun latches and stops sampling
  * until the FIFO is cleared, so it restarts the block.
  *
- * Octoblimp found on hardware that the words do not always hold two samples
- * as documented, so the first MIC_PROBE_WORDS words of each recording are
- * measured (words per second, dead halves, a single sample sitting above
- * filler bits) and decoded with what was found.  The live samples are then
- * resampled (linear) to the rate the ALSA stream asked for.
+ * MIC words do not always hold two samples as documented, so the first
+ * MIC_PROBE_WORDS words of each recording are measured (words per
+ * second, dead halves, a single sample above filler bits) and decoded
+ * accordingly; live samples are then resampled (linear) to the ALSA rate.
  *
  * The analog front end is GBATEK's DSi mic_enable_tsc_init_list plus the CTR
  * bias/PGA values libn3ds programs: a 10 Hz high-pass, MICBIAS = AVDD,
@@ -1290,11 +1289,9 @@ static bool mic_probe_decide(struct ctr_snd *snd, u32 out_rate)
 	bool restart = false;
 
 	/*
-	 * N3DS_MIC_PROBE_CLEAN: a FIFO overrun during the window truncates the
-	 * word stream, so wps under-measures the real rate.  The old path then
-	 * "fixed" it by switching to the fastest divider, after which the live
-	 * layout no longer matched and the recording went quiet.  Throw the
-	 * window away instead and let the next one decide.
+	 * N3DS_MIC_PROBE_CLEAN: a FIFO overrun during the window truncates
+	 * the word stream and under-measures the rate. Discard the window;
+	 * let the next one decide (the live layout must not change here).
 	 */
 	if (snd->pr_overruns != snd->cap_overruns) {
 		mic_probe_reset(snd);

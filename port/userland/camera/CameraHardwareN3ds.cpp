@@ -118,10 +118,9 @@ static const char *cameraName(int id)
 }
 
 /*
- * New 3DS and Old 3DS mount the same MT9V113 sensors differently.  AuroraOS
- * measured the old-model conversion on hardware (src/os/Cam11.c): its
- * cameras are vertically flipped, the back pair is also horizontally
- * mirrored, and Cb/Cr are swapped.  The device tree's root compatible string
+ * New and Old 3DS mount the same MT9V113 sensors differently (old-model
+ * conversion per AuroraOS Cam11.c: vertically flipped, back pair also
+ * horizontally mirrored, Cb/Cr swapped).  The device tree's root compatible string
  * is the only model identity Android can read without another kernel ABI;
  * /proc/device-tree is a symlink to /sys/firmware/devicetree/base.
  */

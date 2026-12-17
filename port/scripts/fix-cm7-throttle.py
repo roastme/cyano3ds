@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 # fix-cm7-throttle.py - ThrottleService must not kill system_server
 #
-# Why: after a system_server restart, ThrottleService.DataRecorder's
-# constructor calls getDataFile(), which calls
-# TelephonyManager.getSubscriberId() before the phone process is up.
-# On this port that throws SecurityException (READ_PHONE_STATE check),
-# uncaught, and system_server dies in its own init -- then the *next*
-# system_server crashes the same way in onRebootRecovery(): a crash
-# loop after any watchdog kill (Dec 11 restart #2 died exactly there).
+# After a system_server restart, ThrottleService.DataRecorder's
+# constructor calls getDataFile() -> getSubscriberId() before the phone
+# process is up. That throws SecurityException (READ_PHONE_STATE),
+# uncaught: system_server dies in init, and the next one dies the same
+# way in onRebootRecovery() -- a crash loop after any watchdog kill.
 #
-# Fix: wrap both getSubscriberId() calls (getDataFile and
+# Wrap both getSubscriberId() calls (getDataFile and
 # checkForSubscriberId) in catch (SecurityException) and treat it as
 # "no IMSI yet" (the MRU data file / early return the code already has
 # for a null IMSI).  Identical change to the one living in the cm7.mp

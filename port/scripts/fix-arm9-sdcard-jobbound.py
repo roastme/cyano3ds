@@ -1,35 +1,16 @@
 #!/usr/bin/env python3
 """
-fix-arm9-sdcard-jobbound.py - stop the ARM9 holding IRQs off across a whole
-                              run of SD transfers
 
-WHY THIS EXISTS
----------------
-`vman_process_pending()` (source/virt/manager.c) de-queues a virtqueue and calls
-`vdev_process_vqueue()` *inside* a `CRITICAL_BLOCK()`, which on the ARM9 disables
-interrupts.  The SD card device's handler, `sdmc_process_vqueue()`, then drains
-the ENTIRE virtqueue - one `sdmmc_sdcard_readsectors()`/`writesectors()` transfer
-per request - before returning and letting the main loop re-enable interrupts.
+fix-arm9-sdcard-jobbound.py - bound SD transfers per ARM9 call
 
-While that runs, the ARM9 cannot service the PXI RX interrupt (`on_pxi_recv()`),
-so any ARM11 register transaction waits in `pxi_txrx()` (config read, queue
-notify, or the IRQ-bank read in `vpxi_irq_worker`).  With a deep queue the window
-exceeds the transport's 1 s timeout, the transaction is abandoned and the FIFOs
-are flushed - losing the virtio completion.  Every later block request queued
-behind it never completes, every SD writer blocks in `D`, and the machine looks
-hard-frozen while the ARM11 timer square keeps blinking.  (Nothing is logged
-because the only log sink is that same wedged card.)
+sdmc_process_vqueue() runs inside CRITICAL_BLOCK (ARM9 IRQs off) and
+drained the whole virtqueue. PXI RX interrupts wait, hit the ARM11's
+1 s timeout, and the virtio completion is lost.
 
-THE FIX
--------
-Service at most SDMC_JOBS_PER_CALL requests per call.  If more are pending,
-re-add the virtqueue to the manager's pending list (`vman_add_pending()`; the
-list helpers reset the node on remove, so re-adding is correct) and return.  The
-main loop then runs again with interrupts re-enabled, so the PXI FIFO is serviced
-between requests.  No work is lost: the queue is simply processed over several
-passes.
+This patch services at most SDMC_JOBS_PER_CALL requests per call and
+re-queues the rest, so IRQs are re-enabled between requests.
 
-Idempotent: running it twice changes nothing.  The file uses LF line endings.
+Idempotent. LF line endings.
 """
 
 import sys
@@ -50,7 +31,7 @@ NEW_DEFS = """#define VIRTIO_BLK_S_OK\t\t0
  * vman_process_pending() calls sdmc_process_vqueue() from inside a
  * CRITICAL_BLOCK, i.e. with ARM9 interrupts disabled, and only re-enables
  * them between calls.  A long run of SD transfers therefore blocks the PXI
- * RX interrupt (see the comment in fix-arm9-sdcard-jobbound.py): an ARM11
+ * RX interrupt: an ARM11
  * register transaction waits, times out after 1 s and is flushed, losing the
  * virtio completion and hanging every later block request behind it.
  *

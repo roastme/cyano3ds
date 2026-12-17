@@ -19,10 +19,8 @@
  *  The obvious time base, the four NDS/3DS timers at 0x10003000 that
  *  arm9linuxfw programs as one 64-bit free-running counter (67.027964 MHz),
  *  is *not* usable from here: those registers sit in the ARM9's IO aperture
- *  and an ARM11 read of them does not return data.  The first such read in
- *  arch_initcall froze the console with the loader's text still on screen
- *  and nothing in the logs (5 breadcrumb squares); 3dbrew lists
- *  the block as ARM9 IO, "used by Boot9, Kernel9".
+ *  and an ARM11 read of them does not return data; 3dbrew lists the
+ *  block as ARM9 IO, "used by Boot9, Kernel9".
  *
  *  So the time base is taken from the MPCore's own private peripheral block,
  *  which this kernel already drives for its tick: the per-CPU watchdog timer
@@ -79,12 +77,9 @@
  * N3DS_TWD_PERIPHCLK (ported from Octoblimp's smp_twd patch): the loader
  * upclocks the ARM11 before Linux starts (804 MHz, SOCMODE 5, on a retail
  * New 3DS; 536 MHz, mode 3, on LGR1), and PERIPHCLK = CPU/2 follows it, so
- * this counter runs at 2x or 3x the 134 MHz above.  Registering the
- * clocksource at the unscaled rate made CLOCK_MONOTONIC run 3x fast
- * (Dec 11 boot: measured 404219900 Hz in the sanity check below, which
- * was the true rate, not mdelay overshoot) -- every sleep timed out 3x
- * early, which is the likely dominant cause of the "HRT saturates
- * Android" meltdown that got registration disabled.  The tick itself is
+ * this counter runs at 2x or 3x the 134 MHz above, so scale by SOCMODE:
+ * at the unscaled rate CLOCK_MONOTONIC and every timeout run 3x fast.
+ * The tick itself is
  * unaffected: the TWD clockevent gets its rate from the clk framework
  * (ctr_cpufreq samples the same register).  Scale by the mode the loader
  * left, exactly as Octoblimp does; do not register the mdelay-measured
@@ -182,30 +177,12 @@ static int __init ctr_time_init(void)
 		" 32-bit\n", rate, hz);
 
 	/*
-	 * NOT registering it: with real high-resolution timers
-	 * every hardware boot of this kernel collapsed within minutes -
-	 * load 12-16 on one core, 54-70% kernel CPU spread over every
-	 * Android process, GC pauses >1 s, ANR storm (LatinIME/SystemUI),
-	 * then the Android watchdog killed system_server and Settings
-	 * died with "system server dead?". Reproduced in 3Beans (LatinIME
-	 * ANR-killed ~1 min after launcher, logdump 12% kernel CPU). The
-	 * pre-clocksource kernels (tick-based hrtimers on jiffies, same
-	 * CONFIG_HIGH_RES_TIMERS=y) booted to a usable desktop with one
-	 * ANR at load 3.79. Android's many 1 ms polls/sleeps are evidently
-	 * throttled by the 10 ms tick on this port; making them precise
-	 * saturates the single ARM11 core. Re-enable by restoring the
-	 * registration below once the saturation source is identified.
-	 *
-	 * Correction (Octoblimp's N3DS_TWD_PERIPHCLK): that
-	 * boot also ran with this clocksource registered at 1/3 of its
-	 * true rate (see ctr_time_periphclk_hz), so monotonic time and
-	 * every timeout ran 3x fast -- plausibly the dominant part of
-	 * the meltdown.  HRT re-enable therefore still needs a hardware
-	 * load test, but at the corrected rate.  Until then the MIC
-	 * drain rides the tick: at CONFIG_HZ=1000 (Octoblimp's config)
-	 * the tick-mode hrtimer expires every 1 ms, inside the MIC
-	 * FIFO's 3.9 ms window; at HZ=100 it overran every tick and
-	 * delivered exactly 3200 of 8000 frames/s.
+	 * Not registering it: precise 1 ms hrtimers saturate the single
+	 * ARM11 core under Android. Re-enable only after a load test at
+	 * the SOCMODE-scaled rate (see ctr_time_periphclk_hz) shows the
+	 * core copes. Until then the MIC drain rides the tick: at
+	 * CONFIG_HZ=1000 a tick-mode hrtimer expires every 1 ms, inside
+	 * the MIC FIFO's 3.9 ms window; at HZ=100 it overruns every tick.
 	 */
 	pr_warn("clocksource NOT registered (HRT saturates Android, see"
 		" ctr_time.c); staying on jiffies\n");

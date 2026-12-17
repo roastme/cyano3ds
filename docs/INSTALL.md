@@ -237,7 +237,7 @@ to `DCIM/Camera`, and the Gallery and Music apps find files there.
 This is a screen-off sleep: the backlights go off, the power LED breathes
 and the CPU idles until the lid opens. Wi-Fi stays powered and reconnects if
 the access point dropped it. The deeper whole-system sleep (`ctr_deep_sleep=1`
-on the kernel command line) is experimental: on hardware it did not wake up.
+on the kernel command line) is experimental: it does not wake on hardware yet.
 
 **Android wakelocks are real.** The kernel provides `/sys/power/wake_lock`,
 `/sys/power/wake_unlock` (the mainline wakeup-source interface, configured for

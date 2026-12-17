@@ -4,9 +4,6 @@
  *
  * Part of the Android port to the Nintendo 3DS.
  *
- *
- * WHY THIS DRIVER EXISTS
- * ----------------------
  * The New 3DS ARM11 can run at three clock rates.  The rate is selected by
  * PDN_LGR_SOCMODE (0x10141300, also called CFG11_MPCORE_CLKCNT), whose bits
  * 0-2 are the SoC mode:
@@ -17,14 +14,10 @@
  *   2 = LGR1 (prototype)      + 268 MHz
  *   3 = LGR1                  + 536 MHz   (2x)
  *
- * firm_linux_loader upclocks to the fast mode, then downclocks to 268 MHz to
- * bring up cores 2/3 and never restores the fast mode, so Linux runs at
- * 268 MHz.  A 3x CPU speedup is the single biggest performance win available
- * for this port.
+ * firm_linux_loader downclocks to 268 MHz to bring up cores 2/3 and does
+ * not restore the fast mode; this driver does.
  *
- *
- * THE TWD TIMER IS THE TRICKY PART
- * --------------------------------
+ * TWD clocking:
  * The ARM11 MPCore TWD timer (the kernel's clockevent) is clocked from
  * PERIPHCLK, which the ARM11 MPCore TRM specifies as the CPU clock / 2.
  * Raising the CPU clock therefore also raises the timer clock, so the
@@ -36,9 +29,7 @@
  * notifier.  See the device tree bindings "nintendo,3ds-cpuclk" and
  * "3ds:twd".
  *
- *
- * THE SWITCH HANDSHAKE
- * --------------------
+ * Switch handshake:
  * All powered-on cores must be in WFI when the mode is written.  The write is
  * followed by a WFI loop until bit 15 (change acknowledge) reads back set;
  * writing the value back clears it.  IRQ 88 exists to wake the core, but the

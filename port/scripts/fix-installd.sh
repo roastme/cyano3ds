@@ -1,11 +1,10 @@
 #!/bin/bash
 # fix-installd.sh - make installd's dexopt child run as root
 #
-# Why: on this port a dexopt launched as a non-root uid dies with SIGSEGV
-# (installd logs "status=0x000b").  The boot init
-# works around it by pre-dexopting /system as root, but every real install
-# still goes through installd's fork -> setgid(uid)/setuid(uid) -> dexopt and
-# fails.  That makes installing an APK from inside Android impossible.
+# On this port a dexopt launched as a non-root uid dies with SIGSEGV
+# (installd logs "status=0x000b"). Pre-dexopting /system as root works
+# around boot, but installs go through installd's
+# fork -> setgid(uid)/setuid(uid) -> dexopt path and fail.
 #
 # The compiled installd used by the CM7 image is identified by size, SHA-256
 # and the two instruction sites.  In the dexopt child branch:

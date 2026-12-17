@@ -57,8 +57,7 @@
  * RX interrupt: an ARM11 register transaction (a virtio notify, or the
  * IRQ-bank read in vpxi_irq_worker) waits for the FIFO, hits its 1 s timeout
  * and is flushed - which loses the virtio completion and hangs every later
- * block request behind it.  On hardware that is the "silent freeze" (the
- * ARM11 timer square keeps blinking, every SD writer stops at once).
+ * block request behind it.
  *
  * Re-adding the queue and returning after one request lets the main loop
  * re-enable interrupts between requests; the queue stays in the pending

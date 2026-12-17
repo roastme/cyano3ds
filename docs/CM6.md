@@ -59,8 +59,7 @@ The device tree is in `port/userland/device-cm6/ctr/`.
 
 ## Hardware HALs
 
-CM6 originally shipped only `gralloc.default.so`.  The source build now
-produces the three Froyo HALs the 3DS needs (`build-cm6-source.sh` runs
+The source build produces the three Froyo HALs the 3DS needs (`build-cm6-source.sh` runs
 `build-cm6-hals.sh` and `install-system-hals.sh` after `droid`):
 
 | library | source | what it does |

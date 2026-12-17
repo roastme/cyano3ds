@@ -70,13 +70,11 @@
  * of the accelerometer's in hid.cpp, and the accelerometer needs its vector
  * negated (gravity -> up), which cancels out.
  *
- * This is worth getting exactly right because WindowOrientationListener in
- * CM7 is unforgiving.  With raw_z on Android's y (the first version of this
- * HAL) a console lying still on a table read (0.39, -9.75, 0.35) and the
- * framework computed -atan2(-x, y) = 177.7 degrees, its ROTATION_180 band:
- * "reverse portrait" while the console sat on the table.  With raw_z on
- * Android's z the tilt is 90 degrees, past its MAX_TILT of 75, so orientation
- * is ignored entirely and the launcher stays in landscape.
+ * WindowOrientationListener in CM7 is unforgiving about this axis choice:
+ * raw_z on Android's y makes a still console read as ROTATION_180
+ * ("reverse portrait"). Raw_z on Android's z puts tilt at 90 degrees,
+ * past MAX_TILT 75, so orientation is ignored and the launcher stays
+ * in landscape.
  *
  * The map lives in map_axis() so a test on hardware only needs to change one
  * function.
@@ -893,11 +891,9 @@ static int poll_set_delay(struct sensors_poll_device_t *dev, int handle,
 
 	if (ns < (int64_t)g_desc[index].min_delay_us * 1000LL)
 		ns = (int64_t)g_desc[index].min_delay_us * 1000LL;
-	/* A one-second cap used to be here; it silently shortened the light
-	 * sensor's five-second period to one second, and the framework's
-	 * two-second auto-brightness debounce then never expired because every
-	 * event removed its pending task.  Keep a sanity cap well above the
-	 * light sensor's period instead. */
+	/* Sanity cap well above the light sensor's 5 s period: a 1 s cap
+	 * would shorten that period and starve the framework's 2 s
+	 * auto-brightness debounce (each event removes its pending task). */
 	if (ns > 60000000000LL)
 		ns = 60000000000LL;
 	s->delay_ns = ns;

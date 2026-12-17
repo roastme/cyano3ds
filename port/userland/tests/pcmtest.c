@@ -73,9 +73,8 @@ static unsigned int param_get_int(struct snd_pcm_hw_params *p, int n)
 }
 
 /*
- * ALSA's blocking open() waits for a busy substream instead of failing (it
- * hung on hardware and in 3Beans while AudioFlinger held the playback
- * stream), so open non-blocking and switch to blocking I/O afterwards.
+ * ALSA's blocking open() waits for a busy substream instead of failing,
+ * so open non-blocking and switch to blocking I/O afterwards.
  */
 static int pcm_open(const char *path)
 {

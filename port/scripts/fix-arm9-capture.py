@@ -1,27 +1,16 @@
 #!/usr/bin/env python3
 """
+
 fix-arm9-capture.py - wire the ARM9 black-box capture into the firmware
 
-WHY THIS EXISTS
----------------
-The 15 s tmpfs->SD flusher (and every Linux SD writer) wedges on the
-ARM11/PXI/MMC write path under framework load.  Once it stalls, all card logs
-stop at once and everything after that is trapped in tmpfs and lost when the
-console is powered off - so the log of what led up to a hang is gone.
+The ARM9 polls a 4 KiB page in ARM11 DRAM (address sent once via a PXI
+manager-register write) and mirrors it to a preallocated card file,
+bypassing the Linux block layer. See port/arm9linuxfw/capture.{c,h}.
 
-The ARM9 is an independent CPU and owns the SD controller.  This patch makes it
-poll a 4 KiB page in ARM11 DRAM (whose physical address it is told once, via a
-PXI manager register write) and mirror that page to a rotating set of sectors in
-a preallocated card file - entirely bypassing the Linux block layer.  See
-port/arm9linuxfw/capture.{c,h} and ctr_lcd_fb.c.
+Patch: manager.c routes the capture-page register to a9cap_set_addr();
+main.c enables timer0 IRQ and calls a9cap_init()/a9cap_poll().
 
-The patch:
-  * source/virt/manager.c: add the capture include and route the capture-page
-    address manager register to a9cap_set_addr()
-  * source/main.c: include capture.h, enable the timer0 IRQ (the wakeup source
-    for the main loop), call a9cap_init() and a9cap_poll()
-
-Idempotent: running it twice changes nothing.  Both files use CRLF line endings.
+Idempotent. Both files use CRLF.
 """
 
 import sys

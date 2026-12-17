@@ -2,21 +2,11 @@
 /*
  * rt.c - run a command at SCHED_FIFO realtime priority
  *
- * Why this exists
- * ---------------
- * The machine freezes at ~90 s (right when the framework starts its first app)
- * with *no* report at all: no hung-task report, no softlockup report, and the
- * /dev/kmsg heartbeat - which touches no storage - stops too.  One explanation
- * that fits every observation is a high-priority (SCHED_FIFO) userspace thread
- * spinning: it would starve every SCHED_OTHER task (our heartbeat, powerkey,
- * logdump, kmsgdump) *and* the softlockup/hung-task detector kthreads, while
- * leaving the kernel itself alive.
- *
- * A watchdog that runs at a higher realtime priority than the spinner would
- * still be scheduled, so /init starts /bin/heartbeat through this helper.  If
- * the heartbeat keeps counting after everything else stops, the kernel is
- * alive and something in userspace is starving the CPU; the heartbeat then
- * also reports the top CPU-consuming thread, which names the culprit.
+ * A SCHED_FIFO userspace spinner starves every SCHED_OTHER task and the
+ * hung-task/softlockup detector kthreads, with no report.  A watchdog at
+ * higher realtime priority still runs, so /init starts /bin/heartbeat
+ * through this helper: if it keeps counting while everything else stops,
+ * userspace is starving the CPU, and the heartbeat names the top thread.
  *
  * Usage: rt <priority> <command> [args...]
  */

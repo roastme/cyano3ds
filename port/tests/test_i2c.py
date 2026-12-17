@@ -62,8 +62,8 @@ for applet in ("i2cget", "i2cdetect", "i2ctransfer"):
 check("/dev/i2c-*" in mkinit and "i2c-boot.txt" in mkinit,
       "mkinitramfs.sh does not dump the i2c buses at boot")
 
-# Packing a system tree without the HAL must fail loudly (it used to produce an
-# image with no sensors and no explanation).
+# Packing a system tree without the HAL must fail loudly, not silently
+# produce an image with no sensors.
 bcm = norm(read(SCRIPTS / "build-cm7-source.sh"))
 check("lib/hw/sensors.nintendo3ds.so" in bcm,
       "build-cm7-source.sh does not check for the sensors HAL")

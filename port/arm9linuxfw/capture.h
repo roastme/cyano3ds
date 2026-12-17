@@ -1,13 +1,12 @@
 #pragma once
 
 /*
- * ARM9 black-box capture (option B).
+ * ARM9 black-box capture.
  *
  * The ARM9 is an independent CPU that owns the SD controller.  It can write
  * raw sectors to the card directly, bypassing the ARM11 Linux block layer.
- * That matters because the 15 s tmpfs->SD flusher (and every other Linux SD
- * writer) wedges on that path under load: once it stalls, all card logs stop
- * and everything after it is trapped in tmpfs and lost on power-off.
+ * If the Linux SD path wedges, card logs stop and anything still in
+ * tmpfs is lost on power-off.
  *
  * The ARM11 kernel keeps a 4 KiB capture page in DRAM (see ctr_lcd_fb.c).
  * This module polls that page and mirrors it to a rotating set of sectors in

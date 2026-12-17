@@ -4,18 +4,8 @@
 #                       ioctls (the Nintendo 3DS AR6014G's cfg80211 + WEXT
 #                       driver).
 #
-# Symptom without it:
-#
-#     wpa_supplicant: ioctl[SIOCSIWPRIV] (cscan): -1
-#     wpa_supplicant: Failed to initiate AP scan.
-#     wpa_supplicant: wpa_driver_priv_driver_cmd failed (-1): MACADDR
-#     wpa_supplicant: wpa_driver_priv_driver_cmd failed (-1): RSSI
-#     wpa_supplicant: wpa_driver_priv_driver_cmd failed (-1): LINKSPEED
-#     wpa_supplicant: wpa_driver_priv_driver_cmd failed (-1): RXFILTER-ADD 0
-#     wpa_supplicant: wpa_driver_priv_driver_cmd failed (-1): BTCOEXSCAN-STOP
-#     wpa_supplicant: CTRL-EVENT-DRIVER-STATE HANGED
-#     WifiStateTracker: Wifi Driver reports HUNG - reloading.
-#     WifiStateTracker: Disabling interface          <-- and then off/on/off ...
+# Symptom without it: every private ioctl fails (-1), the driver reports
+# HANGED, and WifiStateTracker reloads/power-cycles the interface in a loop.
 #
 # Two separate bugs, both in CM7's Android-flavoured driver_wext.c:
 #

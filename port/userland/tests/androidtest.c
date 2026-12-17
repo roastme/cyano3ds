@@ -2,20 +2,12 @@
 /*
  * androidtest.c - smoke-test the kernel interfaces Android needs
  *
- * Android's `init` segfaulted (kernel panic "Attempted to kill init!
- * exitcode=0x0000000b" = SIGSEGV in PID 1) and produced no log output before
- * dying, so guessing which interface upset it was wasteful.  This tool checks
- * each interface the port provides, in the same order the Android userspace
- * touches them, and prints one line per check - to the console and (because the
- * init redirects it) to the SD card.
+ * Checks each port interface in the order Android userspace touches
+ * them, one line per check (console and, via init's redirect, SD card).
  *
- * The interesting ones:
- *   /dev/ashmem   - libcutils' ashmem_create_region(), then mmap + write.
- *                   Android's init mmaps a 32 KiB property area and *writes* to
- *                   it; if SET_SIZE works but the mapping is not backed, that
- *                   write is a segfault in PID 1 - which is exactly the panic
- *                   we saw.  So: set name, set size, mmap, write every page,
- *                   read back.
+ *   /dev/ashmem   - set name, set size, mmap, write every page, read back.
+ *                   Android's init writes a 32 KiB property area through
+ *                   its ashmem mapping; an unbacked mapping segfaults PID 1.
  *   /dev/binder   - open + BINDER_VERSION (prints the protocol version the
  *                   kernel offers: mainline binder says 8, Android's libbinder is
  *                   from the v7 era, so this number matters) + mmap.
@@ -41,8 +33,8 @@
 
 /*
  * NOTE: the ashmem ioctl *type* is 0x77 (__ASHMEMIOC), not 'a'!
- * Getting this wrong makes every ashmem ioctl fail with ENOTTY and looks
- * exactly like a broken driver - it cost one hardware boot to notice.
+ * Getting this wrong makes every ashmem ioctl fail with ENOTTY, which
+ * looks like a broken driver.
  * Values taken from the vendored uapi header (include/uapi/linux/ashmem.h).
  */
 #ifndef ASHMEM_NAME_LEN
@@ -131,9 +123,8 @@ static void note_sysfs(const char *what, const char *name)
 
 /*
  * mmap the ashmem region, write a NON-ZERO pattern to every page and read it
- * back.  The first version of this test wrote (unsigned char)i at i = 0, 4096,
- * ... - which is always 0 - so it would have passed even with a completely
- * broken mapping.  Non-zero values force real page faults.
+ * back.  A plain (unsigned char)i pattern is always 0 at page starts and
+ * would pass even with a broken mapping; non-zero values force faults.
  * Returns 0 ok, -1 mmap failed, -2 verify failed.
  */
 static int ashmem_map_check(int fd, size_t size, int shared)
@@ -164,11 +155,9 @@ static int ashmem_map_check(int fd, size_t size, int shared)
  * loads its thread pointer from the kernel's kuser helper page at 0xffff0ff0.
  * A kernel built for CONFIG_CPU_V6 keeps the TLS value in the hardware register
  * only (asm/tls.h: tls_emu == 0) and never writes that slot, so every static
- * Android binary segfaults on its first TLS access - which is precisely how
- * init died ("fault address=0x8" one instruction after __ARM_NR_set_tls).
+ * Android binary segfaults on its first TLS access.
  *
- * This test sets a TLS value through the syscall and reads the slot back, so
- * the requirement is verified on the device instead of inferred from a crash.
+ * This test sets a TLS value through the syscall and reads the slot back.
  */
 #define KUSER_TLS_SLOT 0xffff0ff0UL
 #define __ARM_NR_set_tls 0x0f0005
@@ -235,8 +224,8 @@ static void test_ashmem(void)
 		bad("ashmem", "SET_SIZE(%zu): %s", size, strerror(errno));
 		goto out;
 	}
-	/* ASHMEM_GET_SIZE returns the size as the ioctl *return value* (it does
-	 * not fill a pointer), which the first version of this test got wrong. */
+	/* ASHMEM_GET_SIZE returns the size as the ioctl return value; it
+	 * does not fill a pointer. */
 	r = ioctl(fd, ASHMEM_GET_SIZE, 0);
 	if (r < 0)
 		bad("ashmem", "GET_SIZE: %s", strerror(errno));

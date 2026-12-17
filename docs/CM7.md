@@ -77,10 +77,10 @@ on some systems a background build is killed when its terminal closes.
 
 See [BUILD.md](BUILD.md) for the host setup.
 
-## Build problems that cost a failed build
+## Build pitfalls
 
-Each of these has made a CM7 build "look like it built" while producing
-nothing bootable:
+Each of these makes a CM7 build look successful while producing nothing
+bootable:
 
 1. **`set -u` breaks CM7's `build/envsetup.sh`.** It reads `LUNCH_MENU_CHOICES`
    before it is set. Do not run the build under `set -u`.
@@ -156,8 +156,7 @@ fixes both:
    every user TLB flush is a synchronous cross-CPU IPI round trip: one deaf
    core wedges the others in `flush_tlb_page()`, and the console repeats
    `wp_page_reuse`, `flush_tlb_page` and `rcu_gp_kthread` backtraces forever.
-   That is a kernel/IPI failure, not a bionic one, and it is what the
-   original `maxcpus=1` note was protecting against.  Fix (Octoblimp,
+   Kernel/IPI failure, not bionic. Fix (Octoblimp,
    `patches/firm_linux_loader.diff`): in `smp_start`, after
    `ands r0, r0, #3`, when `r0 == 1` write 1 to `0x17E00110` (GICC_EOIR) and
    `mcr p15, 0, r3, c7, c10, 4` (DSB) before falling into `smp_boot`.
@@ -165,7 +164,7 @@ fixes both:
    for the single-core ARMv5 goldfish target: `pthread_getspecific`,
    `__errno` and `__libc_preinit` load the thread pointer from the one global
    word at `0xffff0ff0`, so a context switch on another core overwrites it
-   (seen on hardware as `init` dying at `pc 0x13028`, `r0=8`).  The kernel
+   and the next TLS access faults.  The kernel
    side is already right: `switch_tls_v6k` programs TPIDRURO and mirrors it,
    and `trap_init()` rewrites the `__kuser_get_tls` helper at `0xffff0fe0`
    to `mrc p15, 0, r0, c13, c0, 3` because ARMv6 advertises `HWCAP_TLS`.
@@ -417,8 +416,8 @@ landscape. The map is `map_axis()` in the HAL source and the boot selftest
 prints both the raw and the mapped values plus the pose it infers. The HAL also
 logs `accel <x> <y> <z> -> <pose>` whenever the pose changes, so every
 `WindowManager: Setting rotation to N` line in `android-log.txt` can be matched
-against the reading that caused it - `Setting rotation to 2` while the log says
-`flat, screen up` would mean the map is wrong again.
+against the current reading - if the log and the pose disagree, the map
+is wrong.
 
 The sensors also need their two feature files
 (`android.hardware.sensor.accelerometer.xml`, `...gyroscope.xml`) in

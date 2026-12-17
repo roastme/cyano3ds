@@ -3,7 +3,7 @@
 # then sign it with the same key as the baked-in APK and (optionally) bake it
 # back into a system image.
 #
-# Why: the port's two screens are 320x240, so every activity is landscape.
+# The port's two screens are 320x240, so every activity is landscape.
 # Android 2.3's InputMethodService.onEvaluateFullscreenMode() returns true in
 # landscape unless the editor sets EditorInfo.IME_FLAG_NO_FULLSCREEN, and in
 # fullscreen mode onShowInputRequested() ignores the implicit show request -

@@ -1,43 +1,17 @@
 #!/usr/bin/env python3
 """
+
 fix-pxi-notify-always.py - always defer the PXI virtio kick to a workqueue
 
-WHY THIS EXISTS
----------------
-`vpxi_notify()` is reached from the block layer's `->queue_rq` path
-(virtio_queue_rq -> virtqueue_notify) and it calls `vpxi_write_reg()`, which
-goes through `pxi_txrx()` - and `pxi_txrx()` sleeps (might_sleep + mutex +
-wait_event on the PXI FIFO).
+vpxi_notify() reaches pxi_txrx(), which sleeps. The in_atomic() probe
+is not sufficient: a preemptible process-context caller (the block
+layer's workqueue) also reaches it, and might_sleep() still fires.
 
-`fix-pxi-notify-defer.py` made it defer *when it could tell* it was in atomic
-context (`in_atomic() || irqs_disabled()`), but that test is not sufficient in
-practice.  On the 23:07 boot with CONFIG_PREEMPT=y the kernel logged ~150 of
-these, from the block layer's own workqueue:
+Never call the sleeping path from vpxi_notify(): always hand the kick
+to notify_work. The work loops on an atomic notify_pending bit, set
+before scheduling, so racing notifies are not lost.
 
-    BUG: sleeping function called from invalid context at
-        drivers/platform/nintendo3ds/ctr_pxi.c:94
-    in_atomic(): 0, irqs_disabled(): 0, non_block: 0, pid: 138,
-        name: kworker/0:2H
-    Preemption disabled at: [<00000000>] 0x0
-    Workqueue: kblockd blk_mq_run_work_fn
-     pxi_txrx <- vpxi_multiwrite_reg <- vpxi_write_reg <- vpxi_notify
-       <- virtqueue_notify <- virtio_queue_rq <- blk_mq_dispatch_rq_list
-
-i.e. the `in_atomic()` probe said "not atomic" while `might_sleep()` disagreed.
-That is a bug in the *probe*, not a licence to sleep there.
-
-THE FIX
--------
-Never call the sleeping path from `vpxi_notify()` at all: always hand the kick
-to `notify_work` (a workqueue, process context - where sleeping is fine).  A
-bit of latency on the kick is irrelevant (the ARM9 drains the virtqueue when
-it sees the notify).
-
-To avoid losing a kick when two notifies race with the worker, the work loops
-on an atomic `notify_pending` bit and the notification always sets it before
-scheduling.
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import sys

@@ -196,9 +196,9 @@ linux-3ds) — both behave the same on the old base.
 The only device tree is `nintendo3ds_ktr.dtb` (New 3DS / New 3DS XL /
 New 2DS XL).
 
-### Timekeeping: why CONFIG_CTR_TIME exists
+### Timekeeping (CONFIG_CTR_TIME=y)
 
-The kernel had no clocksource driver: the TWD at
+The TWD at
 `0x17E00600` is the clockevent, and 5.11 has no TWD clocksource (upstream
 dropped it because one down-counter cannot be both).  The kernel therefore
 ran on **jiffies**, and `boot_cpu_init()`/`timekeeping` printed
@@ -211,9 +211,8 @@ sched_clock: 32 bits at 100 Hz, resolution 10000000ns
 jiffies does not carry `CLOCK_SOURCE_VALID_FOR_HRES`, so
 `tick_check_oneshot_change()` never let high-resolution timers start: every
 hrtimer ran on the 10 ms tick.  Two drivers depend on sub-tick sleeps —
-`ctr_snd.c`'s 1 ms MIC FIFO drain and `ctr_cam.c`'s frame poll — and both
-missed their deadlines (8000 samples/s became 3040, camera frames 0 with
-overruns climbing).
+`ctr_snd.c`'s 1 ms MIC FIFO drain and `ctr_cam.c`'s frame poll — and miss
+their deadlines on the tick.
 
 `port/kernel/drivers/platform/nintendo3ds/ctr_time.c` (`CONFIG_CTR_TIME=y`,
 installed with the rest of the overlay by `apply-kernel-port.sh` §11)

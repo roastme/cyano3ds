@@ -4,25 +4,10 @@
  *
  * Bring-up tool for the Cyano3DS port.
  *
- * Why this exists
- * ---------------
- * The machine hard-stops ~90 s into boot, exactly when the first Android app
- * process starts, and *every* log writer stops at the same instant (kernel
- * kmsg -> SD, Android log -> SD, the userspace watchbeat).  That signature is
- * consistent with two very different failures:
- *
- *   (a) the kernel itself stopped scheduling (an IRQ-off spin / a fault), or
- *   (b) the kernel is fine but the SD write path wedged, the logger ring
- *       buffers filled, and every process that logs then blocked.
- *
- * The kernel log cannot distinguish them because writing it out goes through
- * the same wedged SD path.  /bin/heartbeat covers this by painting a bar
- * *directly* into the top-screen framebuffer (fb0), which the LCD controller
- * scans continuously and which needs no printk, no console_lock and no SD:
- *
- *   * bar keeps advancing after the bottom screen freezes -> kernel and
- *     userspace are alive, the freeze is storage/logging only;
- *   * bar freezes at the same moment -> the kernel really did stop.
+ * Paints a bar directly into the top-screen framebuffer (fb0): no
+ * printk, no console_lock, no SD. It distinguishes a stopped kernel
+ * (bar freezes) from a wedged storage/logging path (bar keeps
+ * advancing while the bottom screen does not).
  *
  * The bar is drawn along the physical bottom edge and grows/resets with the
  * counter, so it is readable regardless of the panel's portrait rotation and
@@ -31,12 +16,10 @@
  * Usage:  hbfb <fbdev> <counter>
  *         hbfb <fbdev> --loop [interval_ms]
  *
- * In --loop mode it stays resident, redrawing the bar every interval (default
- * 2000 ms) with its own independent counter.  That is deliberately a *separate*
- * process from /bin/heartbeat: the heartbeat includes a printk, and printk can
- * block on console_lock (the top-screen fbcon is very slow).  A liveness
- * indicator that shares a process with a blocking printk is useless exactly
- * when it matters.  This one touches only the framebuffer mapping.
+ * In --loop mode it stays resident, redrawing every interval (default
+ * 2000 ms) with its own counter. Separate from /bin/heartbeat: sharing a
+ * process with a printk that can block on console_lock would stall the
+ * indicator. This one touches only the framebuffer mapping.
  *
  * Framebuffer pixel packing is taken from the driver's advertised
  * red/green/blue offsets, so this works on both the 24bpp top screen and the

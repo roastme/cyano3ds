@@ -33,22 +33,14 @@
 #include <linux/regmap.h>
 #include <linux/sysfs.h>
 
-/* N3DS_SPI_WAKE: this used to be 1, but every SPI message then slept out
- * ctr_spi's 100 ms timeout, so a poll (four SPI messages: two bank switches,
- * two reads) really ran at under 10 Hz -- one 5000-poll diagnostic line in
- * 490 s of the #314 boot log.  With that fixed, 1 ms would be a hundredfold
- * jump in bus and CPU load for nothing: 4 ms is 250 Hz, twice the report
- * rate below, and still bounds DOWN/UP latency to one poll.
- * Do not enqueue every sample into Eclair either; deliver the newest one at
- * 125 Hz; DOWN and UP remain immediate. */
-/* N3DS_TOUCH_REALTIME_60HZ: until #321 the kernel clock ran 3x fast
- * (N3DS_TWD_PERIPHCLK), so "4 ms / 8 ms" really polled at 750 Hz and sent
- * MOVEs at 375 Hz -- ten times what WindowManagerService would dispatch
- * (35/s, never dropping any), which is where the multi-second finger trail
- * came from.  With real milliseconds: poll at 250 Hz so DOWN and UP still
- * land within 4 ms, and send MOVEs at 60 Hz, the rate the dispatcher now
- * runs at (N3DS_TOUCH_DISPATCH_60HZ) and coalesces to
- * (N3DS_TOUCH_MOVE_COALESCE). */
+/* N3DS_SPI_WAKE: 4 ms poll. SPI wake-up is required, or each message
+ * sleeps out ctr_spi's 100 ms timeout and a poll runs under 10 Hz.
+ * 4 ms = 250 Hz, twice the report rate below, and bounds DOWN/UP
+ * latency to one poll. Deliver the newest sample to Eclair at 125 Hz;
+ * DOWN and UP remain immediate.
+ * N3DS_TOUCH_REALTIME_60HZ: poll at 250 Hz, send MOVEs at 60 Hz
+ * (N3DS_TOUCH_DISPATCH_60HZ / N3DS_TOUCH_MOVE_COALESCE) -- the rate
+ * WindowManagerService dispatches at. */
 #define POLL_INTERVAL_MS 4
 #define REPORT_INTERVAL_MS 16
 #define DIAGNOSTIC_INTERVAL_POLLS (5000 / POLL_INTERVAL_MS)
@@ -57,9 +49,8 @@
 #define SCREEN_WIDTH 320
 #define SCREEN_HEIGHT 240
 /* N3DS_TOUCH_SLOP: a resistive panel's ADC reading drifts a little as
- * contact pressure ramps up after DOWN and ramps back down just before UP
- * (logcat showed DOWN/UP pairs from the same physical tap landing 20-70px
- * apart). That drift is real per-sample movement, not driver/framework
+ * contact pressure ramps up after DOWN and ramps back down just before UP.
+ * That drift is real per-sample movement, not driver/framework
  * duplication, so REPORT_INTERVAL_MS/dedup above do not catch it. Anchor
  * each touch to its DOWN position and only let the reported position move
  * once it has genuinely traveled -- this is the same "touch slop" concept

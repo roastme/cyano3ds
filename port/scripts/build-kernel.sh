@@ -139,15 +139,10 @@ scripts/config --enable  ANDROID_ASHMEM       \
 # port/scripts/fix-wifi-octoblimp.py.
 scripts/config --disable ATH6KL            \
 	       --disable ATH6KL_SDIO
-# A genuinely preemptible kernel.  The "freeze" turned out to be a long
-# udelay() busy-wait inside a syscall (the stall watchdog caught the CPU in
-# __loop_delay with __irq_svc in the backtrace).  With PREEMPT_VOLUNTARY a
-# kernel busy-wait is *never* preempted, so that one loop starves every other
-# task: userspace stops, the SD loggers stop, but timers/softirqs keep firing
-# - exactly the "blinking square, frozen bar" symptom.  With full preemption
-# the timer interrupt preempts the loop, so the system stays schedulable, the
-# loggers keep flushing and the stall degrades into a slowdown instead of a
-# hang.
+# Full preemption: with PREEMPT_VOLUNTARY a long kernel busy-wait (e.g. a
+# udelay() loop) is never preempted and starves other tasks while timers
+# keep firing. With PREEMPT the timer IRQ preempts it, degrading a stall
+# to a slowdown.
 scripts/config --enable  PREEMPT              \
 	       --disable PREEMPT_VOLUNTARY
 # With maxcpus=1 the softlockup/RCU detectors cannot name a hung task, so
@@ -167,10 +162,9 @@ scripts/config --enable  DETECT_HUNG_TASK          \
 #	       --enable  DEBUG_SPINLOCK        \
 #	       --enable  DEBUG_MUTEXES         \
 #	       --enable  DEBUG_ATOMIC_SLEEP
-# make sure the heavy options are off (a previous diagnostic build left them
-# on): full lockdep made the boot ~3-4x slower, and its slowdown *hid* the
-# timing-dependent freeze we are chasing.  LOCKDEP=1 turns them on again for a
-# dedicated deadlock-hunting build.
+# Keep the heavy options off by default (LOCKDEP=1 turns them on for a
+# dedicated deadlock-hunting build): full lockdep slows the boot ~3-4x
+# and can hide timing-dependent freezes.
 if [ -n "${LOCKDEP:-}" ]; then
 	echo "==> LOCKDEP diagnostic build (deadlock detection) - expect a slow boot"
 	scripts/config --enable  DEBUG_KERNEL          \
@@ -241,8 +235,7 @@ scripts/config --enable  NET                  \
 # misc device when binderfs is disabled
 # ("if (!IS_ENABLED(CONFIG_ANDROID_BINDERFS) && ...)" in drivers/android/binder.c).
 # With binderfs enabled the only way in is mounting binderfs, but Android
-# (API 10) opens "/dev/binder" literally - which is why the smoke test found no binder
-# device at all.
+# (API 10) opens "/dev/binder" literally, so binderfs must stay off.
 make olddefconfig >/dev/null
 
 echo "==> building kernel + device trees"

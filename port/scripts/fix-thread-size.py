@@ -1,24 +1,15 @@
 #!/usr/bin/env python3
 """
+
 fix-thread-size.py - 16 KiB kernel stacks
 
-WHY THIS EXISTS
----------------
-The port hit a *silent* hard freeze under heavy Android framework load: the
-timer-interrupt square on the top screen stops changing, there is no oops, no
-hung-task report, no softlockup report and no stack-protector message, and the
-kernel-side heartbeat on the SD stops at the same instant.
+ARM's default 8 KiB stack can overflow in interrupt/softirq paths,
+corrupting thread_info below the stack (CONFIG_THREAD_INFO_IN_TASK
+is off) without reaching the stack-protector epilogue: a silent hang.
 
-One of the few failures that looks exactly like that is a kernel stack
-overflow: ARM's default is an 8 KiB stack, and an overflow inside the
-interrupt/softirq path corrupts whatever lies below the stack (on this kernel
-`thread_info` itself, since CONFIG_THREAD_INFO_IN_TASK is off) *without* ever
-returning through the stack-protector epilogue.
+Use 16 KiB stacks (the KASAN configuration), at ~8 KiB per task.
 
-ARM already uses 16 KiB stacks whenever KASAN is enabled, so this is the proven
-configuration; it costs 8 KiB of kernel memory per task (about 0.8 MiB here).
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import sys

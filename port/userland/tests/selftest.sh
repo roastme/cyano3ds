@@ -37,9 +37,8 @@ echo "kernel: $(cat /proc/version 2>/dev/null)"
 
 echo "--- clocksource / high-resolution timers (ctr_time.c) ---"
 CS=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
-# jiffies is the deliberate state: registering the MPCore
-# watchdog gave real 1 ms hrtimers and Android saturated the single core
-# (load 16, watchdog-killed system_server).  ctr_time.c logs
+# jiffies is deliberate: precise 1 ms hrtimers saturate the single core
+# under Android.  ctr_time.c logs
 # "clocksource NOT registered" when it skips registration on purpose, so
 # accept jiffies only with that line present; ctr-mpcore-wdt passes again
 # if/when HRT is re-enabled after the saturation source is found.

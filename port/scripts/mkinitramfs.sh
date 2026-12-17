@@ -191,9 +191,9 @@ done
 # ---------------------------------------------------------------------------
 # lateprobe - one snapshot of the running Android bring-up
 # ---------------------------------------------------------------------------
-# The framework reaches systemReady and then deadlocks a few seconds later, so
-# a single probe (and the Android log, which simply stops) is not enough to tell
-# "hung" from "slow", or to name the deadlock.  This script is called several
+# The framework can deadlock after systemReady with the Android log stopped;
+# a single probe cannot tell "hung" from "slow", or name the deadlock.  This
+# script is called several
 # times from /init and from powerkey and appends everything relevant to
 # late-diag.txt:
 #
@@ -215,12 +215,10 @@ cat > "$ROOT/bin/lateprobe" <<'LATEPROBE'
 #!/bin/sh
 # lateprobe - one snapshot of the running Android bring-up.
 #
-# The output goes to a tmpfs file (/tmp/late-diag.txt); a separate flusher in
-# /init copies it to the SD card every 10 s.  That is deliberate.  The system
-# has now frozen twice right when the app processes start doing heavy SD I/O
-# (loop-mounted /system reads + log writes), and a probe that wrote to the SD
-# on every sample would add to that load and would itself stop mid-write on a
-# hang.  /bin/heartbeat (top screen) tells us whether the kernel is alive.
+# Output goes to tmpfs; a separate flusher in /init copies it to the SD
+# card every 10 s. SD writes from the probe itself would add load and
+# stop mid-write on a hang. /bin/heartbeat (top screen) shows whether
+# the kernel is alive.
 #
 # Modes:
 #   quick   ps / services / flips / dmesg tail
@@ -231,8 +229,8 @@ cat > "$ROOT/bin/lateprobe" <<'LATEPROBE'
 LABEL="${1:-probe}"
 MODE="${2:-quick}"
 # /init mounts a private tmpfs at /mnt/probe *before* Android's init remounts
-# the rootfs read-only ("mount rootfs rootfs / ro remount" in Android's init.rc),
-# which is exactly what made the previous build's /tmp writes fail with EROFS.
+# the rootfs read-only ("mount rootfs rootfs / ro remount" in Android's init.rc);
+# /tmp is read-only by then.
 L=/mnt/probe/late-diag.txt
 
 SYS=$(ps 2>/dev/null | awk '$NF == "system_server" { print $1; exit }')
@@ -490,14 +488,11 @@ cat > "$ROOT/bin/heartbeat" <<'HEARTBEAT'
 #   * /dev/kmsg  -> printk -> console + kmsg.log, and
 #   * fbsay on /dev/fb1 -> the BOTTOM screen, bypassing printk/console_lock.
 #
-# The machine freezes hard at ~80 s: every SD writer stops at once, no
-# hung-task report, no softlockup report.  If the bottom screen keeps counting
-# after everything else stops, the kernel is alive and only the console or
-# storage path is stuck; if the number stops changing, the kernel itself
-# stopped scheduling.  The bottom-screen copy exists because printk can block
-# on console_lock, which would otherwise look identical to a frozen kernel.
-# It also reports the kernel wait channel of the two processes that write the
-# SD logs, so a stuck storage path shows up directly.
+# If the bottom screen keeps counting after everything else stops, the
+# kernel is alive and only the console/storage path is stuck; if it stops,
+# the kernel stopped scheduling. The bottom-screen copy exists because
+# printk can block on console_lock, which looks like a frozen kernel.
+# It also reports the wait channel of the two SD-logging processes.
 SYS=""; KM=""; LD=""
 n=0
 while true; do
@@ -1202,9 +1197,7 @@ while [ "$i" -lt 40 ]; do
 		L "lease file: ip=$ip gw=$gw dns=$dns1"
 	fi
 
-	# The hook has not been seen to write its file on hardware ("executing
-	# `/bin/dhcpcd-hook.sh'", but no hook.ran and no lease.env), but dhcpcd
-	# always writes the DHCPACK itself.
+	# The dhcpcd hook may not run; dhcpcd always writes the DHCPACK itself.
 	# Read it: yiaddr at offset 16, magic cookie 99.130.83.99 at 236, then
 	# the options (1 mask, 3 routers, 6 DNS, 51 lease time, 54 server id).
 	if [ -z "$ip" ] && [ -s "$LEASEPKT" ]; then
@@ -1773,9 +1766,8 @@ fi
 # --------------------------------------------------------------------------
 mkdir -p /mnt/sd
 # Private tmpfs for the late diagnostics.  Android's init.rc does
-# "mount rootfs rootfs / ro remount", so /tmp stops being writable the moment
-# Android's init runs (that is why the previous build's probes failed with
-# EROFS); a separate tmpfs mount is unaffected by that remount.
+# "mount rootfs rootfs / ro remount", so /tmp is read-only once Android's
+# init runs; a separate tmpfs mount is unaffected by that remount.
 mkdir -p /mnt/probe
 mount -t tmpfs none /mnt/probe 2>/dev/null
 PARTDEVS=""
@@ -2161,16 +2153,14 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 	busybox stty -echo -isig < /dev/console 2>/dev/null
 
 	# Live Android log on the top-screen console, like Android3DS/Octoblimp's
-	# logcat_console.sh.  The kernel logger in this port keeps ONE read position
-	# per device - reading consumes the entry for *every* reader - so a second
-	# reader (this used to be a separate `logcat -v time > /dev/tty0`) takes
-	# entries away from /bin/logdump and leaves a random half of the boot in
-	# CYANO3DS/android-log.txt; that is why the log-gated steps (BOOT-OK, lid
-	# sleep) never saw their markers.  The console view is a tee of logdump's
-	# single stream instead (-c): one reader, everything on the card, warnings
-	# and errors on the top screen.  Warnings and errors only by default:
-	# fbcon draws rotated glyphs in software, and Octoblimp traced a freeze to
-	# a verbose mirror eating the CPU.  A card file CYANO3DS/console-log holding
+	# logcat_console.sh.  The kernel logger keeps ONE read position per
+	# device - reading consumes the entry for every reader - so a second
+	# reader would take entries from /bin/logdump and lose log-gated steps
+	# (BOOT-OK, lid sleep). The console view is a tee of logdump's single
+	# stream instead (-c): one reader, everything on the card, warnings
+	# and errors on the top screen.  Warnings/errors only by default: fbcon
+	# draws rotated glyphs in software, so a verbose mirror eats CPU.
+	# A card file CYANO3DS/console-log holding
 	# a priority letter (V D I W E F) changes the level;
 	# CYANO3DS/noconsolelog turns the mirror off.
 	CLVL=""
@@ -2657,12 +2647,10 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		#   setgroups({AID_INET=3003, AID_SHELL=2000}); setgid(AID_DHCP);
 		#   setuid(AID_DHCP);
 		# so it writes its pid/lease files as uid/gid **1014** and has no group
-		# in common with 1000.  The framework launches it, but never as 1000:
-		#   dhcpcd: open `/data/misc/dhcp/dhcpcd-wlan0.pid': Permission denied
+		# in common with 1000, and cannot write to a system-owned directory.
 		# AOSP's own mode here is 0770 dhcp:dhcp
 		# (private/android_filesystem_config.h); this device's init.rc never
-		# creates the directory (only /data/misc/{bluetooth,keystore,vpn,
-		# systemkeys,wifi}), which is why it was missing at all.  0777 rather than
+		# creates the directory.  0777 rather than
 		# 0770: the supplementary groups are 3003/2000, not 1014, so a 0770
 		# dhcp:dhcp directory is only usable if the gid happens to match.
 		chown 1014:1014 /data/misc/dhcp 2>/dev/null
@@ -3273,18 +3261,17 @@ GBCXML
 		: > /dev/.coldboot_done
 		# Everything else comes from sysfs.  Explicit enumeration, no find:
 		# busybox' find needs CONFIG_FEATURE_FIND_NAME for -name, which this
-		# static busybox does not have (a silent zero-match that cost a boot).
-		# Misc device numbers come from /proc/misc.  Do NOT try to guess sysfs
-		# paths: the logger registers names containing '/' (log/main) and they do
-		# not appear where one would expect - that is why /dev/log/* never got
-		# created while /dev/binder and /dev/ashmem did.
+		# static busybox does not have; use explicit enumeration, no find.
+		# Misc device numbers come from /proc/misc.  Do NOT guess sysfs
+		# paths: the logger registers names containing '/' (log/main), so
+		# map them explicitly to /dev/log/* below.
 		say "  /proc/misc: $(tr '\n' ' ' < /proc/misc)"
 		say "  /sys/class/misc: $(ls /sys/class/misc 2>&1 | tr '\n' ' ')"
 		mkdir -p /dev/log 2>/dev/null
 		# Misc device names are kernel-side identifiers: binder, ashmem and
-		# log_main/log_events/log_radio (the 2009 ABI).  The old driver used
-		# "log/main", which no Android init special-case matches, so init
-		# created /dev/main instead of /dev/log/main.
+		# log_main/log_events/log_radio (the 2009 ABI), mapped to
+		# /dev/log/main etc. below. A "log/main" name matches no Android
+		# init special case and would create /dev/main instead.
 		for m in binder ashmem alarm ctr_cam log_main log_events log_radio; do
 			case "$m" in
 				log_*) dev="/dev/log/${m#log_}" ;;
@@ -3597,13 +3584,10 @@ GBCXML
 			) > "$LOGDIR/svc-stayon.log" 2>&1 &
 			say "screen timeout + svc power stayon true armed (waits for the power service)"
 		fi
-		# The old `service call statusbar 2` watchdog is deliberately gone.
-		# (For the record it was harmless anyway: in Android's `android.app.IStatusBar`
-		# the transaction codes are 1=activate/expand, 2=deactivate/collapse,
-		# 3=toggle, 4=disable -- verified by decompiling framework.jar -- so the
-		# watchdog was *collapsing* the shade, not opening it.)  The real fix is
-		# the DISABLE_EXPAND helper above; the status-bar touch drop in the TSC
-		# driver is the belt-and-braces fallback.
+		# No `service call statusbar` watchdog: IStatusBar code 2 is
+		# deactivate/collapse (1=activate, 3=toggle, 4=disable). The fix is
+		# the DISABLE_EXPAND helper above, with the TSC status-bar touch
+		# drop as fallback.
 		# Sample the focused window every 60 s: if the notification shade is
 		# what eats the touches, mCurrentFocus stays TrackingView.
 		if [ -n "$DIAG" ] && [ -x /system/bin/dumpsys ]; then
@@ -3965,18 +3949,16 @@ GBCXML
 			sync
 			say "i2c/IIO dump: CYANO3DS/i2c-boot.txt"
 		fi
-		# Run Android's init as a CHILD instead of exec'ing it.  As PID 1 a
-		# segfault in it panics the kernel ("Attempted to kill init!
-		# exitcode=0x0000000b" - exactly what the first Android attempt did).
-		# As a child we survive it, learn the signal, and keep the shell.
+		# Run Android's init as a CHILD instead of exec'ing it: as PID 1 a
+		# segfault panics the kernel ("Attempted to kill init!"). As a
+		# child we survive it, learn the signal, and keep the shell.
 		say ""
 		say "=== starting @@ANDROID_NAME@@ init (as a child, not PID 1) ==="
 		# Mute the (slow) top-screen console before the compositor takes off:
 		# see the matching note in the CM7 handover above.
 		echo 1 > /proc/sys/kernel/printk 2>/dev/null
-		# The syscall tracer was essential for the early bring-up crashes but
-		# now only adds overhead; run init directly and let the framework
-		# logs (android-log.txt) carry the story.
+		# Run init directly: a syscall tracer adds overhead and the
+		# framework logs (android-log.txt) show init's own output.
 		# Stream the init's own stdout/stderr into *tmpfs*, not straight onto the
 		# SD card: if the card wedges, a tee blocked on the SD fills this pipe
 		# and stops the init dead (it is the parent of every service).  The
@@ -4198,7 +4180,7 @@ for a in $NEEDED; do
 	# NOTE: do *not* pipe --list into `grep -q`: with pipefail, grep's early
 	# exit closes the pipe, busybox --list dies of SIGPIPE and the pipeline
 	# reports failure (141) even though the applet is present.  Collect the
-	# list first, then grep the file (this false "missing applet" cost a build).
+	# list first, then grep the file.
 	grep -qx "$a" "$APPLET_LIST" || {
 		echo "FATAL: busybox has no '$a' applet (init uses it)" >&2
 		rm -f "$APPLET_LIST"
@@ -4210,10 +4192,8 @@ echo "    all $(echo $NEEDED | wc -w) applets present"
 # ---------------------------------------------------------------------------
 say "verifying the packed artefact"
 # ---------------------------------------------------------------------------
-# This check exists because the first version of this script symlinked /init
-# to busybox and then wrote the script *through* the symlink: the result
-# booted busybox's init applet instead of the port's init, which took two
-# bring-up cycles to find.
+# /init must be a regular script file, not a symlink to busybox: writing
+# through a symlink packs busybox's init applet instead of this script.
 V="$(mktemp -d)"
 trap 'rm -rf "$ROOT" "$V"' EXIT
 ( cd "$V" && gzip -dc "$OUT/initramfs.cpio.gz" | cpio -idm 2>/dev/null )

@@ -1,26 +1,15 @@
 #!/usr/bin/env python3
 """
+
 fix-pxi-flush-on-timeout.py - resynchronise the PXI FIFOs after a timeout
 
-WHY THIS EXISTS
----------------
-`pxi_txrx()` (drivers/platform/nintendo3ds/ctr_pxi.c) is a two-phase
-transaction: it pushes `nw` words into the TX FIFO, then reads `nr` words from
-the RX FIFO, waiting up to PXI_FIFO_TIMEOUT (1 s) on the ARM9.
+pxi_txrx() times out after 1 s, but the ARM9 may still answer late.
+That stale word would be read as the next transaction's first word.
 
-If that timeout fires, the ARM9 may still be mid-transaction and may push its
-response into the TX FIFO *after* we gave up.  That stale word is then read as
-the first word of the *next* transaction, desynchronising the protocol: the
-driver reads a queue-notify value where it expected a config byte, etc.  The
-block layer then sees nonsense completions - or, worse, a request that never
-completes.
+Flush both FIFOs (the pxi_check_err() sequence) before returning
+-ETIMEDOUT.
 
-The ARM9 side is now bounded too (fix-arm9-pxi-timeout.py), so a timeout is an
-expected, recoverable event and must leave both FIFOs clean.  This patch writes
-the FIFO-flush bit (the same sequence `pxi_check_err()` already uses on an
-error) before returning -ETIMEDOUT.
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import sys

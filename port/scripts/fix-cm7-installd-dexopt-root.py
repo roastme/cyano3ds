@@ -1,19 +1,10 @@
 #!/usr/bin/env python3
 # fix-cm7-installd-dexopt-root.py - let installd's dexopt child stay root
 #
-# Why: on this port every *non-root* dexopt dies with SIGSEGV, so installing
-# an APK from
-# inside Android fails with
-#
-#     installd: DexInv: --- END '/data/app/...apk' --- status=0x000b
-#     installd: dexopt failed on '/data/dalvik-cache/...odex' res = 11
-#
-# (status 0x000b = signal 11).  The boot init works around it by pre-dexopting
-# /system as root, but PackageManager's install path always goes through
-# installd's fork -> setgid(uid)/setuid(uid) -> exec dexopt, which the port
-# cannot do yet.  The same dexopt run as root succeeds.
-#
-# Until the non-root exec is understood, run the dexopt child as root:
+# On this port every *non-root* dexopt dies with SIGSEGV (installd
+# reports status 0x000b); the same dexopt run as root succeeds.
+# PackageManager's install path always goes through installd's
+# fork -> setgid(uid)/setuid(uid) -> exec dexopt, so run the child as root:
 #
 #     if (pid == 0) {
 #         /* child -- drop privileges before continuing */

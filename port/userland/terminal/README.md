@@ -5,7 +5,7 @@ so tapping the terminal in the port's landscape-only 320x240 display brings up
 LatinIME, and bakes the result back into a system image with the **same**
 signing certificate as the original APK.
 
-## Why it is needed
+## Fullscreen IME
 
 Android 2.3's `InputMethodService`:
 
@@ -39,7 +39,7 @@ out of `$CM7_IMAGE` (`~/p3ds/cm7.img` by default), because
 package: a different key is ignored ("signatures do not match") and the
 package's data is wiped.
 
-## Signing gotcha (cost one boot)
+## Signing requirements
 
 The APK must carry an **attribute-free** PKCS#7 signature, like `signapk`'s.
 Android 2.3's Harmony verifier

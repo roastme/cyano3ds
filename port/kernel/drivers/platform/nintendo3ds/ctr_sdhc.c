@@ -659,19 +659,9 @@ static void ctr_sdhc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	struct ctr_sdhc *host = mmc_priv(mmc);
 	unsigned long flags;
 
-	/* Phase 2 (WiFi bring-up): this was a second, independent check of
-	 * the same physical card-detect register bit that ctr_sdhc_get_cd()
-	 * already checks -- and unlike get_cd(), the MMC core has no way to
-	 * bypass THIS one via MMC_CAP_NONREMOVABLE, since it runs inside the
-	 * driver's own request() callback. It silently failed every single
-	 * request with -ENOMEDIUM before the command ever reached the
-	 * hardware, which is why nothing showed up in dmesg at all (no
-	 * command was ever sent) and why the MMC core logged nothing (an
-	 * expected "no card" outcome, not an error). This controller only
-	 * ever drives the permanently-attached AR6014G chip (see Kconfig
-	 * help text) -- there is no removable-card scenario where this
-	 * check is legitimate, so it's removed entirely rather than made
-	 * conditional.
+	/* No card-detect check here: the MMC core cannot bypass one in
+	 * request() via MMC_CAP_NONREMOVABLE, and this controller only
+	 * drives the permanently-attached AR6014G (see Kconfig).
 	 */
 
 	spin_lock_irqsave(&host->lock, flags);

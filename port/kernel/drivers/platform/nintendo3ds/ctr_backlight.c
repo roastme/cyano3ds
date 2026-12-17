@@ -5,8 +5,7 @@
  * Part of the Android port to the Nintendo 3DS.
  *
  *
- * WHAT THE HARDWARE LOOKS LIKE
- * ----------------------------
+ * Registers:
  * The 3DS backlights are not an MCU command: the LCD block at 0x10202000 has
  * one adaptive-backlight (ABL) bank per panel, and each bank contains a PWM
  * duty register and a PWM control register:
@@ -27,8 +26,7 @@
  * that register: it only scales the PWM that the MCU switches on.
  *
  *
- * SAFE ORDER (libn3ds LCD_setBacklightPower, GodMode9 GFX_init)
- * -------------------------------------------------------------
+ * Power ordering (libn3ds/GodMode9 order):
  * libn3ds enables the backlight PWM *before* the MCU is told to switch the
  * backlights on, and disables it only after they are off again, because a
  * backlight that is powered while its PWM is not running trips the PMIC's

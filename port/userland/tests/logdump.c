@@ -17,9 +17,8 @@
  *
  * This tool is the *only* reader the bring-up init starts.  The kernel logger
  * in this port keeps one read position per device, not per open file (reading
- * consumes the entry, for every reader), so a second reader - the top-screen
- * `logcat` mirror used to be one - takes entries away from this one and the
- * SD card log ends up with a random half of the boot.  With `-c LEVEL` the
+ * consumes the entry, for every reader), so a second reader would take
+ * entries away from this one.  With `-c LEVEL` the
  * console mirror is a tee of this stream instead: warnings and errors go to
  * /dev/tty0 while everything is still written to stdout.
  *
@@ -125,10 +124,7 @@ static int dump_dev(const char *dev)
 			m = buf + ENTRY_HDR;
 
 			/* payload = [priority][tag NUL][text]; render the tag
-			 * separately so the pid and priority are visible.  The
-			 * first version printed the payload verbatim and the
-			 * (then-buggy) kernel had already eaten the head of every
-			 * line, which hid which process logged what. */
+			 * separately so pid and priority stay visible. */
 			{
 				unsigned int i, taglen = 0, used;
 				int lvl = prio_level(m[0]);

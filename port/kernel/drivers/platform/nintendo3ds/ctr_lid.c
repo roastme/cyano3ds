@@ -15,7 +15,7 @@
  * interrupt line says "shell opened".  By default that is a screen-off sleep
  * (backlights off, CPU in WFI); with ctr_deep_sleep=1 on the kernel command
  * line it quiesces the graphics hardware and enters whole-system PDN sleep
- * (experimental: the first real PDN sleep on hardware did not come back).
+ * (experimental: deep sleep does not wake on hardware yet).
  *
  * Its suspend/resume callbacks do the MCU part of the sleep sequence, which
  * needs I2C and so has to run before the platform code:
@@ -27,14 +27,11 @@
  *            backlights on, MCU interrupt mask restored.
  * They run for every suspend, including "echo mem > /sys/power/state".
  *
- * The masking matters on real hardware: the MCU acknowledges LCD power and
- * backlight changes with interrupts (bits 24-29), a little after the write.
- * The kernel's MCU interrupt controller does not know those bits, so they stay
- * unmasked; they arrive after the last check in pm.c and would wake the
- * console a few milliseconds into every sleep (wake reason "MCU", one
- * sleep/wake cycle every ~0.7 s while the lid was closed).  The emulator never
- * raises them.  open_agb_firm avoids this the same way: its MCU mask leaves
- * only the events it handles, and power_sleep() clears pending ones last.
+ * Masking matters: the MCU acknowledges LCD-power/backlight changes with
+ * interrupts (bits 24-29) shortly after the write. Those bits are not
+ * known to the kernel's MCU controller, so they stay unmasked and would
+ * wake the console milliseconds into sleep. Mask to handled events only
+ * and clear pending interrupts last (as open_agb_firm does).
  *
  * Before the first sleep of each lid close the driver can run a userspace
  * helper (sysfs "sleep_hook", e.g. the /data flush of the Android port) and

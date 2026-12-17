@@ -1,48 +1,16 @@
 #!/usr/bin/env python3
 """
+
 fix-pxi-notify-defer.py - make the PXI virtio kick safe from atomic context
 
-WHY THIS EXISTS
----------------
-`ctr_pxi.c` implements the PXI FIFO transport that the SD card's virtio-blk
-device rides on.  Its `pxi_txrx()` sleeps (mutex + wait_event on the FIFO) -
-fine from process context, but the virtio *kick* path is reached from atomic
-context:
+The virtio kick (blk_mq_run_work_fn -> virtqueue_notify -> vpxi_notify
+-> pxi_txrx) can run under rcu_read_lock/atomic context, where pxi_txrx()
+must not sleep. Busy-polling instead starves the system under load.
 
-    blk_mq_run_work_fn (kworker/0:1H, under rcu_read_lock)
-      -> virtio_queue_rq
-        -> virtqueue_notify
-          -> vpxi_notify
-            -> vpxi_write_reg -> vpxi_multiwrite_reg -> pxi_txrx   <-- sleeps!
+In atomic context, defer the kick to a workqueue; from process context,
+do it directly. pxi_txrx() keeps its sleeping implementation.
 
-Lockdep reported exactly this, over and over, right before the whole machine
-froze a few seconds after the framework started its first app:
-
-    BUG: sleeping function called from invalid context at
-        drivers/platform/nintendo3ds/ctr_pxi.c:82
-    in_atomic(): 1, irqs_disabled(): 0, pid: 92, name: kworker/0:1H
-    Workqueue: kblockd blk_mq_run_work_fn
-    ... pxi_txrx <- vpxi_multiwrite_reg <- vpxi_write_reg <- vpxi_notify
-        <- virtqueue_notify <- virtio_queue_rq <- blk_mq_dispatch_rq_list
-
-Scheduling away with `rcu_read_lock` held / an atomic preempt count corrupts
-scheduler and RCU state and the machine eventually stops scheduling entirely
-(no hung-task report, no softlockup report - which is why it looked like an
-IRQ-off spin for so long).
-
-Busy-polling the FIFO instead is *not* a fix: under heavy SD I/O the ARM9 keeps
-the FIFO full, and a long IRQ-off poll starves the whole system - the storage-
-free SCHED_FIFO heartbeat stops, which is indistinguishable from a frozen
-kernel.
-
-THE FIX
--------
-In atomic context, defer the kick to a workqueue (process context, where
-sleeping is allowed); from process context, do it directly.  `pxi_txrx()` keeps
-its original sleeping implementation, so `might_sleep()` still catches any
-remaining atomic caller (with CONFIG_DEBUG_ATOMIC_SLEEP).
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import sys
@@ -62,8 +30,7 @@ NEW_NOTIFY = '''/*
  * The virtio kick path is reached from atomic context: the block layer calls
  * ->queue_rq under rcu_read_lock(), and virtio_queue_rq -> virtqueue_notify ->
  * vpxi_notify -> vpxi_write_reg -> pxi_txrx, which sleeps (mutex + wait_event
- * on the PXI FIFO).  Sleeping there is illegal and was the machine's hard
- * freeze (see fix-pxi-notify-defer.py).
+ * on the PXI FIFO).  Sleeping there is illegal.
  *
  * Busy-polling the FIFO instead is not a fix either: under heavy SD I/O the
  * ARM9 keeps the FIFO full and a long IRQ-off poll starves the whole system.

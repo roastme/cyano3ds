@@ -297,8 +297,7 @@ for name in ("nintendo3ds_ctr.dts", "nintendo3ds_ktr.dts"):
     # physical address shared by every CPU, so on this 4-core ARM11 any other
     # core's context switch (to idle or a kernel thread, whose TLS value is 0)
     # overwrites it while a user thread is running, and the next TLS access
-    # takes a data abort (seen on hardware as init dying at pc 0x13028 with
-    # r0=8).  Running a single CPU makes the slot unambiguous again; the extra
+    # takes a data abort.  Running a single CPU makes the slot unambiguous again; the extra
     # cores can come back once the userspace uses TPIDRURO
     # (ARCH_ARM_HAVE_TLS_REGISTER := true in BoardConfig.mk, or a patched
     # libc.so).  Do not drop this word without both fixes in hand.
@@ -408,10 +407,8 @@ say "9/9  kernel: PXI virtio kick must not sleep in atomic context (defer it)"
 # under heavy SD I/O, which looks exactly like a frozen kernel).
 python3 "$PORT/scripts/fix-pxi-notify-defer.py" "$KD"
 
-# ... and in fact the in_atomic() probe used there is unreliable: on real
-# hardware the block layer's own workqueue still reached the sleeping path and
-# the kernel logged ~150 "sleeping function called from invalid context"
-# traces.  Always defer instead.
+# The in_atomic() probe is unreliable (a preemptible workqueue context
+# still counts as non-atomic, yet pxi_txrx() sleeps). Always defer.
 python3 "$PORT/scripts/fix-pxi-notify-always.py" "$KD"
 
 # A PXI transaction that times out leaves a late ARM9 response in the FIFO,
@@ -419,7 +416,7 @@ python3 "$PORT/scripts/fix-pxi-notify-always.py" "$KD"
 # desync).  Flush both FIFOs on timeout; the ARM9 side is bounded too now.
 python3 "$PORT/scripts/fix-pxi-flush-on-timeout.py" "$KD"
 
-# ARM9 black-box capture (option B): export a manager-register write so the
+# ARM9 capture: export a manager-register write so the
 # ctr-diag kthread can hand the ARM9 the shared capture page's physical
 # address once; after that the ARM9 polls it with no PXI at all.
 python3 "$PORT/scripts/fix-pxi-capture.py" "$KD"
@@ -875,10 +872,9 @@ say "12/12  kernel: print the oops PC/LR again at the end of the dump"
 # ---------------------------------------------------------------------------
 # The top screen is the only console and it scrolls: an ARM dump is ~60 lines
 # while the screen holds ~40, so "Internal error", "PC is at" and the register
-# block are gone long before the panic line is printed - a panic
-# was photographed and the head was simply off-screen.  Repeat the two
+# block are gone long before the panic line is printed.  Repeat the two
 # registers that name the fault (and the faulting address) right before the
-# dump ends, where the photo still has them.
+# dump ends, where they are still on screen.
 python3 - "$KD" <<'PY'
 import sys, pathlib
 kd = pathlib.Path(sys.argv[1])
@@ -890,7 +886,7 @@ if "OOPS-SUM" not in s:
     new = (
         '\t/* Port: no serial and no adb here - the console has already\n'
         '\t * scrolled the head of this dump off the top screen, so print the\n'
-        '\t * faulting pair once more at the bottom, where it is photographed. */\n'
+        '\t * faulting pair once more at the bottom. */\n'
         '\tif (regs)\n'
         '\t\tpr_emerg("OOPS-SUM: pc=%08lx lr=%08lx sp=%08lx addr=%08lx comm=%s pid=%d\\n",\n'
         '\t\t\t regs->ARM_pc, regs->ARM_lr, regs->ARM_sp,\n'
@@ -902,9 +898,9 @@ if "OOPS-SUM" not in s:
     print("    arch/arm/kernel/traps.c: oops_end prints OOPS-SUM")
 
 # OOPS-SUM's addr is current->thread.address, but __do_kernel_fault never
-# set it (only __do_user_fault does), so every kernel-fault photo read
-# addr=00000000 and the FAR was lost with the scrolled-off dump head
-# (the logger panic).  Record it here, where die() is about to run.
+# sets it (only __do_user_fault does), so it would read 0 and the FAR
+# would be lost with the scrolled-off dump head.  Record it here, where
+# die() is about to run.
 fa = kd / "arch/arm/mm/fault.c"
 s = fa.read_text()
 if "3ds-far" not in s:

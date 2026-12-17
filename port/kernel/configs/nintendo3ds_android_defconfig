@@ -44,18 +44,12 @@ CONFIG_ARCH_CTR=y
 CONFIG_SMP=y
 # CONFIG_SMP_ON_UP is not set
 # CONFIG_HZ_100=y
-# N3DS_HZ1000: the MIC FIFO holds 32 samples = 3.9 ms at the
-# 8180 Hz divider, and the drain is a 1 ms soft hrtimer.  With no HRES-valid
-# clocksource registered (ctr_time.c stays on jiffies), that hrtimer runs
-# on the tick: at HZ=100 the FIFO overran every tick and capture delivered
-# exactly 3200 of 8000 frames/s.  HZ=1000 makes the tick-mode hrtimer expire
-# every 1 ms, inside the FIFO window -- Octoblimp's proven configuration
-# for the same hardware and driver (their comment: "Polling every tick
-# leaves ~2.9 ms" of slack).  ctr_cam's 0.5-1 ms sleeps also land on the
-# 1 ms tick instead of rounding to 10 ms.  watch Android load on hardware:
-# if the 1 ms tick itself were the Dec 11 problem, this regresses it; the
-# Dec 12 analysis attributes that meltdown mainly to the 3x-fast monotonic
-# clock from ctr_time's unscaled rate (now fixed in ctr_time.c).
+# N3DS_HZ1000: the MIC FIFO holds 32 samples = 3.9 ms at the 8180 Hz
+# divider, drained by a 1 ms soft hrtimer. With no HRES-valid clocksource
+# registered (ctr_time.c stays on jiffies) that hrtimer runs on the tick:
+# at HZ=100 it overruns every tick. HZ=1000 expires it every 1 ms, inside
+# the FIFO window (Octoblimp's configuration for this hardware/driver).
+# ctr_cam's 0.5-1 ms sleeps also land on the 1 ms tick, not 10 ms.
 CONFIG_HZ_1000=y
 # N3DS_HIGH_RES_TIMERS: the MIC FIFO holds ~2 ms of 8 kHz audio and the
 # camera thread sleeps 0.5-1 ms between passes; with only a 100 Hz tick both

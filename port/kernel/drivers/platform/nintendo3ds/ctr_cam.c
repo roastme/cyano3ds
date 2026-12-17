@@ -4,20 +4,10 @@
  *
  *  N3DS_CAM_CAPTURE
  *
- *  This file used to be a bring-up probe that swept registers and walked
- *  control bits in search of a start bit, because the CAM block was believed
- *  to be undocumented (3dbrew's page is a stub). It is not undocumented:
- *  GBATEK documents it under "3DS Video CAM Registers (Camera Input)", and
- *  documents the MT9V113 sensor's init sequence under "DSi Aptina Camera
- *  Initialization". The bring-up history is in git; what follows is the
- *  capture path those two sections describe.
- *
- *  Why every earlier capture came back empty: the sensor's parallel output
- *  was never switched on. The MT9V113 reaches SEQ_STATE 3 (preview) with its
- *  pixel bus still tri-stated; RESET_AND_MISC_CONTROL bit 9 is what drives
- *  it, and nothing here ever set it. And the pixels were never going to show
- *  up in the port registers anyway -- they arrive through a separate FIFO
- *  window at 0x10320000 (port 0) / 0x10321000 (port 1).
+ *  Layout per GBATEK ("3DS Video CAM Registers", "DSi Aptina Camera
+ *  Initialization"). SEQ_STATE 3 alone leaves the pixel bus tri-stated;
+ *  RESET_AND_MISC_CONTROL bit 9 enables it. Pixels arrive via the FIFO
+ *  window at 0x10320000 (port 0) / 0x10321000 (port 1), not the port regs.
  *
  *  Hardware, as used below:
  *
@@ -38,7 +28,8 @@
  *  Capture is PIO. The CDMA (PL330) could do this, but the dmaengine API has
  *  no way to express "read 0x80 bytes incrementing, then rewind the source",
  *  and the FIFO read rule makes a fixed-address transfer useless. So a
- *  SCHED_FIFO kthread drains the FIFO while a stream is running.
+ *  kthread drains the FIFO while a stream is running (normal priority;
+ *  see the drain loop).
  *
  *  Framing. There is no frame-start marker in the data. What there is, is
  *  vertical blanking: between frames the FIFO runs dry for milliseconds,
@@ -54,28 +45,21 @@
  *  pll_p1 and, if frames keep overrunning, raises P1 itself and remembers
  *  the value that worked for that resolution class. Every step is logged.
  *
- *  Frame rate (N3DS_CAM_FRAME_RATE). #314 previewed at 0.7-1.6 fps indoors.
- *  It streamed at P1 1, which is half the DSi's pixel clock, and it left
- *  AE_MAX_INDEX at its power-on 0x18. That lets auto-exposure integrate for
- *  24 flicker zones of ~212 rows each, against a 704-row frame, and the
- *  sensor stretches the frame to fit. The measured gap-to-gap period, 1.41 s,
- *  is that stretch. Now P1 is 0 at 320x240 and AE is capped at ae_max_index.
+ *  Frame rate (N3DS_CAM_FRAME_RATE): P1=0 at 320x240, AE capped at
+ *  ae_max_index. Uncapped AE (0x18) integrates 24 flicker zones over a
+ *  704-row frame and the sensor stretches the frame to fit (~1 fps).
  *
- *  Restart (N3DS_CAM_RECEIVER_RESET). In #314 only the first stream ever
- *  received data. After one STOP, every later START left the sensor saying
- *  SEQ_STATE 3 with its parallel port on, while the receiver sat at
- *  CNT=8013 STAT=0000 forever. The receiver only ever saw a CAM_CNT bit 4
- *  0->1 edge once, at probe, and GBATEK guesses that bit is a reset. So every
- *  START now pulses it. A stream that still gets nothing escalates, one step
- *  every 2 s, and logs which step brought the data back.
+ *  Restart (N3DS_CAM_RECEIVER_RESET): pulse CAM_CNT bit 4 (presumed
+ *  receiver reset) on every START; sensor state alone does not restart
+ *  the receiver after STOP. Escalate every 2 s until data arrives, logging
+ *  which step worked.
  *
  *  Userspace: /dev/ctr_cam. ioctl START {camera, width, height} configures
  *  the sensor and starts streaming; read() returns the newest complete YUYV
  *  frame (blocking, one frame per call); STOP and close() park the sensor.
  *  The only user is mediaserver's CameraHardwareN3ds HAL.
  *
- *  Every early return below prints first. The DSP driver cost a whole
- *  session because its probe could fail in total silence.
+ *  Log every early return; silent probe failure is hard to debug.
  */
 
 #define DRIVER_NAME "3ds-cam"
@@ -217,8 +201,7 @@ MODULE_PARM_DESC(read_mode_outer, "MT9V113 read mode for the outer cameras");
 /*
  * AE_MAX_INDEX: how many flicker zones auto-exposure may integrate for.
  * GBATEK: the DSi's 6 leaves pictures nearly black indoors, and the power-on
- * 0x18 is much brighter at the cost of frame rate. On hardware (#314) that
- * cost was a 1 fps preview, so 12 halves the worst case.
+ * 0x18 is much brighter at the cost of frame rate (~1 fps); 12 halves it.
  * 0 leaves the power-on value.
  */
 static uint ae_max_index = 12;
@@ -775,16 +758,9 @@ static int ctr_cam_thread(void *data)
 	u16 overrun_stat = 0;
 
 	/*
-	 * #314 ran at sched_set_fifo_low(), where every other RT thread
-	 * preempted it; its 8 overruns in 140 s came at a FIFO peak of 480
-	 * units out of 1280.
-	 *
-	 * N3DS_CAM_NO_RT_SPIN: it used to run SCHED_FIFO *and* poll with
-	 * udelay() in a never-ending loop, so while the preview was open one
-	 * core was 100% busy at RT priority and the whole console crawled
-	 * (the user's "the camera lags the entire 3DS").  The thread now runs
-	 * at normal priority and sleeps between passes; the frame-active spin
-	 * below (VGA and above) is the only place it still busy-waits.
+	 * Normal priority, sleeping between passes. SCHED_FIFO polling
+	 * starves the rest of the system; the frame-active spin below
+	 * (VGA and above) is the only busy-wait.
 	 */
 	sched_set_normal(current, 0);
 

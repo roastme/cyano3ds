@@ -1,37 +1,20 @@
 #!/usr/bin/env python3
 """
+
 fix-arm9-sdmmc-timeout.py - bound the ARM9 SD/MMC busy-waits
 
-WHY THIS EXISTS
----------------
-`arm9linuxfw` runs the SD card on the ARM9.  Linux reaches it through the PXI
-FIFO: the ARM11 writes a request into the FIFO and the ARM9 services it in its
-main loop.  If the ARM9's SD/MMC code spins forever, it stops draining the PXI
-FIFO, and then *every* block request on the ARM11 (the loop-mounted /system
-image, the SD logs) stalls - which, with the pxi transport's IRQ-off FIFO poll,
-freezes the whole machine.
+sdmmc.c has two unbounded waits (CMD_BUSY, and a completion loop that
+exits only on an error or completion bit). A card that sets neither
+spins the ARM9 forever, so the PXI FIFO stops draining and every ARM11
+block request stalls.
 
-`source/hw/sdmmc.c` had two unbounded waits:
+This patch bounds both; a stuck card yields an I/O error (ctx->error |= 4).
 
-    while((sdmmc_read16(REG_SDSTATUS1) & TMIO_STAT1_CMD_BUSY));   // no bound
-    ...
-    while(1)                                                      // no bound
-    {
-        ... break on TMIO_MASK_GW (error) or on (status0 & flags) == flags ...
-    }
+Counter idiom: `while (cond && spin--)` wraps spin to 0xffffffff at 0,
+so the post-loop `if (!spin)` never fires. Test as
+`while (cond) { if (!spin--) { error; break; } ... }`.
 
-If the card stops responding in a way that sets neither the error bit nor the
-completion bit, the ARM9 spins forever.
-
-This patch bounds both.  A stuck card now yields an I/O error (ctx->error |= 4)
-instead of hanging the ARM9 (and therefore the ARM11).
-
-NOTE on the counter idiom: `while (cond && spin--)` / `while (timeout--)` are
-wrong here - when the counter reaches 0 the post-decrement wraps it to
-0xffffffff, so the `if (!spin)` check after the loop never fires.  The tests
-are therefore written as `while (cond) { if (!spin--) { error; break; } ... }`.
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import re

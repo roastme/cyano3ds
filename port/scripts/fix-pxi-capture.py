@@ -1,24 +1,14 @@
 #!/usr/bin/env python3
 """
+
 fix-pxi-capture.py - export a manager-register write for the ARM9 capture
 
-WHY THIS EXISTS
----------------
-Option B (see port/arm9linuxfw/capture.c and ctr_lcd_fb.c) needs to tell the
-ARM9 the physical address of a shared capture page exactly once.  The PXI
-transport already has a manager register space (VPXI_RTYPE_MANAGER) that the
-virtio device/queue/config paths never use, so a manager write is a free,
-out-of-band channel for that single message.
+Adds ctr_pxi_mgr_write() and remembers the pxi_host in a global, so a
+non-virtio driver (the LCD driver's ctr-diag kthread) can send the ARM9
+capture-page address once over the unused manager register space.
+Afterwards the ARM9 polls the page itself; no PXI traffic is involved.
 
-This patch adds a tiny exported helper, ctr_pxi_mgr_write(), and remembers the
-one pxi_host in a global so a driver that is not the virtio transport (the LCD
-driver's ctr-diag kthread) can call it.
-
-After the address arrives the ARM9 polls the page on its own timer; no further
-PXI traffic is involved, so a later PXI/block-layer wedge cannot stop the
-capture.
-
-Idempotent: running it twice changes nothing.
+Idempotent.
 """
 
 import sys
@@ -29,7 +19,7 @@ MARK = "ctr_cap_pxi"
 ANCHOR = "static int ctr_pxi_probe(struct platform_device *pdev)\n"
 
 FUNC = '''/*
- * ARM9 black-box capture (option B): hand the ARM9 the physical address of a
+ * ARM9 capture: hand the ARM9 the physical address of a
  * shared capture page through a manager register.  This is the only PXI
  * message in the capture path; after it the ARM9 polls the page itself (see
  * ctr_lcd_fb.c and port/arm9linuxfw/capture.c).
