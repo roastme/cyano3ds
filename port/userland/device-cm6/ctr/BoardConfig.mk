@@ -50,8 +50,16 @@ BOARD_USES_GENERIC_AUDIO   := true
 BOARD_HAVE_BLUETOOTH       := false
 BOARD_HAVE_GPS             := false
 
-# Dalvik's JIT is ARMv7-only in Froyo, so none here.  ext4 images for
-# `make systemimage`; the port repacks /system and /data itself.
+# --- Dalvik ----------------------------------------------------------------
+# Froyo's build/core/combo/TARGET_linux-arm.mk enables the JIT by default
+# whenever WITH_JIT is unset, and Init.c then defaults to kExecutionModeJit.
+# Build without the JIT compiler: its ARMv6 Thumb-1 self-modifying output
+# needs cacheflush/SMP care on the ARM11 MPCore and is not worth the risk on
+# the 128 MB Old 3DS.  The runtime execution-mode property in ctr.mk /
+# system.prop reinforces interpreter mode if an older libdvm is kept.
+WITH_JIT                    := false
+
+# ext4 images for `make systemimage`; the port repacks /system and /data itself.
 TARGET_USERIMAGES_USE_EXT4 := true
 BOARD_SYSTEMIMAGE_PARTITION_SIZE   := 201326592
 BOARD_USERDATAIMAGE_PARTITION_SIZE := 134217728

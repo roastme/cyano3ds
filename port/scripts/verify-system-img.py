@@ -110,6 +110,7 @@ EXPECTED_PROPS = {
         "dalvik.vm.heapsize": ("32m",),
         "dalvik.vm.dexopt-data-only": ("1",),
         "dalvik.vm.stack-trace-file": ("/data/anr/traces.txt",),
+        "dalvik.vm.execution-mode": ("int:fast",),
         "wifi.interface": ("wlan0",),
     },
     "cm9": {

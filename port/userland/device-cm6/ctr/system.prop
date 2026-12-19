@@ -40,4 +40,7 @@ ro.setupwizard.mode=DISABLED
 dalvik.vm.heapsize=32m
 dalvik.vm.dexopt-data-only=1
 dalvik.vm.stack-trace-file=/data/anr/traces.txt
+# Interpreter only: disable Dalvik JIT (also WITH_JIT := false in BoardConfig.mk;
+# the property keeps older/other libdvm builds from defaulting to kExecutionModeJit)
+dalvik.vm.execution-mode=int:fast
 wifi.interface=wlan0

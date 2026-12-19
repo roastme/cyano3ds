@@ -140,7 +140,8 @@ for kv in \
 	"ro.sf.lcd_density=120" \
 	"ro.hardware=ctr" \
 	"dalvik.vm.heapsize=32m" \
-	"dalvik.vm.dexopt-data-only=1" ; do
+	"dalvik.vm.dexopt-data-only=1" \
+	"dalvik.vm.execution-mode=int:fast" ; do
 	grep -q "^$kv\$" "$SYSDIR/build.prop" || {
 		echo "error: build.prop lacks $kv (device product not rebuilt?)" >&2
 		apply_hint

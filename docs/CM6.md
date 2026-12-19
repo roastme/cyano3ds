@@ -102,6 +102,14 @@ patch from `port/scripts/PATCHES.md`; packaging never edits a built binary.
   optimises changed apps. On a FAT-only card the boot stage's pre-dexopt
   still applies. This is also what lets APKs opened in PackageInstaller
   install normally.
+- **Dalvik's JIT is disabled.** `BoardConfig.mk` sets `WITH_JIT := false`
+  before `make` (Froyo's `build/core/combo/TARGET_linux-arm.mk` otherwise
+  enables the JIT by default and `Init.c` defaults to `kExecutionModeJit`),
+  and the device product also sets `dalvik.vm.execution-mode=int:fast` in
+  `build.prop` and `default.prop` so the interpreter is used even with a
+  libdvm that was built with the compiler. `build-cm6-source.sh` and
+  `verify-system-img.py` require the property, so an image built before this
+  change is refused and must be rebuilt from source.
 - **Dalvik's cache lives in `/data`, not `/cache`.** Stock Froyo exports
   `ANDROID_CACHE=/cache` and optimises every `/system` dex into
   `/cache/dalvik-cache` — a tmpfs here, so every boot would re-optimise all

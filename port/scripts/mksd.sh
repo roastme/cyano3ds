@@ -44,12 +44,24 @@ for a in "$@"; do
 	case "$a" in
 	--with-android) WITH_ANDROID=1 ;;
 	--dist=*)       DIST="${a#--dist=}" ;;
-	*)              OUT="$a" ;;
+	-*)             echo "mksd.sh: unknown option '$a'" >&2; exit 2 ;;
+	*)
+		if [ -n "$OUT" ]; then
+			echo "mksd.sh: only one output directory may be given ('$OUT' and '$a')." >&2
+			exit 2
+		fi
+		OUT="$a"
+		;;
 	esac
 done
 OUT="${OUT:-$REPO/out/sd}"
+
+REAL_OUT="$(realpath -m "$OUT")"
+REAL_DIST="$(realpath -m "$DIST")"
+REAL_REPO="$(realpath -m "$REPO")"
+
 # The first argument is the destination, never the build dir.
-if [ "$(realpath -m "$OUT")" = "$(realpath -m "$DIST")" ]; then
+if [ "$REAL_OUT" = "$REAL_DIST" ]; then
 	echo "mksd.sh: destination '$OUT' is the build output dir ($DIST)." >&2
 	echo "         Pass another directory, or omit it to use $REPO/out/sd." >&2
 	exit 2
@@ -57,12 +69,23 @@ fi
 
 ANDROID_FLAVOR="${ANDROID_FLAVOR:-cm7}"
 case "$ANDROID_FLAVOR" in
-	cm7)         ANDROID_NAME="Android 2.3.7 (CyanogenMod 7.2)" ;;
-	gingerbread) ANDROID_NAME="Android 2.3.3 (Gingerbread)" ;;
-	froyo)       ANDROID_NAME="Android 2.2 (Froyo)" ;;
-	cm6)         ANDROID_NAME="Android 2.2 (CyanogenMod 6)"; CARD_TARGET="Old 3DS / 3DS / 2DS" ;;
-	cm9)         ANDROID_NAME="Android 4.0.4 (CyanogenMod 9.1)" ;;
-	*)           ANDROID_FLAVOR="cm7"; ANDROID_NAME="Android 2.3.7 (CyanogenMod 7.2)" ;;
+	gingerbread)
+		echo "mksd.sh: ANDROID_FLAVOR=gingerbread is an alias for cm7." >&2
+		ANDROID_FLAVOR=cm7
+		;;
+	froyo)
+		echo "mksd.sh: ANDROID_FLAVOR=froyo is an alias for cm6." >&2
+		ANDROID_FLAVOR=cm6
+		;;
+esac
+case "$ANDROID_FLAVOR" in
+	cm7) ANDROID_NAME="Android 2.3.7 (CyanogenMod 7.2)" ;;
+	cm6) ANDROID_NAME="Android 2.2 (CyanogenMod 6)"; CARD_TARGET="Old 3DS / 3DS / 2DS" ;;
+	cm9) ANDROID_NAME="Android 4.0.4 (CyanogenMod 9.1)" ;;
+	*)
+		echo "mksd.sh: unknown ANDROID_FLAVOR '$ANDROID_FLAVOR' (valid: cm6, cm7, cm9)." >&2
+		exit 2
+		;;
 esac
 CARD_TARGET="${CARD_TARGET:-Nintendo 3DS}"
 
@@ -86,6 +109,13 @@ esac
 
 say() { printf '\n==> %s\n' "$*"; }
 need() { [ -f "$1" ] || { echo "missing $1 (run the build scripts first)" >&2; exit 1; }; }
+pkg_hint() {
+	case "$ANDROID_FLAVOR" in
+		cm6) echo "bash port/scripts/cm6-rootless.sh port build package" ;;
+		cm9) echo "bash port/scripts/cm9-rootless.sh package" ;;
+		*)   echo "bash port/scripts/cm7-rootless.sh package" ;;
+	esac
+}
 
 need "$DIST/zImage"
 need "$DIST/$DTB"
@@ -105,7 +135,12 @@ else
 fi
 INIT_VER="$(zcat "$DIST/initramfs.cpio.gz" 2>/dev/null \
 	| cpio -i --to-stdout init 2>/dev/null \
-	| grep -oE 'Android [0-9]+\.[0-9]+' | sed -n 1p)"
+	| grep -oE 'Android [0-9]+\.[0-9]+' | sed -n 1p || true)"
+if [ -z "$INIT_VER" ]; then
+	echo "mksd.sh: cannot determine the Android flavor: $DIST/initramfs.cpio.gz has no 'Android X.Y' marker in its /init." >&2
+	echo "         Rebuild the initramfs with mkinitramfs.sh (ANDROID_FLAVOR=cm6|cm7|cm9)." >&2
+	exit 2
+fi
 INIT_FLAVOR="${INIT_VER#Android }"
 case "$INIT_FLAVOR" in
 	4.0*) INIT_FLAVOR=cm9 ;;
@@ -130,6 +165,8 @@ for what in FIRM INIT; do
 	exit 2
 done
 
+REAL_IMG_DIR="$(realpath -m "$IMG_DIR")"
+
 # Verify-only gate: a real system image must be a verified Cyano3DS
 # source-built image (su mode/owner, source-build stamp, HALs, markers)
 # before anything is staged.  Old/prebuilt/unpatched images fail closed
@@ -142,39 +179,83 @@ done
 # failure - this runs before the clean below, so a refused staging
 # leaves the previous card tree alone.
 if [ -f "$IMG_DIR/system.img" ]; then
-	VERIFY_FLAVOR="$ANDROID_FLAVOR"
-	case "$VERIFY_FLAVOR" in
-		gingerbread) VERIFY_FLAVOR=cm7 ;;
-		froyo)       VERIFY_FLAVOR=cm6 ;;
-	esac
-	echo "==> verifying $IMG_DIR/system.img (read-only, flavor $VERIFY_FLAVOR)"
-	python3 "$REPO/port/scripts/verify-system-img.py" "$VERIFY_FLAVOR" "$IMG_DIR/system.img" || {
+	echo "==> verifying $IMG_DIR/system.img (read-only, flavor $ANDROID_FLAVOR)"
+	python3 "$REPO/port/scripts/verify-system-img.py" "$ANDROID_FLAVOR" "$IMG_DIR/system.img" || {
 		echo "mksd.sh: refusing to stage an unverified system image." >&2
-		echo "         Rebuild from source: run apply-cm${VERIFY_FLAVOR#cm}-device.sh" >&2
+		echo "         Rebuild from source: run apply-cm${ANDROID_FLAVOR#cm}-device.sh" >&2
 		echo "         on a freshly synced tree, rebuild with make, then run the" >&2
-		echo "         build-cm${VERIFY_FLAVOR#cm}-source.sh packaging step." >&2
+		echo "         build-cm${ANDROID_FLAVOR#cm}-source.sh packaging step." >&2
 		exit 1
 	}
+fi
+
+# Pre-check both image inputs before anything destructive happens.  A
+# missing data.img (or a failed verification above) must not wipe the
+# previous card tree and leave a half-staged directory behind.
+NEED_ANDROID=0
+if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
+	NEED_ANDROID=1
+fi
+if [ "$NEED_ANDROID" = 1 ]; then
+	for img in system data; do
+		src="$IMG_DIR/$img.img"
+		[ -f "$src" ] && continue
+		if [ "${ALLOW_EMPTY_ANDROID:-0}" = 1 ]; then
+			continue
+		fi
+		echo "mksd.sh: $src is missing: no Android image to put on the card." >&2
+		echo "         Rebuild from source after apply-cm*-device.sh, then package:" >&2
+		echo "           $(pkg_hint)" >&2
+		echo "         (or set ALLOW_EMPTY_ANDROID=1 to stage a test-only empty placeholder)." >&2
+		exit 1
+	done
+fi
+
+# Refuse destinations that are build output directories or that contain
+# one.  Otherwise `mksd.sh out` or `mksd.sh out/cm6` would delete
+# out/android or out/cm6/android - the packed CM7/CM6 images - and replace
+# them with card staging.  A valid staging destination is either empty, a
+# previous mksd staging directory (README or partial-run marker), or one
+# of the other non-build card/release trees under out/.
+refuse_dest() {
+	echo "mksd.sh: refusing to clean '$OUT': $1" >&2
+	exit 2
+}
+case "$REAL_OUT" in
+	/|"$REAL_REPO"|"$REAL_REPO/out"|"$REAL_REPO/out/cm6"|"$REAL_REPO/out/cm7"|"$REAL_REPO/out/cm9"|"$REAL_REPO/out/android"|"$REAL_REPO/out/linux")
+		refuse_dest "it is a build output directory, not a card staging dir" ;;
+esac
+for protected in "$REAL_DIST" "$REAL_IMG_DIR"; do
+	case "$protected/" in
+		"$REAL_OUT"/*)
+			refuse_dest "it contains the build output directory $protected" ;;
+	esac
+done
+if [ -e "$OUT" ]; then
+	[ -d "$OUT" ] || refuse_dest "it exists and is not a directory"
+	if [ ! -e "$OUT/.mksd-card" ] && [ ! -f "$OUT/ANDROID-3DS-README.txt" ]; then
+		if [ -n "$(ls -A -- "$OUT" 2>/dev/null || true)" ]; then
+			refuse_dest "it is non-empty and is not a previous mksd.sh staging directory"
+		fi
+	fi
 fi
 
 # Clean the trees this script owns before staging into them.  A reused
 # $OUT otherwise keeps the other flavor's DTB (which the loader would
 # happily boot), stale android images, or a previous build's files next
 # to the new ones - and "done" would still print.  Only mksd-managed
-# paths are removed; anything else in $OUT (e.g. a copied installer/)
-# is untouched.  This runs after every input/flavor check above, so a
-# refused staging leaves the previous card tree alone.
-case "$(realpath -m "$OUT")" in
-	/|"$REPO")
-		echo "mksd.sh: refusing to clean '$OUT' (it is not a staging dir)." >&2
-		exit 2
-		;;
-esac
-rm -rf "$OUT/linux" "$OUT/android"
+# files are removed; anything else in $OUT (e.g. a copied installer/ or
+# runtime android/{apklib,data}) is untouched.  This runs after every
+# input/flavor check above, so a refused staging leaves the previous card
+# tree alone.
+rm -rf "$OUT/linux"
+rm -f "$OUT/android/system.img" "$OUT/android/data.img"
+rmdir "$OUT/android" 2>/dev/null || true
 rm -f "$OUT/Cyano3DS.firm" "$OUT/ANDROID-3DS-README.txt"
 
 say "creating $OUT"
 mkdir -p "$OUT/linux"
+: > "$OUT/.mksd-card"
 
 cp "$DIST/zImage"                "$OUT/linux/zImage"
 cp "$DIST/$DTB"                  "$OUT/linux/$DTB"
@@ -182,7 +263,7 @@ cp "$DIST/arm9linuxfw.bin"       "$OUT/linux/arm9linuxfw.bin"
 cp "$DIST/initramfs.cpio.gz"     "$OUT/linux/initramfs.cpio.gz"
 cp "$FIRM"                     "$OUT/Cyano3DS.firm"
 
-if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
+if [ "$NEED_ANDROID" = 1 ]; then
 	say "Android disk images"
 	mkdir -p "$OUT/android"
 	# Images are staged exactly as packaged.  The system image was already
@@ -196,7 +277,7 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 		src="$IMG_DIR/$img.img"
 		if [ -f "$src" ]; then
 			cp "$src" "$OUT/android/$img.img"
-		elif [ "${ALLOW_EMPTY_ANDROID:-0}" = 1 ]; then
+		else
 			# Empty images boot to a blank /system.  Test-only placeholder for
 			# exercising the card layout: it is NOT a verified source-built
 			# image and must never be treated as one (verify-system-img.py
@@ -206,19 +287,6 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 			echo "    WARNING: $src missing, writing a test-only EMPTY $img.img placeholder (ALLOW_EMPTY_ANDROID=1; not a verified source-built image)" >&2
 			truncate -s 192M "$OUT/android/$img.img"
 			mkfs.ext4 -q -L "$img" -F "$OUT/android/$img.img"
-		else
-			echo "mksd.sh: $src is missing: no Android image to put on the card." >&2
-			case "$ANDROID_FLAVOR" in
-				cm6)         PKG_HINT="bash port/scripts/cm6-rootless.sh port build package" ;;
-				cm9)         PKG_HINT="bash port/scripts/cm9-rootless.sh package" ;;
-				gingerbread) PKG_HINT="bash port/scripts/cm7-rootless.sh package" ;;
-				froyo)       PKG_HINT="bash port/scripts/cm6-rootless.sh port build package" ;;
-				*)           PKG_HINT="bash port/scripts/cm7-rootless.sh package" ;;
-			esac
-			echo "         Rebuild from source after apply-cm*-device.sh, then package:" >&2
-			echo "           $PKG_HINT" >&2
-			echo "         (or set ALLOW_EMPTY_ANDROID=1 to stage a test-only empty placeholder)." >&2
-			exit 1
 		fi
 	done
 	ls -lh "$OUT/android" | sed 's/^/  /'
@@ -296,6 +364,7 @@ Safety
   * Keep a slot pointing at your normal boot.firm so you can always get back.
 TXT
 
+rm -f "$OUT/.mksd-card"
 say "done"
 find "$OUT" -type f | sort | while read -r f; do
 	printf '  %-45s %8s bytes\n' "${f#$OUT/}" "$(stat -c%s "$f")"

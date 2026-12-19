@@ -59,7 +59,8 @@ PRODUCT_PROPERTY_OVERRIDES += \
     keyguard.no_require_sim=true \
     dalvik.vm.heapsize=32m \
     dalvik.vm.stack-trace-file=/data/anr/traces.txt \
-    dalvik.vm.dexopt-data-only=1
+    dalvik.vm.dexopt-data-only=1 \
+    dalvik.vm.execution-mode=int:fast
 
 # /default.prop is loaded before build.prop, so these early values must be
 # right from the first process.  Exactly the additions the packaging step
@@ -72,7 +73,8 @@ ADDITIONAL_DEFAULT_PROPERTIES += \
     ro.sf.lcd_density=120 \
     ro.hardware=ctr \
     dalvik.vm.heapsize=32m \
-    dalvik.vm.dexopt-data-only=1
+    dalvik.vm.dexopt-data-only=1 \
+    dalvik.vm.execution-mode=int:fast
 
 PRODUCT_NAME         := ctr
 PRODUCT_DEVICE       := ctr
