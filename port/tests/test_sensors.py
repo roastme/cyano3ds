@@ -55,9 +55,9 @@ for feature in ("android.hardware.sensor.accelerometer.xml",
 
 # The HAL runs in system_server (uid system), but IIO's *_en attributes are
 # root-only; the boot init must open them up.
-mkinit = read(SCRIPTS / "mkinitramfs.sh")
-check("in_*_en" in mkinit and "chmod 0666" in mkinit,
-      "mkinitramfs.sh does not make the IIO enable attributes writable by system_server")
+init = read(INITRAMFS_SRC / "init.sh.in")
+check("in_*_en" in init and "chmod 0666" in init,
+      "init.sh.in does not make the IIO enable attributes writable by system_server")
 
 # --- idempotence of the kernel-tree installer ---
 with tempfile.TemporaryDirectory() as td:

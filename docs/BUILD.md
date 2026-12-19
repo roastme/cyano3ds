@@ -2,7 +2,10 @@
 
 Cyano3DS is assembled from four pieces: the Linux kernel, the ARM9/ARM11
 firmware, the CyanogenMod 7.2 userspace and the initramfs/boot stage. The
-scripts live in `port/scripts/`.
+scripts live in `port/scripts/` (the patch-helper index is
+[`port/scripts/PATCHES.md`](../port/scripts/PATCHES.md); the CM6/CM7
+rootless build drivers share their common proot/fetch helpers from
+`port/scripts/lib/rootless-common.sh`).
 
 **Build order** (the steps below are numbered in this order):
 
@@ -220,56 +223,41 @@ linux-3ds) — both behave the same on the old base.
 New 3DS XL / New 2DS XL) and `nintendo3ds_ctr.dtb` (Old 3DS / Old 3DS XL /
 2DS, used by the CM6 card).
 
-### Timekeeping (CONFIG_CTR_TIME=y)
+### Timekeeping (jiffies by design)
 
-**In short:** stock 5.11 has no usable high-resolution clocksource on this
-hardware, so timers run on the 10 ms tick and two drivers that need
-sub-tick sleeps (audio capture, camera) miss their deadlines. `ctr_time.c`
-fixes this by reading the ARM9 firmware's free-running timer block as the
-clocksource. The rest of this section is the evidence and the details.
+**In short:** no HRES-valid clocksource is registered on this port;
+timekeeping is **jiffies** at `CONFIG_HZ=1000`, and timers that want
+sub-tick sleeps (`ctr_snd.c`'s 1 ms MIC FIFO drain, `ctr_cam.c`'s frame
+poll) expire on the 1 ms tick.  That is deliberate, not an oversight:
 
-The TWD at
-`0x17E00600` is the clockevent, and 5.11 has no TWD clocksource (upstream
-dropped it because one down-counter cannot be both).  The kernel therefore
-ran on **jiffies**, and `boot_cpu_init()`/`timekeeping` printed
+- The TWD at `0x17E00600` is the clockevent, and 5.11 has no TWD
+  clocksource (upstream dropped it because one down-counter cannot be
+  both clockevent and clocksource).
+- The ARM9 timers at `0x10003000` are ARM9-only IO; an ARM11 read of
+  them does not return data.
+- A driver based on the MPCore watchdog timer existed (`ctr_time.c`,
+  the `ctr-mpcore-wdt` clocksource) and was measured to saturate the
+  single ARM11 core with precise 1 ms hrtimers under Android.  It was
+  first parked unregistered, then removed entirely (it probed the counter
+  for 10 ms at every boot and then unmapped it again); the code is
+  recoverable from git history.
+  `apply-kernel-port.sh` §11 removes any leftovers from older applies.
+- At HZ=1000 a tick-mode hrtimer still expires every 1 ms, inside the
+  MIC FIFO's ~3.9 ms window; that is what makes tick expiry usable.
 
-```text
-clocksource: jiffies: mask: 0xffffffff max_cycles: 0xffffffff ...
-sched_clock: 32 bits at 100 Hz, resolution 10000000ns
-```
-
-jiffies does not carry `CLOCK_SOURCE_VALID_FOR_HRES`, so
-`tick_check_oneshot_change()` never let high-resolution timers start: every
-hrtimer ran on the 10 ms tick.  Two drivers depend on sub-tick sleeps —
-`ctr_snd.c`'s 1 ms MIC FIFO drain and `ctr_cam.c`'s frame poll — and miss
-their deadlines on the tick.
-
-`port/kernel/drivers/platform/nintendo3ds/ctr_time.c` (`CONFIG_CTR_TIME=y`,
-installed with the rest of the overlay by `apply-kernel-port.sh` §11)
-registers the ARM9 firmware's own time base as the clocksource:
-`arm9linuxfw` starts the four NDS/3DS timers at `0x10003000` as one 64-bit
-free-running counter at 67.027964 MHz
-(`source/hw/timer.c: timer_reset()` and `timer_get_ticks()`).  The driver
-only reads the block and takes a carry-safe snapshot (timer 0 wraps every
-977 µs); the ARM9 keeps ownership, so its `a9cap` poll interval is untouched.
-If the counters are not advancing the driver unregisters itself and says so:
-
-```text
-3ds-time: ARM9 timers are not running (0x0 -> 0x0); staying on jiffies
-```
-
-which is what 3Beans prints — the emulator does not run `timer_reset()`, so
-there the guest still has tick-only timers.  On hardware:
+Re-enabling a real clocksource needs a global counter readable
+identically on every core (the per-CPU watchdog counter is not one on
+SMP), a rate notifier for SoC clock switches, and a load test showing
+the core copes with 1 ms hrtimers under Android.  Until then:
 
 ```bash
 cat /sys/devices/system/clocksource/clocksource0/current_clocksource
-# ctr-arm9-timer
-awk '/\.resolution:/ {print $2; exit}' /proc/timer_list
-# 1                (ns)
+# jiffies
 ```
 
-`port/userland/tests/selftest.sh` checks both lines (PASS/FAIL in
-`CYANO3DS/selftest.txt`).
+`port/userland/tests/selftest.sh` checks for exactly that (PASS/FAIL in
+`CYANO3DS/selftest.txt`); `ctr-mpcore-wdt` also passes so cards running
+an older kernel are not failed for it.
 
 ## 3. ARM9 firmware and FIRM payload
 
@@ -372,6 +360,12 @@ prints a warning and the screen will time out), starts Android's `init` as a
 child (not PID 1), mounts `/system` from the image, seeds `/data`, installs
 APKs dropped in `CYANO3DS/` on the card, and keeps a log on the SD card. It
 asserts the 8 MiB initramfs size limit that `firm_linux_loader` enforces.
+
+The `/init` script and the other files packed into the initramfs are tracked
+templates under `port/initramfs/` (`init.sh.in`, `bin/`, `etc/`, `init.rc/`);
+`mkinitramfs.sh` only fills placeholders, patches init.rc and packs them.
+Edit those files directly instead of looking for embedded heredocs in the
+script.
 
 Wi-Fi firmware is required: without the four NWM blobs from step 4,
 `mkinitramfs.sh` stops with an error instead of packing a card that cannot

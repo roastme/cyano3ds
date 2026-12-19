@@ -1,0 +1,5 @@
+
+# memguard: zram swap, oom priorities, low-memory killer (port/initramfs/bin/memguard)
+service memguard /bin/memguard
+    user root
+    group root

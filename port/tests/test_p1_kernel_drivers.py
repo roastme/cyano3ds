@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""P1 kernel-drivers segment from the improvement audit.
+
+SDHC: set_ios no longer mdelays under the host spinlock, probe failure
+paths disable the clock they enabled, the driver has a .remove, and
+the SDIO fallback timer only dispatches on a pending CARD_IRQ_STAT.
+Camera: remove() stops the streaming thread, read() checks the
+buffer length before consuming the frame, the blocking wait keeps
+going while FIFO data progresses, sensor restarts are logged, and
+the no-data recovery ladder re-arms after data resumes.  LCD capture:
+kernel_write/fsync failures abort setup instead of publishing
+sector 0.  Sound codec: cdc_r publishes only on success,
+cdc_wait_mask times out as an error, and the init sequence checks
+every step.  Lid: screen off/on log and return regmap failures,
+suspend/resume propagate them.  Extrapad: failed polls release any
+reported ZL/ZR press.  Cpufreq: rollback completes the ack handshake,
+the socinfo mapping cannot leak, the clk IRQ only claims handled
+interrupts and is freed on exit.  ctr_time (dead clocksource probe)
+is removed, with the apply script cleaning up older trees.
+"""
+import pathlib
+import subprocess
+import tempfile
+
+from t3ds import *
+
+DRV = PORT / "kernel" / "drivers" / "platform" / "nintendo3ds"
+
+
+def drv(name):
+    return read(DRV / name)
+
+
+def body(text, start_marker, end_marker):
+    """Text between two markers (for ordering checks), '' if absent."""
+    a = text.find(start_marker)
+    if a < 0:
+        return ""
+    b = text.find(end_marker, a)
+    return text[a:b if b >= 0 else len(text)]
+
+
+# --- ctr_sdhc ---------------------------------------------------------------
+sdhc = drv("ctr_sdhc.c")
+delay = body(sdhc, "ctr_sdhc_ios_delay", "static void __ctr_sdhc_set_ios")
+setios = body(sdhc, "__ctr_sdhc_set_ios", "ctr_sdhc_finish_request")
+check("mdelay(ms)" in delay and "msleep(ms)" in delay and
+      "if (atomic)" in delay,
+      "ctr_sdhc_ios_delay has no atomic-safe busy-wait / sleep split")
+check(not any(ln.strip().startswith(("mdelay(", "msleep("))
+              for ln in setios.splitlines()),
+      "ctr_sdhc set_ios still delays directly instead of via the helper")
+check("ctr_sdhc_ios_delay(20, atomic)" in setios and
+      "ctr_sdhc_ios_delay(5, atomic)" in setios,
+      "ctr_sdhc set_ios power/clock waits do not use the atomic-aware delay")
+for caller, end in (("ctr_sdhc_timeout", "ctr_sdhc_data_end_irq"),
+                    ("ctr_sdhc_irq", "ctr_sdhc_sdio_irq")):
+    call = body(sdhc, caller, end)
+    check("__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios, true)" in call,
+          f"{caller} calls sleepable set_ios in atomic context")
+wrapper = body(sdhc, "static void ctr_sdhc_set_ios", "ctr_sdhc_get_ro")
+check("spin_lock" not in wrapper,
+      "ctr_sdhc_set_ios wrapper still takes the spinlock (over msleeps)")
+check("__ctr_sdhc_set_ios(mmc, ios, false)" in wrapper,
+      "ctr_sdhc_set_ios wrapper does not use the sleepable path")
+resume = body(sdhc, "ctr_sdhc_pm_resume", "ctr_sdhc_probe")
+check("__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios, false)" in resume,
+      "ctr_sdhc_pm_resume does not use the sleepable path")
+
+poll = body(sdhc, "ctr_sdhc_sdio_poll", "ctr_sdhc_start_cmd")
+check("SDHC_CARD_IRQ_STAT) & SDHC_SDIO_STAT_IOIRQ" in poll and
+      "mmc_signal_sdio_irq" in poll.split("SDHC_SDIO_STAT_IOIRQ")[-1],
+      "SDIO fallback timer signals without checking CARD_IRQ_STAT")
+
+check(".remove = ctr_sdhc_remove" in sdhc, "ctr_sdhc has no .remove")
+rem = body(sdhc, "ctr_sdhc_remove", "ctr_sdhc_pm_ops") if "ctr_sdhc_pm_ops" in sdhc else body(sdhc, "ctr_sdhc_remove", "static const struct of_device_id")
+check("mmc_remove_host" in rem and "del_timer_sync" in rem and
+      "clk_disable_unprepare" in rem and "mmc_free_host" in rem and
+      "device_remove_file" in rem,
+      "ctr_sdhc_remove does not tear down host/timers/clock/file")
+check(sdhc.count("clk_disable_unprepare(sdclk)") >= 2,
+      "ctr_sdhc probe failure paths do not all disable sdclk")
+
+# --- ctr_cam ----------------------------------------------------------------
+cam = drv("ctr_cam.c")
+readfn = body(cam, "ctr_cam_read(struct file", "ctr_cam_ioctl")
+len_at = readfn.find("if (len < cam->ready_len)")
+swap_at = readfn.find("swap(cam->ready, cam->user)")
+check(0 <= len_at < swap_at,
+      "ctr_cam_read still consumes the frame before the length check")
+check("last_data_ns) == progress" in readfn or "== progress" in readfn,
+      "ctr_cam_read blocking wait has no progress check between chunks")
+
+camrem = body(cam, "ctr_cam_remove", "ctr_cam_of_match")
+stop_at = camrem.find("ctr_cam_stream_stop(cam)")
+dereg_at = camrem.find("misc_deregister")
+check(0 <= stop_at < dereg_at and "mutex_lock(&cam->lock)" in camrem[:stop_at + 30],
+      "ctr_cam_remove does not stop the streaming thread under cam->lock")
+
+check(cam.count("sensor restart") >= 2 and "failed: %d" in cam,
+      "ctr_cam sensor-restart failures are not logged")
+check("!seen_data && now > next_recovery" not in cam,
+      "ctr_cam recovery ladder is still gated on !seen_data")
+check("recovery = 0;" in cam and "next_recovery = cam->last_data_ns + CAM_NODATA_NS" in cam,
+      "ctr_cam recovery ladder does not re-arm when data resumes")
+
+# --- ctr_lcd_fb -------------------------------------------------------------
+lcd = drv("ctr_lcd_fb.c")
+setup = body(lcd, "ctr_cap_setup_file", "ctr_cap_ring")
+check("written != ARM9CAP_SIZE" in setup,
+      "ctr_cap_setup_file still ignores kernel_write results")
+check("if (vfs_fsync(f, 0))" in setup,
+      "ctr_cap_setup_file still ignores the fsync result")
+check("no complete capture slot" in setup and
+      setup.find("no complete capture slot") < setup.find("ctr_cap_page->magic"),
+      "ctr_cap_setup_file can still publish a capture sector without a mapped slot")
+
+# --- ctr_snd ----------------------------------------------------------------
+snd = drv("ctr_snd.c")
+check("return -ETIMEDOUT;" in body(snd, "cdc_wait_mask", "ctr_set_i2s_freq"),
+      "cdc_wait_mask still returns success on timeout")
+cr = body(snd, "static int cdc_r", "cdc_mask")
+check("if (!err)" in cr and "*val = tmp" in cr.split("if (!err)")[-1],
+      "cdc_r still copies the value out on a failed read")
+initfn = body(snd, "ctr_snd_codec_init", "EXPORT_SYMBOL_GPL")
+bare = [ln.strip() for ln in initfn.splitlines()
+        if ln.strip().startswith(("cdc_w(map", "cdc_mask(map", "ctr_set_i2s_freq(map"))]
+check(not bare, f"codec init still ignores step results: {bare[:3]}")
+check("CDC_STEP(cdc_wait_mask" in initfn,
+      "codec init does not check the DAC-up wait")
+
+# --- ctr_lid ----------------------------------------------------------------
+lid = drv("ctr_lid.c")
+check("static int ctr_lid_screen_off" in lid and
+      "static int ctr_lid_screen_on" in lid,
+      "ctr_lid screen off/on still return void")
+check("return first_err;" in lid, "ctr_lid helpers do not return the first error")
+susp = body(lid, "ctr_lid_suspend", "ctr_lid_resume")
+check("return ctr_lid_screen_off" in susp,
+      "ctr_lid_suspend still always returns 0")
+res = body(lid, "ctr_lid_resume", "#endif")
+check("return ret;" in res, "ctr_lid_resume still always returns 0")
+check(lid.count("dev_warn(lid->dev") >= 4,
+      "ctr_lid regmap failures are not all logged")
+
+# --- ctr_extrapad -----------------------------------------------------------
+pad = drv("ctr_extrapad.c")
+check(pad.count("ctr_extrapad_clear_pressed(ep,") >= 3,
+      "ctr_extrapad does not release stuck keys on all-ones/read failure/remove")
+
+# --- ctr_cpufreq ------------------------------------------------------------
+cpu = drv("ctr_cpufreq.c")
+rb = body(cpu, "The switch did not complete", "write the ack bit back to clear it")
+check(rb.count("ctr_cpuclk_wait_ack(c)") >= 1 and "rollback also timed out" in cpu,
+      "cpufreq rollback does not complete the ack handshake")
+check("if (socinfo)" in body(cpu, "err:", "CLK_OF_DECLARE"),
+      "cpufreq err path can still leak the socinfo mapping")
+check("return IRQ_NONE;" in body(cpu, "ctr_clk_irq", "ctr_cpufreq_init"),
+      "cpufreq clk IRQ handler still returns IRQ_HANDLED unconditionally")
+check("free_irq(ctr_clk_change_irq" in cpu,
+      "cpufreq clk-change IRQ is never freed")
+
+# --- ctr_time removal -------------------------------------------------------
+check(not (DRV / "ctr_time.c").exists(), "ctr_time.c still exists")
+apply = read(SCRIPTS / "apply-kernel-port.sh")
+check('install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_time.c"' not in apply,
+      "apply-kernel-port.sh still installs ctr_time.c")
+defconfig = read(PORT / "kernel" / "configs" / "nintendo3ds_android_defconfig")
+check("CTR_TIME" not in defconfig.split("# N3DS_HZ1000")[0].splitlines()[-1] or
+      "CONFIG_CTR_TIME" not in defconfig,
+      "defconfig still enables CTR_TIME")
+selftest = read(USERLAND / "tests" / "selftest.sh")
+check("clocksource NOT registered" not in selftest and
+      'pass "clocksource jiffies (by design' in selftest,
+      "selftest still requires the removed ctr_time log line")
+
+# Behavioural: the apply script's ctr_time cleanup snippet, run against
+# a fake tree that still has the old entries, must remove all three.
+sec = apply[apply.find("11/12"):apply.find("12/12")]
+py = sec[sec.find("<<'PY'") + len("<<'PY'"):sec.find("\nPY")]
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td) / "drivers" / "platform" / "nintendo3ds"
+    root.mkdir(parents=True)
+    (root / "Kconfig").write_text(
+        'config CTR_FOO\n\tbool "x"\n\nconfig CTR_TIME\n\ttristate "t"\n'
+        '\tdefault y\n\thelp\n\t  body text\n\nendif\n')
+    (root / "Makefile").write_text(
+        "obj-$(CONFIG_CTR_TIME)\t+= ctr_time.o\nobj-y += ctr_cam.o\n")
+    (root / "ctr_time.c").write_text("// dead\n")
+    r = subprocess.run(["python3", "-", str(pathlib.Path(td))],
+                       input=py, capture_output=True, text=True)
+    check(r.returncode == 0, f"ctr_time cleanup snippet failed: {r.stderr[:300]}")
+    check("CTR_TIME" not in (root / "Kconfig").read_text() and
+          "CTR_FOO" in (root / "Kconfig").read_text() and
+          (root / "Kconfig").read_text().rstrip().endswith("endif"),
+          "ctr_time cleanup did not remove only the CTR_TIME block")
+    check("ctr_time" not in (root / "Makefile").read_text(),
+          "ctr_time cleanup did not remove the Makefile entry")
+    check(not (root / "ctr_time.c").exists(),
+          "ctr_time cleanup did not remove the installed file")
+
+done()

@@ -32,11 +32,12 @@ jobs:
 
       - name: Shell syntax
         run: |
-          bash -n port/scripts/*.sh
-          sh -n port/installer/init.sh port/tests/run-tests.sh
+          bash -n port/scripts/*.sh port/scripts/lib/*.sh
+          sh -n port/installer/init.sh port/tests/run-tests.sh \
+            port/initramfs/init.sh.in port/initramfs/bin/*
 
       - name: Python syntax
-        run: python3 -m py_compile port/scripts/*.py port/tests/*.py
+        run: python3 -m py_compile port/scripts/*.py port/initramfs/*.py port/tests/*.py
 
       - name: Host tests
         run: bash port/tests/run-tests.sh

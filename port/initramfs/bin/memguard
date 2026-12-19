@@ -1,0 +1,296 @@
+#!/bin/sh
+# memguard - zram swap, oom priorities and a userspace low-memory killer.
+# Runs as a root init.rc service, so PATH does not include /bin yet.
+export PATH=/bin:/sbin:$PATH
+LOG=/mnt/sd/CYANO3DS/memguard.log
+[ -d /mnt/sd/CYANO3DS ] || LOG=/dev/null
+
+L() {
+	echo "$(date +%T) $*" >> "$LOG"
+}
+
+# thresholds, kB of MemAvailable.  A game (foreground process with a huge
+# address space) gets much earlier kills: the 128 MB device cannot afford to
+# keep cached apps while it loads textures.  When the swap is nearly full no
+# more can be compressed away, so everything is raised too.
+T1=10240     # kill hidden/empty apps (adj >= 7)
+T2=6144      # also the home app and services (adj >= 4)
+T3=4096      # also secondary services (adj >= 2); never the IME, phone, system
+HEAVY_PAGES=30000   # foreground VmSize (4 kB pages) that counts as a game
+COOLDOWN=2   # seconds between kills
+
+# ---- zram swap ----------------------------------------------------------
+if [ -d /sys/block/zram0 ]; then
+	if [ ! -b /dev/zram0 ]; then
+		MM=$(cat /sys/block/zram0/dev)
+		mknod /dev/zram0 b "${MM%:*}" "${MM#*:}"
+	fi
+	echo lz4 > /sys/block/zram0/comp_algorithm 2>/dev/null
+	echo 64M > /sys/block/zram0/disksize
+	if mkswap /dev/zram0 > /dev/null 2>&1 && swapon -p 100 /dev/zram0 2>/dev/null; then
+		L "zram swap on: $(cat /sys/block/zram0/comp_algorithm)"
+	else
+		L "zram swap FAILED"
+	fi
+	echo 100 > /proc/sys/vm/swappiness 2>/dev/null
+	echo 2048 > /proc/sys/vm/min_free_kbytes 2>/dev/null
+	echo 0 > /proc/sys/vm/page-cluster 2>/dev/null
+	# autogroup would give every init service (logdump mirror, flusher shells,
+	# memguard) as much CPU as the whole zygote session; nice/cpuctl only count
+	# inside a group.  (Also compiled out of the kernel; this covers older ones.)
+	echo 0 > /proc/sys/kernel/sched_autogroup_enabled 2>/dev/null
+else
+	L "no /sys/block/zram0: kernel without CONFIG_ZRAM"
+fi
+
+# ---- oom priority FIFO ---------------------------------------------------
+rm -f /dev/oomadj
+mkfifo /dev/oomadj
+chown 1000:1000 /dev/oomadj
+chmod 0620 /dev/oomadj
+exec 3<>/dev/oomadj
+
+APPLIED=0
+
+# apply_adj PID ADJ: legacy oom_adj (-17..15) -> oom_score_adj.
+# The FIFO is written by system_server (uid 1000), but validate strictly
+# anyway: PID must be all digits, ADJ an optional single leading '-' followed
+# by digits, in range.  The old "no characters except digits and '-'
+# anywhere" check let "1-2", "--5" and friends through to shell arithmetic.
+apply_adj() {
+	case "$1" in
+		''|*[!0-9]*) return ;;
+	esac
+	case "$2" in
+		-*)
+			rest=${2#-}
+			case "$rest" in
+				''|*[!0-9]*) return ;;
+			esac
+			;;
+		[0-9]*)
+			case "$2" in
+				*[!0-9]*) return ;;
+			esac
+			;;
+		*) return ;;
+	esac
+	# Normalise leading zeros ("008" would be an octal error in $((..))).
+	neg=""
+	adjn=$2
+	case "$adjn" in
+		-*) neg=-; adjn=${adjn#-} ;;
+	esac
+	while [ "${#adjn}" -gt 1 ]; do
+		case "$adjn" in
+			0*) adjn=${adjn#0} ;;
+			*) break ;;
+		esac
+	done
+	adjn="$neg$adjn"
+	case "$neg$adjn" in
+		-0) adjn=0 ;;
+	esac
+	if [ "$adjn" -gt 15 ] || [ "$adjn" -lt -17 ]; then
+		return
+	fi
+	[ -d "/proc/$1" ] || return
+	if [ "$adjn" -le -17 ]; then
+		S=-1000
+	else
+		S=$((adjn * 1000 / 17))
+	fi
+	echo "$S" > "/proc/$1/oom_score_adj" 2>/dev/null
+	APPLIED=$((APPLIED + 1))
+	[ "$adjn" -eq 0 ] && FGPID=$1
+}
+
+# proc_starttime PID: field 22 of /proc/<pid>/stat (starttime, clock ticks
+# since boot), i.e. field 20 of the part after ") ".  Two processes that
+# reuse one PID have different starttimes, which is what makes the LMK's
+# saved PID safe to kill.
+proc_starttime() {
+	awk '{ i = index($0, ") "); print substr($0, i + 2) }' "/proc/$1/stat" 2>/dev/null | \
+		cut -d' ' -f20
+}
+
+# protect: processes Android cannot live without
+protect() {
+	for N in system_server zygote servicemanager mediaserver; do
+		case $N in
+			system_server) V=-900 ;;
+			*) V=-600 ;;
+		esac
+		for P in $(pidof $N 2>/dev/null); do
+			echo "$V" > "/proc/$P/oom_score_adj" 2>/dev/null
+		done
+	done
+}
+
+AVAIL=0
+SWAPFREE=0
+read_mem() {
+	while read -r K V U; do
+		case $K in
+			MemAvailable:) AVAIL=$V ;;
+			SwapFree:) SWAPFREE=$V; break ;;	# line 16 of ~50: stop reading
+		esac
+	done < /proc/meminfo
+}
+
+# kill_one MINSCORE: kill the process with the highest oom_score_adj (>= MIN),
+# the largest resident set among equals.
+kill_one() {
+	BESTP=
+	BESTSTART=
+	BESTS=$1
+	BESTR=0
+	for D in /proc/[0-9]*; do
+		P=${D#/proc/}
+		read -r S < "$D/oom_score_adj" 2>/dev/null || continue
+		[ "$S" -ge "$1" ] 2>/dev/null || continue
+		read -r SZ RSS REST < "$D/statm" 2>/dev/null || continue
+		# RSS 0: already past exit_mm (killed, waiting to be reaped).  A kill
+		# frees nothing and the next pass picks the same pid again, so the
+		# live victims wait.  The CM6 log showed this as the same pid killed
+		# 2-3 times in a row with rss=0kB while MemAvailable sat near 10 MB.
+		[ "${RSS:-0}" -gt 0 ] || continue
+		if [ "$S" -gt "$BESTS" ] || { [ "$S" -eq "$BESTS" ] && [ "${RSS:-0}" -gt "$BESTR" ]; }; then
+			BESTP=$P
+			BESTS=$S
+			BESTR=${RSS:-0}
+			BESTSTART=$(proc_starttime "$P")
+		fi
+	done
+	if [ -n "$BESTP" ]; then
+		# Revalidate before SIGKILL: the scan above takes a moment, and in a
+		# fork storm the victim can exit and its PID be reused meanwhile.
+		# Only kill if the process now at BESTP is the one we picked (same
+		# starttime); a changed starttime means a different process.
+		NOWSTART=$(proc_starttime "$BESTP")
+		if [ -z "$NOWSTART" ] || [ -z "$BESTSTART" ] || [ "$NOWSTART" != "$BESTSTART" ]; then
+			L "LMK: pid $BESTP changed (start=$BESTSTART now=$NOWSTART), not killing"
+			return 1
+		fi
+		read -r LINE < "/proc/$BESTP/stat" 2>/dev/null
+		NAME=${LINE#*(}
+		NAME=${NAME%)*}
+		kill -9 "$BESTP" 2>/dev/null
+		L "LMK: killed $BESTP $NAME adj_score=$BESTS rss=$((BESTR * 4))kB avail=${AVAIL}kB swapfree=${SWAPFREE}kB"
+		return 0
+	fi
+	return 1
+}
+
+# find_fg: the foreground app is the biggest process at oom_score_adj 0.  The
+# FIFO only reports changes, so a short-lived foreground process (a widget
+# broadcast) would otherwise leave FGPID pointing at a dead pid.
+find_fg() {
+	FGPID=
+	BIG=0
+	for D in /proc/[0-9]*; do
+		read -r S < "$D/oom_score_adj" 2>/dev/null || continue
+		[ "$S" = 0 ] || continue
+		read -r SZ REST < "$D/statm" 2>/dev/null || continue
+		if [ "${SZ:-0}" -gt "$BIG" ]; then
+			BIG=$SZ
+			FGPID=${D#/proc/}
+		fi
+	done
+}
+
+FGPID=
+HEAVY=0
+LASTKILL=0
+LASTLOG=0
+LASTPROT=0
+N=0
+# seconds between memory checks: 1 when memory is tight (a game loading), 3
+# when there is plenty of room - each check reads /proc/meminfo and costs CPU
+POLL=1
+while true; do
+	if read -t $POLL -r PID ADJ <&3; then
+		apply_adj "$PID" "$ADJ"
+		N=$((N + 1))
+		# a burst of updates (app start): still look at memory now and then
+		[ "$N" -lt 20 ] && continue
+	fi
+	N=0
+	read -r UP REST < /proc/uptime
+	NOW=${UP%.*}
+	if [ $((NOW - LASTPROT)) -ge 10 ]; then
+		protect
+		find_fg
+		LASTPROT=$NOW
+	fi
+	read_mem
+	A1=$T1; A2=$T2; A3=$T3
+	if [ -n "$FGPID" ]; then
+		read -r SZ REST < "/proc/$FGPID/statm" 2>/dev/null || SZ=0
+		if [ "${SZ:-0}" -gt "$HEAVY_PAGES" ]; then
+			A1=$((T1 + 14336)); A2=$((T2 + 10240)); A3=$((T3 + 6144))
+			HEAVY=1
+		else
+			HEAVY=0
+		fi
+	fi
+	if [ "$SWAPFREE" -lt 8192 ]; then
+		A1=$((A1 + 6144)); A2=$((A2 + 4096)); A3=$((A3 + 3072))
+	fi
+	if [ $((NOW - LASTKILL)) -ge "$COOLDOWN" ]; then
+		MIN=
+		if [ "$AVAIL" -lt "$A3" ]; then MIN=117
+		elif [ "$AVAIL" -lt "$A2" ]; then MIN=235
+		elif [ "$AVAIL" -lt "$A1" ]; then MIN=411
+		fi
+		[ -n "$MIN" ] && kill_one "$MIN" && LASTKILL=$NOW
+	fi
+	if [ "$AVAIL" -gt $((A1 + 8192)) ]; then POLL=3; else POLL=1; fi
+	if [ $((NOW - LASTLOG)) -ge 120 ]; then
+		L "stat: up=${NOW}s avail=${AVAIL}kB swapfree=${SWAPFREE}kB adj-updates=$APPLIED fg=${FGPID:-0} fgpages=${SZ:-0} heavy=${HEAVY:-0} zram=$(cat /sys/block/zram0/mm_stat 2>/dev/null)"
+		LASTLOG=$NOW
+		# resident (shared with zygote included) and private size of the biggest
+		# processes, to see what really costs RAM.  Reading every process's smaps
+		# is slow on the ARM11 (seconds of CPU, seen as a periodic hitch), so
+		# only every 5th sample (10 min) or when CYANO3DS/memguard-top exists.
+		TOPN=$(( ${TOPN:-4} + 1 ))
+		TOP=
+		for D in /proc/[0-9]*; do
+			[ $((TOPN % 5)) = 0 ] || [ -e /mnt/sd/CYANO3DS/memguard-top ] || break
+			read -r SZ RSS REST < "$D/statm" 2>/dev/null || continue
+			[ "${RSS:-0}" -gt 150 ] || continue
+			read -r LINE < "$D/stat" 2>/dev/null || continue
+			NAME=${LINE#*(}
+			NAME=${NAME%)*}
+			PRIV=$(awk '/^Private_/{s+=$2} END{print s+0}' "$D/smaps" 2>/dev/null)
+			# app_process children share the name until renamed: show the
+			# command line and parent so an odd one can be identified
+			CMD=$(tr '\0' ' ' < "$D/cmdline" 2>/dev/null | cut -c1-70)
+			set -- $LINE
+			TOP="$TOP$((RSS * 4)) $NAME private=${PRIV}kB ppid=${4} cmd=[${CMD}]
+"
+		done
+		if [ -n "$TOP" ]; then
+			read -r TUP REST < /proc/uptime
+			L "top (scan took from uptime ${UP}s to ${TUP}s): $(printf '%s' "$TOP" | sort -rn | head -10 | tr '\n' ',')"
+		fi
+		# CPU: share of the interval the CPU was busy, and the processes that
+		# used it (utime+stime ticks, 100/s), so idle CPU hogs show up
+		read -r _ CU CN CS CI CW CQ CF REST < /proc/stat
+		CB=$((CU + CN + CS + CQ + CF))
+		CT=$((CB + CI + CW))
+		cat /proc/[0-9]*/stat 2>/dev/null | awk '
+			match($0, /\) [A-Z] /) {
+				n = split(substr($0, RSTART + 4), f, " ")
+				print substr($0, 1, index($0, " ") - 1), f[11] + f[12], substr($0, index($0, "(") + 1, RSTART - index($0, "(") - 1)
+			}' > /dev/memguard.cpu.cur
+		if [ -s /dev/memguard.cpu.prev ]; then
+			CPUTOP=$(awk 'NR == FNR { p[$1] = $2; next } { d = $2 - p[$1]; if (d > 0) print d, $3 "(" $1 ")" }' \
+				/dev/memguard.cpu.prev /dev/memguard.cpu.cur | sort -rn | head -8 | tr '\n' ',')
+			L "cpu: busy=$(( (CB - ${PCB:-0}) * 100 / (CT - ${PCT:-0} + 1) ))% user=$((CU - ${PCU:-0})) sys=$((CS - ${PCS:-0})) iowait=$((CW - ${PCW:-0})) idle=$((CI - ${PCI:-0})) irq=$((CQ + CF - ${PCQ:-0})) ticks top: $CPUTOP"
+		fi
+		mv /dev/memguard.cpu.cur /dev/memguard.cpu.prev
+		L "jit: dalvik-jit-code-cache mapped in $(grep -l dalvik-jit-code-cache /proc/[0-9]*/maps 2>/dev/null | wc -l) of $(ls -d /proc/[0-9]* | wc -l) processes"
+		PCB=$CB; PCT=$CT; PCU=$CU; PCS=$CS; PCW=$CW; PCI=$CI; PCQ=$((CQ + CF))
+	fi
+done

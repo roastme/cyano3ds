@@ -1,0 +1,2747 @@
+#!/bin/sh
+# @@ANDROID_NAME@@ on Nintendo 3DS - bring-up init (PID 1)
+#
+# The 3DS has no serial port, so this script:
+#   1. mounts the SD card and logs everything to it (when writable),
+#   2. prepares /system, /data and /dev and starts Android's init as a child,
+#   3. prints its log on the TOP screen - PID 1's stdout is the fbcon console
+#      there (diagnostic boots additionally page it onto the BOTTOM screen
+#      with fbsay) - and, if Android cannot start, leaves a shell there.
+
+PATH=/bin:/sbin
+export PATH
+
+# The initramfs root is unpacked with the build host's mktemp mode (0700).
+# Non-root processes (zygote runs as AID_NOBODY) cannot search such a root and
+# get EACCES on every absolute path, so make it searchable first thing.
+chmod 0755 / 2>/dev/null
+
+LOGDIR=/mnt/sd/CYANO3DS
+LOGF=""
+SDDEV=""
+FBTXT=/tmp/boot.txt
+: > "$FBTXT"
+
+# MINDIAG=1: bring-up experiment.  Keep only the cheap always-on loggers
+# (kmsgdump -> kmsg.log, logdump -> android-log.txt, heartbeat, hbfb) and the
+# kernel-side ctr-diag sink.  The aggressive userspace probes (lateprobe loop
+# + flusher, appwatch, and the /dev-mode loop) are heavy process forkers that
+# add a burst of load exactly where the framework starts; the last-state log
+# showed their little tools (awk/sed/cat/dmesg) running right up to the freeze.
+# This boot tests whether they are part of what stops the machine.  Default to
+# the full probes for diagnostics; set MINDIAG=1 in the environment to force
+# the light set for a minimal-load boot.  (Note: it must be *empty* by default -
+# the enable checks are [ -z "$MINDIAG" ], so a literal "0" would falsely
+# select the light set.)
+# The build host's environment is not inherited by the booted initramfs.  The
+# build-time MINIMAL_DIAGNOSTICS=1 option leaves a marker for this runtime check.
+MINDIAG="${MINDIAG:-}"
+[ -f /etc/3ds-minimal-diagnostics ] && MINDIAG=1
+
+# DIAG: the full bring-up diagnostics.  They are OFF by default: tsdump flushes
+# every touch event to the FAT card, tsmark repaints the top screen on every
+# event, appwatch/lateprobe fork constantly and the firstframe probe SIGQUITs
+# every app thread.  On one 804 MHz core that makes the UI visibly laggy.
+# Enable per boot by dropping a file named "diag" into CYANO3DS/ on the SD card
+# (or ship /etc/3ds-diag in a diagnostic initramfs build).
+# kmsgdump/logdump/the flusher stay on regardless.
+DIAG=""
+[ -f /etc/3ds-diag ] && DIAG=1
+
+say() {
+	echo "$*"
+	[ -n "$LOGF" ] && echo "$*" >> "$LOGF"
+	echo "$*" >> "$FBTXT"
+	return 0
+}
+
+dump() {
+	if [ -n "$LOGF" ]; then
+		sh -c "$1" 2>&1 | tee -a "$LOGF" "$FBTXT"
+	else
+		sh -c "$1" 2>&1 | tee -a "$FBTXT"
+	fi
+	return 0
+}
+
+# Card numeric flags (screen-timeout, animation-scale) are user-supplied text
+# that ends up interpolated into SQL below.  Validate the whole value -
+# canonical digits (or one dot for the scale) and an explicit range - instead
+# of charset-stripping with tr, which let "--", "1.2.3" and absurd integers
+# through.  Whitespace anywhere in the tiny file is removed first; anything
+# else left over fails the case patterns.  awk does the range check so no
+# shell integer parsing (octal surprises, overflow) is involved.
+valid_screen_timeout() {
+	case "$1" in
+		-1) return 0 ;;
+		''|*[!0-9]*) return 1 ;;
+	esac
+	awk -v v="$1" 'BEGIN { exit !(v >= 1 && v <= 2147483647) }'
+}
+
+valid_anim_scale() {
+	case "$1" in
+		''|*[!0-9.]*|*.*.*|.*|*.) return 1 ;;
+	esac
+	awk -v v="$1" 'BEGIN { exit !(v >= 0 && v <= 10) }'
+}
+
+card_num_flag() {
+	head -c 64 "$1" 2>/dev/null | tr -d ' \t\r\n'
+}
+
+mount -t proc none /proc 2>/dev/null
+mount -t sysfs none /sys 2>/dev/null
+
+# Android's /system/bin/* are old non-PIE ARM executables linked at 0x8000,
+# i.e. below this kernel's CONFIG_DEFAULT_MMAP_MIN_ADDR (64 KiB).  mmap() of
+# an address below mmap_min_addr needs CAP_SYS_RAWIO, so root can load them
+# but *every non-root process* fails to map its own first page and dies with
+# SIGSEGV right after exec.  Zygote-forked apps never exec, so only
+#   * the terminal's /system/bin/sh child      -> "Subprocess exited: 0",
+#   * `su -c ...` spawned from an app          -> Superuser never asks,
+#   * file managers that run sh/su             -> crash on open,
+# were hit.  Android's own kernels use 4096 here for exactly this reason;
+# keep the runtime value at the Android default until the defconfig default
+# (CONFIG_DEFAULT_MMAP_MIN_ADDR) is rebuilt.
+echo 4096 > /proc/sys/vm/mmap_min_addr 2>/dev/null
+
+# The top screen *is* the log for a normal boot: this script's whole stdout
+# is the fbcon console there, and the default printk level lets warnings and
+# errors through as well.  The console is silenced later, right before
+# Android's init starts - see "console off" in the Android handover below.
+# (The liveness square and the hbfb bar draw straight into the framebuffer
+# and are unaffected in either case; KERN_EMERG, level 0, always prints, so a
+# panic/oops remains visible on the top screen even after the mute.)
+mount -t devtmpfs none /dev 2>/dev/null
+# The kernel registers the Android misc devices on devtmpfs with mode 0600.
+# Android later uses a private tmpfs /dev (below), but make the devtmpfs nodes
+# world-accessible too: EACCES opening /dev/ashmem was killing zygote's GC, and
+# root-only success would otherwise hide a node that non-root resolves.
+chmod 0666 /dev/ashmem /dev/binder 2>/dev/null
+chmod 0666 /dev/log_main /dev/log_events /dev/log_radio 2>/dev/null
+chmod 0666 /dev/urandom /dev/random /dev/tty0 /dev/fb0 /dev/fb1 2>/dev/null
+[ -e /dev/console ] || mknod /dev/console c 5 1
+[ -e /dev/tty0 ]    || mknod /dev/tty0    c 4 0
+[ -e /dev/fb0 ]     || mknod /dev/fb0     c 29 0
+[ -e /dev/fb1 ]     || mknod /dev/fb1     c 29 1
+
+# --------------------------------------------------------------------------
+# SD card (also how Linux will see /system and /data).  Device naming depends
+# on how the PXI virtio bridge enumerates, so try everything: partitions
+# before whole disks, vfat then auto.
+# --------------------------------------------------------------------------
+mkdir -p /mnt/sd
+# Private tmpfs for the late diagnostics.  Android's init.rc does
+# "mount rootfs rootfs / ro remount", so /tmp is read-only once Android's
+# init runs; a separate tmpfs mount is unaffected by that remount.  Bound it:
+# the default tmpfs limit is half of RAM (~64 MiB here), and unbounded log
+# spam must not eat the memory Android needs.
+mkdir -p /mnt/probe
+mount -t tmpfs -o size=16m none /mnt/probe 2>/dev/null
+PARTDEVS=""
+WHOLEDEVS=""
+for d in /dev/vd[a-z]* /dev/mmcblk* /dev/sd[a-z]*; do
+	[ -b "$d" ] || continue
+	case "$d" in
+		*p[0-9]|*[0-9]) PARTDEVS="$PARTDEVS $d" ;;
+		*)             WHOLEDEVS="$WHOLEDEVS $d" ;;
+	esac
+done
+for d in $PARTDEVS $WHOLEDEVS; do
+	[ -b "$d" ] || continue
+	for fs in vfat auto; do
+		# vfat gets vold's ownership (system:sdcard_rw): Android sees the
+		# same mount at /mnt/sdcard (bound below, before Android's init
+		# starts), and apps holding WRITE_EXTERNAL_STORAGE (group sdcard_rw)
+		# must be able to write it.  Root is unaffected.
+		o=""
+		# Owner system (uid 1000), group sdcard_rw, others read-only.  Not
+		# vold's fmask=0702: that takes every right from the *owner*, and the
+		# owner is system_server's uid, so it could not read the card APKs
+		# bound into /system/app ("zipro: Unable to open zip
+		# '/system/app/<name>.apk': Permission denied").
+		[ "$fs" = vfat ] && o="-o uid=1000,gid=1015,fmask=0002,dmask=0002"
+		if mount -t "$fs" $o "$d" /mnt/sd 2>/dev/null; then
+			SDDEV="$d"
+			break 2
+		fi
+	done
+done
+
+# Android apps (emulators, file managers, ...) look for external storage at
+# /sdcard; point it at the FAT card so their file browsers can see ROMs, BIOS
+# files and the APKs that live in CYANO3DS/.
+ln -sfn /mnt/sd /sdcard 2>/dev/null
+
+# Full diagnostics are opt-in through a file on the card (see DIAG above).
+# Read it as soon as the card is mounted: the heartbeat and hbfb below are
+# gated on DIAG and used to be started before the card flag was ever read,
+# so CYANO3DS/diag alone never enabled them.
+[ -e "$LOGDIR/diag" ] && DIAG=1
+
+# Optional ext4 partition created by the SD installer (installer/).  The FAT
+# partition stays first and keeps the 3DS-visible files; the ext4 partition is
+# Android's persistent /data and the installed /system tree.  A card without
+# it is refused below (0.3.0 needs ext4) unless CYANO3DS/allow-fat-boot exists.
+EXT4=0
+EXT4DEV=""
+mkdir -p /mnt/ext4 2>/dev/null
+for d in $PARTDEVS; do
+	[ "$d" = "$SDDEV" ] && continue
+	[ -b "$d" ] || continue
+	if mount -t ext4 -o noatime,nodiratime "$d" /mnt/ext4 2>/dev/null; then
+		if [ -x /mnt/ext4/system/bin/app_process ] && [ -d /mnt/ext4/data ]; then
+			EXT4=1
+			EXT4DEV="$d"
+			break
+		fi
+		umount /mnt/ext4 2>/dev/null
+	fi
+done
+
+say ""
+say "========================================================="
+say " @@ANDROID_NAME@@ on Nintendo 3DS - bring-up initramfs"
+say "========================================================="
+say "candidate block devices:$PARTDEVS$WHOLEDEVS"
+say "SD device: ${SDDEV:-none}"
+say "ext4 partition: $( [ "$EXT4" = 1 ] && echo "$EXT4DEV -> /mnt/ext4" || echo 'none (FAT-only boot)')"
+
+# --------------------------------------------------------------------------
+# 0.3.0 needs the ext4 partition the SD-card installer creates.  Without it
+# /system stays a loop image on FAT and /data is RAM with a tar snapshot, and
+# losing the last minute on a power cut was the biggest everyday complaint;
+# Android also spends the first minutes re-dexopting into that RAM /data.  So
+# refuse the old FAT-only boot with instructions instead of appearing to work.
+# Bring-up and the emulator rigs keep the old path with CYANO3DS/allow-fat-boot
+# (documented in docs/INSTALL.md), and the installer's own initramfs is a
+# different file, so it is never affected by this.
+# --------------------------------------------------------------------------
+if [ "$EXT4" != 1 ] && [ ! -e /mnt/sd/CYANO3DS/allow-fat-boot ]; then
+	say ""
+	say "========================================================="
+	say " This release boots Android only from the"
+	say " ext4 partition made by the SD-card installer."
+	say ""
+	say " Without it /data lives in RAM and is lost"
+	say " on power-off, and /system is the old image file."
+	say ""
+	say " 1. copy installer/ and the Cyano3DS-Install firm"
+	say "    from the release zip to the card root"
+	say " 2. boot that installer firm once"
+	say " 3. boot Cyano3DS.firm again"
+	say ""
+	say " For bring-up only: create CYANO3DS/allow-fat-boot"
+	say " on the card to keep the old FAT-only boot."
+	say "========================================================="
+	say ""
+	if [ -n "$SDDEV" ]; then
+		mkdir -p "$LOGDIR" 2>/dev/null
+		{
+			echo "boot refused: no ext4 partition on the card"
+			echo "date: $(date 2>/dev/null)"
+			echo "model: $(cat /proc/device-tree/model 2>/dev/null)"
+			echo "escape: create CYANO3DS/allow-fat-boot for the old FAT-only boot"
+		} > "$LOGDIR/refused-fat-boot.txt" 2>/dev/null
+	fi
+	say "powering off in 20 s"
+	i=20
+	while [ "$i" -gt 0 ]; do
+		sleep 1
+		i=$((i - 1))
+	done
+	sync
+	poweroff -f
+	while :; do sleep 3600; done
+fi
+if [ "$EXT4" != 1 ]; then
+	say "WARNING: FAT-only boot forced by CYANO3DS/allow-fat-boot;"
+	say "         /data is RAM and is lost on power-off."
+fi
+
+# Prove on the TOP screen that the kernel is still scheduling.  The system
+# freezes hard with no hung-task and no softlockup report (i.e. a spin with
+# IRQs off, which no in-kernel detector can see), so /bin/heartbeat prints one
+# short line to the console every few seconds.  It touches nothing on the SD.
+# It does not run at SCHED_FIFO priority 99 via /bin/rt: that makes the kernel
+# itself print "sched: RT throttling activated" as the very last log line
+# before a freeze and may perturb the very thing being measured.  A
+# normal-priority process with a -20 nice value is enough to survive a
+# userspace busy-loop on the single CPU without ever throttling.
+# Started here, after both /etc/3ds-diag and the card flag have been read.
+if [ -n "$DIAG" ] && [ -x /bin/heartbeat ]; then
+	if [ -x /bin/nice ]; then
+		nice -n -20 heartbeat &
+	else
+		heartbeat &
+	fi
+fi
+
+# A liveness bar drawn straight into the top-screen framebuffer, as its OWN
+# process.  It must not share a process with the heartbeat's printk: printk
+# can block on console_lock (the top-screen fbcon is very slow), which would
+# freeze the indicator exactly when the system is in trouble.  hbfb touches
+# only the fb mapping, so if this bar keeps stepping after everything else
+# stops, the kernel and scheduler are alive and the freeze is elsewhere
+# (console_lock, the SD path, or a userspace deadlock).
+if [ -n "$DIAG" ] && [ -x /bin/hbfb ]; then
+	hbfb /dev/fb0 --loop 2000 >/dev/null 2>&1 &
+fi
+
+if [ -n "$SDDEV" ]; then
+	mkdir -p "$LOGDIR" 2>/dev/null
+	if ( : > "$LOGDIR/.write-test" ) 2>/dev/null; then
+		rm -f "$LOGDIR/.write-test"
+		# Each boot gets clean logs: move the previous boot's files into
+		# lastboot/ so an analysis never mixes two boots (the timestamps of
+		# the last two runs were impossible to line up when the files were
+		# appended across boots).
+		rm -rf "$LOGDIR/lastboot" 2>/dev/null
+		mkdir -p "$LOGDIR/lastboot" 2>/dev/null
+		# tombstones/ and crash-N/ are boot output too: leaving them in
+		# place made the flusher re-copy them every pass forever and let
+		# them accumulate across boots.  Card flags/APKs are not touched.
+		for f in "$LOGDIR"/*.log "$LOGDIR"/*.txt "$LOGDIR"/*.bin \
+			 "$LOGDIR"/tombstones "$LOGDIR"/crash-*; do
+			[ -e "$f" ] || continue
+			mv -f "$f" "$LOGDIR/lastboot/" 2>/dev/null
+		done
+		# Orphaned flusher temp files from a power cut mid-copy (hidden, so
+		# the *.log glob above never rotates them).
+		rm -f "$LOGDIR"/.*.tmp "$LOGDIR"/.*.cap 2>/dev/null
+		# The boot log is written to a tmpfs file and the separate flusher below
+		# mirrors it to the card.  The ARM9->SD write path has been seen to
+		# wedge under load and block *every* SD writer at once; if `say` wrote
+		# straight to the card, that would also block this init just before it
+		# starts Android.  With the log on tmpfs a wedged SD stalls only the
+		# flusher (and the log on the card just stops early, which is fine).
+		: > /mnt/probe/init.log
+		LOGF=/mnt/probe/init.log
+		say "SD card mounted from $SDDEV (writable), logging to $LOGDIR"
+		say "diagnostics: $( [ -n "$DIAG" ] && echo 'ON (CYANO3DS/diag present)' || echo 'off (create CYANO3DS/diag to enable the bring-up probes)') "
+		WT="android-3ds-write-test-$$"
+		echo "$WT" > "$LOGDIR/.write-test"
+		sync
+		if [ "$(cat "$LOGDIR/.write-test" 2>/dev/null)" = "$WT" ]; then
+			say "SD write test: OK (read back correctly)"
+		else
+			say "SD write test: FAILED - wrote data, read back something else"
+		fi
+		rm -f "$LOGDIR/.write-test"
+		# Stream kernel messages as they arrive, with fsync after every drain:
+		# an exception immediately before a hang must not stay in the page
+		# cache (a plain `cat` lost exactly that on the previous boot).
+		mkdir -p /mnt/probe 2>/dev/null
+		# Loggers write to tmpfs, NOT the card: the ARM9->SD write path has been
+		# seen to wedge under load and block *every* SD writer at once (the
+		# machine stays alive - timer square flashing - but logs stop and the
+		# probe cannot even save its samples).  A single slow flusher below
+		# mirrors tmpfs -> SD, so a wedged write can only stall the flusher.
+		if [ -x /bin/kmsgdump ]; then
+			# Second argument: where an oops is mirrored the moment its
+			# header appears (the 10 s flusher is too slow for a panic).
+			kmsgdump /mnt/probe/kmsg.log "$LOGDIR/kmsg-oops.txt" 2>/dev/null &
+		else
+			cat /dev/kmsg > /mnt/probe/kmsg.log 2>/dev/null &
+		fi
+		dmesg > "$LOGDIR/dmesg-at-init.log" 2>/dev/null
+		# Minimal mode removes the recurring probes, but keep three isolated
+		# Java thread dumps around the systemReady -> ActivityManager handoff.
+		if [ -n "$DIAG" ] && [ -x /bin/firstframe-probe ]; then
+			/bin/firstframe-probe /mnt/probe >/dev/null 2>&1 &
+			# appwatch is cheap in steady state and is the only thing that
+			# captures the home app's Dalvik stack the instant it forks -
+			# exactly where the UI stops and SurfaceFlinger stops flipping.
+			[ -x /bin/appwatch ] && /bin/appwatch >/dev/null 2>&1 &
+			say "SystemServer snapshots + app-start probe scheduled"
+		fi
+	else
+		say "SD card mounted from $SDDEV but it is READ-ONLY to Linux"
+		say "(that means arm9linuxfw.bin is the upstream one; the port's"
+		say "patched firmware adds write support)"
+	fi
+else
+	say "no mountable SD card found - logging to the screens only"
+fi
+
+# Short power-button press => power off.  The kernel's mcu_buttons input device
+# reports KEY_POWER; nothing else in this bring-up userspace listens for it, so
+# without this the console only switches off after holding the button.
+if [ -x /bin/powerkey ]; then
+	if [ -n "$LOGF" ]; then
+		powerkey > "$LOGDIR/powerkey.log" 2>&1 &
+	else
+		powerkey >/dev/null 2>&1 &
+	fi
+	say "powerkey running (short press = power off)"
+fi
+
+# The hardware inventory below is diagnostic only: on a normal boot it
+# costs seconds of sysfs/dmesg scraping (and a wedged bus driver could
+# stall a read) before Android has even started.  The backlight card
+# flags between the inventory chunks are functional, not diagnostic, and
+# stay unconditional.
+if [ -n "$DIAG" ]; then
+dump 'cat /proc/version'
+say "--- kernel command line ---"
+dump 'cat /proc/cmdline'
+say "--- active consoles ---"
+dump 'cat /proc/consoles'
+say "--- block devices ---"
+dump 'cat /proc/partitions'
+say "--- framebuffers ---"
+for f in /sys/class/graphics/fb*; do
+	[ -e "$f" ] || continue
+	say "$f: $(cat $f/name 2>/dev/null) $(cat $f/virtual_size 2>/dev/null) $(cat $f/bits_per_pixel 2>/dev/null)bpp stride=$(cat $f/stride 2>/dev/null 2>&1)"
+done
+say "--- display driver messages ---"
+dump 'dmesg | grep -iE "ctr-lcd|ctr-backlight|backlight|bottom_lcd|framebuffer|fbcon|Console:" | tail -30'
+else
+	say "(hardware inventory skipped; create CYANO3DS/diag for the bring-up dumps)"
+fi
+
+# Optional backlight levels from the card, so the brightness can be changed
+# without the Settings UI (A/B testing, a dark room, a broken touch screen):
+#   CYANO3DS/brightness      0..255, both panels
+#   CYANO3DS/brightness_top  0..255, top (kernel console) panel only, wins
+# The kernel driver is passive until a level is written, so with no flag the
+# firmware's brightness is left exactly as it was.  Values are clamped by the
+# driver; 0 means "smallest safe duty" on purpose (see ctr_backlight.c).
+if [ -d /sys/class/backlight ]; then
+	set_bl() {
+		b=/sys/class/backlight/$1/brightness
+		[ -w "$b" ] || return 0
+		echo "$2" > "$b" && say "backlight: $1 -> $2"
+	}
+	bl_value() {
+		v=$(cat "$LOGDIR/$1" 2>/dev/null)
+		case "$v" in ''|*[!0-9]*) return 1 ;; esac
+		[ "$v" -le 255 ] || return 1
+		echo "$v"
+	}
+	if v=$(bl_value brightness); then
+		set_bl ctr-bottom "$v"
+		set_bl ctr-top "$v"
+	elif [ -f "$LOGDIR/brightness" ]; then
+		say "backlight: CYANO3DS/brightness is not 0..255, ignored"
+	fi
+	if v=$(bl_value brightness_top); then
+		set_bl ctr-top "$v"
+	elif [ -f "$LOGDIR/brightness_top" ]; then
+		say "backlight: CYANO3DS/brightness_top is not 0..255, ignored"
+	fi
+else
+	say "backlight: no /sys/class/backlight (ctr_backlight not probed)"
+fi
+if [ -n "$DIAG" ]; then
+say "--- backlight ---"
+for b in /sys/class/backlight/*; do
+	[ -e "$b/brightness" ] || continue
+	say "$b: brightness=$(cat $b/brightness 2>/dev/null)/$(cat $b/max_brightness 2>/dev/null)"
+done
+fi
+# Auto-brightness is off in these builds: framework-res.apk ships
+# config_automatic_brightness_available=false (the time-of-day curve was not
+# worth the steps).  A card file is ignored; report the state so a boot log
+# cannot be mistaken for the old behaviour.
+say "auto-brightness: disabled (config_automatic_brightness_available=false)"
+if [ -n "$DIAG" ]; then
+say "--- input devices ---"
+for f in /sys/class/input/event*; do
+	[ -e "$f" ] || continue
+	say "$f: $(cat $f/device/name 2>/dev/null)"
+done
+say "--- audio (ALSA / CSND) ---"
+dump 'cat /proc/asound/cards 2>/dev/null'
+dump 'cat /proc/asound/pcm 2>/dev/null'
+dump 'dmesg | grep -iE "3ds-snd|snd-|ALSA|sound" | tail -20'
+for f in /sys/class/sound/*; do
+	[ -e "$f" ] && say "$f"
+done
+say "  /dev/snd (devtmpfs at this point): $(ls /dev/snd 2>/dev/null | tr '\n' ' ')"
+
+say "--- wifi (SDIO Atheros AR6014G) ---"
+for h in /sys/class/mmc_host/*; do
+	[ -e "$h" ] || continue
+	say "$h: $(cat $h/device/name 2>/dev/null)"
+done
+for d in /sys/bus/sdio/devices/*; do
+	[ -e "$d" ] || continue
+	say "$d: vendor=$(cat $d/vendor 2>/dev/null) device=$(cat $d/device 2>/dev/null) class=$(cat $d/class 2>/dev/null)"
+done
+say "--- network interfaces (wlan0 = Wi-Fi driver registered) ---"
+for n in /sys/class/net/*; do
+	[ -e "$n" ] || continue
+	say "$n: type=$(cat $n/type 2>/dev/null) addr=$(cat $n/address 2>/dev/null) operstate=$(cat $n/operstate 2>/dev/null)"
+done
+say "fw ath6k/AR6002/nwm: $(ls /lib/firmware/ath6k/AR6002/nwm 2>/dev/null | tr '\n' ' ')"
+dump 'dmesg | grep -iE "3ds-sdhc|mmc[0-9]:|sdio|ath6kl|ar6k|ar6000|AR6002|cfg80211|firmware|wlan0|wifi" | tail -50'
+fi
+
+# --------------------------------------------------------------------------
+# display tests (diagnostic boots only: drop a file named "diag" into
+# CYANO3DS/ on the card)
+# --------------------------------------------------------------------------
+if [ -n "$DIAG" ]; then
+	say ""
+	say "--- fbtest on /dev/fb1 (bottom screen) ---"
+	fbtest --once /dev/fb1 2>&1 | tee -a "$FBTXT"
+	fbtest --flip   2>&1 | tee -a "$FBTXT"
+	say "expect: 8 colour bars, white staircase top-left, blue arrow pointing"
+	say "right, then a sweeping bar (double buffering)."
+else
+	say "(display self-test skipped; it runs on 'diag' boots)"
+fi
+
+say ""
+if [ -n "$DIAG" ]; then
+say "--- anything complaining about tty/console ---"
+dump 'dmesg | grep -iE "tty|console" | tail -20'
+fi
+
+[ -n "$LOGF" ] && dmesg > "$LOGDIR/dmesg-at-end.log" 2>/dev/null
+[ -n "$LOGF" ] && cp /proc/consoles "$LOGDIR/consoles.txt" 2>/dev/null
+[ -n "$LOGF" ] && sync
+
+# --------------------------------------------------------------------------
+# On diagnostic boots, also page the log onto the bottom screen (it cycles by
+# itself; nobody can press a key here).  On a normal boot the log stays where
+# it already is: the top-screen console.
+# --------------------------------------------------------------------------
+if [ -n "$DIAG" ] && [ -x /bin/fbsay ]; then
+	say ""
+	say "--- rendering this log on the BOTTOM screen ---"
+	fbsay -s 2 < "$FBTXT" >/dev/null 2>&1 &
+	say "fbsay running: $(wc -l < "$FBTXT") lines, new page every 4s"
+fi
+if [ -n "$LOGF" ]; then
+	say "log files: $LOGDIR/ (init.log, kmsg.log, dmesg-*.log)"
+fi
+
+# --------------------------------------------------------------------------
+# Android handover.  If the userspace images are on the SD card and the boot
+# stage is in this initramfs, mount them and give PID 1 to Android's init
+# (which then reads /init.rc and starts servicemanager/zygote/surfaceflinger).
+# Everything from here on is Android's business; the bring-up log stays on the
+# SD card and on the top-screen console.
+# --------------------------------------------------------------------------
+if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
+	say ""
+	say "--- @@ANDROID_NAME@@ handover ---"
+
+	# One dalvik-cache, on /data, for every process this init spawns (the root
+	# pre-dexopt, the svc/am helpers).  CM7's init.rc re-exports
+	# ANDROID_CACHE=/cache for Android's own services, but its
+	# dalvik.vm.dexopt-data-only=1 (set in build.prop and /default.prop) wins
+	# in libdvm/installd.  Exporting it here also stops the early helper VMs
+	# from logging "Can't open dex cache '/cache/dalvik-cache/...'".
+	export ANDROID_CACHE=/data
+	export ANDROID_DATA=/data
+
+	# Power HAL: /sys/power is the kernel's real sysfs now.  CONFIG_PM_WAKELOCKS
+	# supplies wake_lock/wake_unlock (hold, release, timeout) and mainline state;
+	# the kernel creates all three 0664 (sysfs max; CM7's init.rc then chowns
+	# them radio:system and chmods 0660).  No tmpfs overlay:
+	# a write of "mem" reaches pm_suspend(), and an active Android wakelock
+	# blocks it in arch/arm/mach-ctr/pm.c.  wait_for_fb_{sleep,wake} are the
+	# kernel's fb-wait files too, so SurfaceFlinger's early-suspend handshake
+	# works without bind mounts.  The keep-awake PortHelper still holds its
+	# *userspace* SCREEN_BRIGHT_WAKE_LOCK, so the screen-timeout cannot blank
+	# the panel behind our back (see CM7.md).
+	for f in state wake_lock wake_unlock wait_for_fb_sleep wait_for_fb_wake; do
+		[ -e "/sys/power/$f" ] || say "WARNING: /sys/power/$f missing"
+	done
+	say "power HAL: real /sys/power = $(ls /sys/power | tr '\n' ' ')"
+
+	# CM7's SurfaceFlinger also takes the VT whenever /sys/class/graphics/fbcon
+	# exists (DisplayHardwareBase.cpp, kFbconSysDir).  Overlay the class
+	# directory with links to every entry except fbcon; fbcon itself (and its
+	# real sysfs node under /sys/devices) is untouched.  A second sysfs mount is
+	# needed as the source of the links once the class directory is overlaid.
+	mkdir -p /mnt/sysfs-real
+	if mount -t sysfs none /mnt/sysfs-real 2>/dev/null; then
+		if [ -e /sys/class/graphics/fbcon ] && [ -d /mnt/sysfs-real/class/graphics ] &&
+		   mount -t tmpfs none /sys/class/graphics 2>/dev/null; then
+			for e in /mnt/sysfs-real/class/graphics/*; do
+				[ "${e##*/}" = fbcon ] && continue
+				ln -s "$(readlink "$e")" "/sys/class/graphics/${e##*/}"
+			done
+			say "fbcon hidden from SurfaceFlinger: /sys/class/graphics = $(ls /sys/class/graphics | tr '\n' ' ')"
+		fi
+	fi
+	# With the console VT kept in front, the 3DS buttons also reach it through
+	# the kernel keyboard handler (Android reads them from evdev).  Nothing
+	# reads the console, so stop the tty echoing them ("^[[C") onto the top
+	# screen and from turning a stray key into SIGINT/SIGQUIT for this script.
+	# The bring-up shell at the end turns both back on.
+	busybox stty -echo -isig < /dev/console 2>/dev/null
+
+	# Live Android log on the top-screen console, like Android3DS/Octoblimp's
+	# logcat_console.sh.  The kernel logger keeps ONE read position per
+	# device - reading consumes the entry for every reader - so a second
+	# reader would take entries from /bin/logdump and lose log-gated steps
+	# (BOOT-OK, lid sleep). The console view is a tee of logdump's single
+	# stream instead (-c): one reader, everything on the card, warnings
+	# and errors on the top screen.  Warnings/errors only by default: fbcon
+	# draws rotated glyphs in software, so a verbose mirror eats CPU.
+	# A card file CYANO3DS/console-log holding
+	# a priority letter (V D I W E F) changes the level;
+	# CYANO3DS/noconsolelog turns the mirror off.
+	CLVL=""
+	if [ ! -e "$LOGDIR/noconsolelog" ]; then
+		CLVL=W
+		if [ -f "$LOGDIR/console-log" ]; then
+			CLVL=$(head -c 1 "$LOGDIR/console-log" | tr a-z A-Z)
+			case "$CLVL" in V|D|I|W|E|F) ;; *) CLVL=W ;; esac
+		fi
+	fi
+
+	# Start capturing Android's own logs (/dev/log/main) and make the SD card
+	# logs durable *before* handing over: after exec, this init is gone, and a
+	# hang must not cost us the evidence.
+	if [ -n "$LOGF" ]; then
+		if [ -x /bin/logdump ]; then
+			# /dev/log/main is created by the /dev prep further down, so
+			# wait for it: starting logdump on the devtmpfs /dev (which
+			# only has /dev/log_main) makes it exit immediately.
+			if [ -n "$CLVL" ]; then
+				(
+					while [ ! -e /dev/log/main ]; do sleep 1; done
+					printf '\n--- Android log (%s and above) ---\n' "$CLVL" > /dev/tty0
+					exec logdump -c "$CLVL"
+				) > /mnt/probe/android-log.txt 2>&1 &
+				say "Android log ($CLVL and above): /mnt/probe/android-log.txt + top-screen console (one reader)"
+			else
+				(
+					while [ ! -e /dev/log/main ]; do sleep 1; done
+					exec logdump
+				) > /mnt/probe/android-log.txt 2>&1 &
+				say "Android log -> tmpfs (flushed to SD lazily, no console mirror)"
+			fi
+		fi
+		# Flusher: a boot that dies (or is powered off) in the middle of the
+		# PackageManager scan must not lose the last stretch of the story.  10 s
+		# keeps the tmpfs->SD copy cheap (the log is a few hundred KB) without
+		# syncing the FAT card every 3 s during the pre-dexopt/scan, which is
+		# the same SD the read-only /system loop image lives on.  DIAG boots
+		# use 5 s.  This is the ONLY tmpfs -> SD flusher: the other loops
+		# write to /mnt/probe and never touch the card, so two flushers cannot
+		# race each other.  Copies are atomic (temp + rename) and skipped when
+		# identical, so readers never see a torn file and unchanged files
+		# (tombstones, traces) are not rewritten to FAT every pass.
+		(
+			flush_one() {
+				src=$1; dst=$2
+				[ -f "$src" ] || return 0
+				if [ -f "$dst" ] && cmp -s "$src" "$dst" 2>/dev/null; then
+					return 0
+				fi
+				tmp="${dst%/*}/.${dst##*/}.tmp"
+				cp -f "$src" "$tmp" 2>/dev/null && \
+					mv -f "$tmp" "$dst" 2>/dev/null && return 0
+				rm -f "$tmp" 2>/dev/null
+				return 0
+			}
+			# tail -c + atomic rename: the long-running appenders (flips on
+			# the probe tmpfs; dataflush/porthelper on the card) must not
+			# grow without bound over a long boot.  256 KiB keeps history.
+			LOG_CAP=262144
+			cap_file() {
+				[ -f "$1" ] || return 0
+				sz=$(stat -c %s "$1" 2>/dev/null)
+				[ -n "$sz" ] || return 0
+				[ "$sz" -gt "$LOG_CAP" ] 2>/dev/null || return 0
+				tmp="${1%/*}/.${1##*/}.cap"
+				tail -c "$LOG_CAP" "$1" > "$tmp" 2>/dev/null && \
+					mv -f "$tmp" "$1" 2>/dev/null && return 0
+				rm -f "$tmp" 2>/dev/null
+				return 0
+			}
+			FINT=10
+			[ -n "$DIAG" ] && FINT=5
+			while true; do
+				for f in /mnt/probe/*; do
+					[ -f "$f" ] || continue
+					flush_one "$f" "$LOGDIR/${f##*/}"
+				done
+				if [ -d /data/tombstones ]; then
+					mkdir -p "$LOGDIR/tombstones" 2>/dev/null
+					for t in /data/tombstones/*; do
+						[ -f "$t" ] || continue
+						flush_one "$t" "$LOGDIR/tombstones/${t##*/}"
+					done
+				fi
+				[ -s /data/anr/traces.txt ] && \
+					flush_one /data/anr/traces.txt "$LOGDIR/traces.txt"
+				cap_file /mnt/probe/flips.log
+				for f in flips.log dataflush.log porthelper.log; do
+					cap_file "$LOGDIR/$f"
+				done
+				sync
+				sleep "$FINT"
+			done
+		) &
+		say "log flusher started (single atomic tmpfs -> SD, +tombstones/anr)"
+	fi
+
+	mkdir -p /system /data /cache /mnt/system-img 2>/dev/null
+	ANDROID=0
+	if [ "$EXT4" = 1 ]; then
+		# The installer put a directory tree (not a loop image) on ext4.
+		if mount -o bind /mnt/ext4/system /system 2>/dev/null; then
+			say "ext4 $EXT4DEV /system -> /system (bind)  ok"
+			[ -x /system/bin/app_process ] && ANDROID=1
+			[ "$ANDROID" = 1 ] || say "  but /system/bin/app_process is missing"
+		else
+			say "ext4 /system bind mount FAILED"
+		fi
+	elif [ -f /mnt/sd/android/system.img ]; then
+		# @@ANDROID_NAME@@: loop-mount /system read-only from the SD card.
+		#
+		# Unlike the archived prebuilt flavors, /system is NOT copied into a tmpfs.
+		# The system tree is tens of MiB, and a tmpfs /system plus a tmpfs /data
+		# would fight for the same RAM; the stock image already carries the
+		# graphics HAL (lib/hw/gralloc.default.so + lib/egl/libGLES_android.so),
+		# so nothing here needs to rewrite /system at runtime.  Reading the ext4
+		# image through the loop device also avoids the loop-on-FAT write
+		# corruption seen during bring-up.
+		if mount -o loop,ro -t ext4 /mnt/sd/android/system.img /system 2>/dev/null; then
+			say "android/system.img -> /system (loop,ro)  ok"
+			[ -x /system/bin/app_process ] && ANDROID=1
+			[ "$ANDROID" = 1 ] || say "  but /system/bin/app_process is missing"
+		elif false; then
+			if mount -t tmpfs none /system 2>/dev/null; then
+				say "copying android/system.img -> tmpfs /system (RAM) ..."
+				if cp -a /mnt/system-img/. /system/ 2>/dev/null; then
+					say "android/system.img -> tmpfs /system  ok"
+				else
+					say "  cp into tmpfs /system FAILED (system may be incomplete)"
+				fi
+				umount /mnt/system-img 2>/dev/null
+				# tmpfs roots default to 1777; Android only needs to traverse it.
+				chmod 0755 /system 2>/dev/null
+				# The 3DS Y button is mapped to Linux scancode 15 (KEY_TAB), but
+				# the SDK's qwerty.kl has no `key 15 TAB` line, so EventHub maps
+				# the scancode to keycode 0 and Android drops the key.  Add it
+				# to the tmpfs /system copy.
+				if [ -f /system/usr/keylayout/qwerty.kl ]; then
+					grep -q '^key 15 ' /system/usr/keylayout/qwerty.kl 2>/dev/null || \
+						echo 'key 15 TAB' >> /system/usr/keylayout/qwerty.kl
+					say "  qwerty.kl: 'key 15 TAB' present (Y button)"
+				fi
+				# NOTE: do NOT try to "un-prelink" SDK libraries by stripping the
+				# trailing "PRE " tag.  The prelink tool pre-applies the relocations
+				# and removes the relocation tables, so a prelinked library loaded
+				# at a different address has no relocations and crashes the linker:
+				# mediaserver SIGSEGV'd at 0xacf0b050 while the linker loaded
+				# libpixelflinger.so at 0x80000000.  (The games' EGL failure needs
+				# a different fix: load the prelinked libagl.so before the game's
+				# own mappings take 0xacc00000.)
+				# Optional APKs (Angry Birds, ...): copy every
+				# CYANO3DS/*.apk into /system/app so PackageManager installs
+				# it and the root pre-dexopt below optimizes it.  (Boot keeps the
+				# card's .apk files; only *.log/*.txt/*.bin are rotated away.)
+				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
+					[ -f "$apk" ] || continue
+					bn=$(basename "$apk"); bn=${bn%.*}.apk	# PackageManager scans *.apk only
+					sz=$(stat -c %s "$apk" 2>/dev/null || echo 0)
+					# /system is a tmpfs whose default limit is half of RAM
+					# (~120 MiB) and the base image already uses ~60 MiB, so
+					# a 45 MiB game cannot be copied in.  Bind-mount the
+					# card's file at /system/app/NAME.apk instead: the path
+					# PackageManager and dexopt see is unchanged (so the
+					# system@app@NAME.apk@classes.dex cache name matches),
+					# but the APK data stays on the card and costs no RAM.
+					if [ "$sz" -gt 4000000 ] 2>/dev/null; then
+						: > "/system/app/$bn" 2>/dev/null
+						if mount --bind "$apk" "/system/app/$bn" 2>/dev/null; then
+							say "  $bn -> /system/app (bind mount, $((sz / 1048576)) MiB)"
+						else
+							say "  $bn bind mount FAILED; copying"
+							cp -f "$apk" /system/app/ \
+								&& say "  $bn -> /system/app"
+						fi
+					else
+						cp -f "$apk" /system/app/ \
+							&& say "  $bn -> /system/app"
+					fi
+				done
+				# Native libs for those apps: Android does not extract
+				# lib/<abi>/*.so from a system APK, so a game's .so has to live in
+				# /system/lib or it dies with UnsatisfiedLinkError.
+				#
+				# This also carries an optional patched libEGL.so (built
+				# outside this tree) whose only change is a DT_NEEDED
+				# on libagl.so.  Copying it here makes zygote map libagl (and
+				# libpixelflinger) at their prelinked addresses before an app's own
+				# library can take them - which is what lets the software-GLES games
+				# (Bejeweled 2, Chuzzle, ...) initialise EGL.  Delete the card file to
+				# go back to the stock library with no rebuild.
+				for so in /mnt/sd/CYANO3DS/*.so; do
+					[ -f "$so" ] || continue
+					cp -f "$so" /system/lib/ \
+						&& chmod 0644 "/system/lib/$(basename "$so")" \
+						&& say "  $(basename "$so") -> /system/lib"
+				done
+				# Optional `services.jar` overlay (card opt-in).
+				#
+				# The Android notification shade is a touch-modal
+				# TYPE_STATUS_BAR_PANEL window that swallows every pointer event
+				# while it is visible, and it keeps key focus, so dialogs cannot
+				# be tapped and HOME goes nowhere.  The card may carry a
+				# smali-rebuilt services.jar whose StatusBarService
+				# .makeExpandedVisible() is a no-op; copy it in when present.
+				#
+				# services.jar is on the Dalvik boot classpath, so replacing it
+				# invalidates the dependency signature recorded in every
+				# already-optimized cache, and with stale app caches installd's
+				# `dexopt` SIGSEGVs (status=0x000b) and system_server
+				# boot-loops.  The root pre-dexopt
+				# below does not SIGSEGV, so delete the app caches here and let
+				# it rebuild them against the new signature.
+				if [ -f /mnt/sd/CYANO3DS/services.jar ]; then
+					if cp -f /mnt/sd/CYANO3DS/services.jar \
+							/system/framework/services.jar; then
+						say "services.jar overlay applied (shade disabled)"
+						OVERLAY_SERVICES=1
+					else
+						say "  services.jar overlay copy FAILED"
+					fi
+				fi
+			else
+				say "tmpfs /system mount FAILED; falling back to loop image"
+				umount /mnt/system-img 2>/dev/null
+				mount -o loop,ro -t ext4 /mnt/sd/android/system.img /system 2>/dev/null \
+					&& say "android/system.img -> /system (loop,ro)  ok" \
+					|| say "  loop mount also FAILED"
+			fi
+			[ -x /system/bin/app_process ] && ANDROID=1
+			[ "$ANDROID" = 1 ] || say "  but /system/bin/app_process is missing"
+		else
+			say "android/system.img mount FAILED"
+		fi
+	else
+		say "no /android/system.img on the SD card"
+	fi
+
+	# ------------------------------------------------------------------
+	# Runtime apps and native libraries from the card - no system.img rebuild.
+	#
+	# /system is loop-mounted read-only, so the baked-in tree cannot be
+	# extended.  When the card carries apps or libs, put a tmpfs over
+	# /system/app and /system/lib and re-expose the baked-in files with bind
+	# mounts.  A bind mount keeps the /system/... path unchanged, so
+	# PackageManager, dexopt and the odex cache names are unaffected (unlike
+	# an overlayfs/symlink trick).  Then:
+	#   * every CYANO3DS/*.apk appears as /system/app/NAME.apk and
+	#     overrides a baked-in app of the same name,
+	#   * the native libraries bundled in those APKs (lib/armeabi/*.so) are
+	#     extracted into /system/lib, so a matching *.so on the card is no
+	#     longer required,
+	#   * a CYANO3DS/*.so still overrides everything (patched libs).
+	# Only the extracted .so live in RAM; the APKs stay on the card.
+	# ------------------------------------------------------------------
+	install_card_apps() {
+		mkdir -p /mnt/orig-app /mnt/orig-lib 2>/dev/null
+		# ---- /system/app -------------------------------------------------
+		if mount --bind /system/app /mnt/orig-app 2>/dev/null; then
+			if mount -t tmpfs none /system/app 2>/dev/null; then
+				for f in /mnt/orig-app/*; do
+					[ -e "$f" ] || continue
+					bn=$(basename "$f")
+					if [ -d "$f" ]; then
+						mkdir -p "/system/app/$bn" 2>/dev/null
+						mount --bind "$f" "/system/app/$bn" 2>/dev/null || \
+							cp -a "$f" "/system/app/$bn" 2>/dev/null
+					else
+						: > "/system/app/$bn" 2>/dev/null
+						mount --bind "$f" "/system/app/$bn" 2>/dev/null || \
+							cp -f "$f" "/system/app/$bn" 2>/dev/null
+					fi
+				done
+				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
+					[ -f "$apk" ] || continue
+					bn=$(basename "$apk"); bn=${bn%.*}.apk	# PackageManager scans *.apk only
+					umount "/system/app/$bn" 2>/dev/null
+					: > "/system/app/$bn" 2>/dev/null
+					if mount --bind "$apk" "/system/app/$bn" 2>/dev/null; then
+						say "  app  $bn -> /system/app (card)"
+					elif cp -f "$apk" "/system/app/$bn" 2>/dev/null; then
+						say "  app  $bn -> /system/app (copied)"
+					else
+						say "  app  $bn: INSTALL FAILED"
+					fi
+				done
+			else
+				say "  card apps: tmpfs on /system/app FAILED"
+			fi
+		else
+			say "  card apps: bind /system/app FAILED"
+		fi
+		# ---- /system/lib -------------------------------------------------
+		if mount --bind /system/lib /mnt/orig-lib 2>/dev/null; then
+			if mount -t tmpfs none /system/lib 2>/dev/null; then
+				for f in /mnt/orig-lib/*; do
+					[ -e "$f" ] || continue
+					bn=$(basename "$f")
+					if [ -d "$f" ]; then
+						mkdir -p "/system/lib/$bn" 2>/dev/null
+						mount --bind "$f" "/system/lib/$bn" 2>/dev/null || \
+							cp -a "$f" "/system/lib/$bn" 2>/dev/null
+					else
+						: > "/system/lib/$bn" 2>/dev/null
+						mount --bind "$f" "/system/lib/$bn" 2>/dev/null || \
+							cp -f "$f" "/system/lib/$bn" 2>/dev/null
+					fi
+				done
+				# 1. native libs bundled in the card APKs (armeabi).  They are
+				#    extracted onto the card and bind-mounted over the tmpfs
+				#    /system/lib entries, so they cost no RAM.  Copying them into
+				#    the tmpfs made every installed APK's libraries (5 MiB for
+				#    Jetpack Joyride) permanently smaller RAM for the games.  A
+				#    card that cannot take the extraction falls back to /tmp, and
+				#    a failed bind falls back to a RAM copy.
+				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
+					[ -f "$apk" ] || continue
+					bn=$(basename "$apk"); bn=${bn%.*}
+					ldir=/mnt/sd/android/apklib/$bn
+					rm -rf "$ldir" 2>/dev/null
+					mkdir -p "$ldir" 2>/dev/null
+					if ! unzip -o -j "$apk" 'lib/armeabi/*.so' \
+							-d "$ldir" >/dev/null 2>&1; then
+						ldir=/tmp/apk-lib
+						rm -rf "$ldir" 2>/dev/null
+						mkdir -p "$ldir" 2>/dev/null
+						unzip -o -j "$apk" 'lib/armeabi/*.so' \
+							-d "$ldir" >/dev/null 2>&1 || continue
+					fi
+					for so in "$ldir"/*.so; do
+						[ -f "$so" ] || continue
+						son=$(basename "$so")
+						case "$son" in
+							libEGL.so|libGLESv1_CM.so|libGLESv2.so) continue ;;
+						esac
+						umount "/system/lib/$son" 2>/dev/null
+						: > "/system/lib/$son" 2>/dev/null
+						mount --bind "$so" "/system/lib/$son" 2>/dev/null || \
+							cp -f "$so" "/system/lib/$son" 2>/dev/null
+						chmod 0644 "/system/lib/$son" 2>/dev/null
+					done
+					say "  libs from $bn -> $ldir: $(ls "$ldir" | tr '\n' ' ')"
+				done
+				say "  free RAM after card libs: $(grep MemAvailable /proc/meminfo)"
+				rm -rf /tmp/apk-lib 2>/dev/null
+				# 2. explicit card .so overrides (patched libraries win).
+				#    The graphics/EGL libraries are deliberately NOT overridden:
+				#    the libEGL preload shim is built from the archived prebuilt
+				#    SDK and is incompatible with CM7's EGL, so the
+				#    system libEGL.so/libGLESv1_CM.so/libGLESv2.so always win.
+				for so in /mnt/sd/CYANO3DS/*.so; do
+					[ -f "$so" ] || continue
+					son=$(basename "$so")
+					case "$son" in
+						libEGL.so|libGLESv1_CM.so|libGLESv2.so)
+							say "  lib  $son: skipped (system EGL library)"
+							continue ;;
+					esac
+					umount "/system/lib/$son" 2>/dev/null
+					cp -f "$so" "/system/lib/$son" 2>/dev/null && \
+						chmod 0644 "/system/lib/$son" 2>/dev/null && \
+						say "  lib  $son -> /system/lib (card override)"
+				done
+			else
+				say "  card libs: tmpfs on /system/lib FAILED"
+			fi
+		else
+			say "  card libs: bind /system/lib FAILED"
+		fi
+		return 0
+	}
+	if [ "$ANDROID" = 1 ] && \
+	   { ls /mnt/sd/CYANO3DS/*.[aA][pP][kK] >/dev/null 2>&1 || \
+	     ls /mnt/sd/CYANO3DS/*.so  >/dev/null 2>&1; }; then
+		say "--- installing card apps/libs into /system (no image rebuild) ---"
+		install_card_apps
+	fi
+
+	if [ "$ANDROID" = 1 ]; then
+		# /data is RAM (tmpfs).  Writing the ext4 image through the loop
+		# device kept corrupting it ("freeing already freed block") and the
+		# system hard-hung right afterwards.  So /data is a tmpfs, but the
+		# expensive-to-rebuild state (packages.xml, the media database, app
+		# databases/prefs) is saved as a *plain tar* on the FAT card: FAT
+		# file writes are reliable, only the loop-on-FAT ext4 image was not.
+		# This turns the per-boot PackageManager scan / media-database upgrade
+		# into a one-time cost.  The dalvik-cache is deliberately NOT in the
+		# tar (it is ~16 MiB and is seeded read-only from data.img).
+		if [ "$EXT4" = 1 ]; then
+			# /data is a real ext4 directory on the card.  The journal is
+			# replayed on the next mount after a power cut, so there is no
+			# tar snapshot to maintain.
+			if mount -o bind /mnt/ext4/data /data 2>/dev/null; then
+				say "/data on ext4 ($EXT4DEV, persistent)"
+			else
+				say "ext4 /data bind mount FAILED; falling back to RAM"
+				EXT4=0
+			fi
+		fi
+		if [ "$EXT4" != 1 ]; then
+		mount -t tmpfs none /data 2>/dev/null \
+			&& say "/data on tmpfs (RAM)" \
+			|| say "tmpfs /data mount FAILED"
+		DATA_TAR=/mnt/sd/android/@@DATATAR@@
+		if [ -f "$DATA_TAR" ]; then
+			say "restoring /data state from android/@@DATATAR@@ ..."
+			if tar xf "$DATA_TAR" -C /data 2>/dev/null; then
+				say "  /data state restored (persistent)"
+				busybox touch /mnt/probe/dataflush-state.stamp 2>/dev/null
+			else
+				say "  @@DATATAR@@ restore FAILED; falling back to the data.img seed"
+			fi
+		fi
+		# Installed apps (/data/app, /data/app-private) are a separate tar
+		# so the multi-megabyte APKs are only rewritten when an app is
+		# installed or removed, not every time a setting changes.
+		APPS_TAR="${DATA_TAR%.tar}-apps.tar"
+		if [ -f "$APPS_TAR" ]; then
+			say "restoring installed apps from android/${APPS_TAR##*/} ..."
+			if tar xf "$APPS_TAR" -C /data 2>/dev/null; then
+				say "  installed apps restored"
+				busybox touch /mnt/probe/dataflush-apps.stamp 2>/dev/null
+			else
+				say "  ${APPS_TAR##*/} restore FAILED"
+			fi
+		fi
+		fi
+		# Wi-Fi profile import.  The optional 3DS-side exporter writes the
+		# console's saved profiles to /wpa_supplicant.conf at the card root
+		# before Linux boots.  Seed it into /data only when the guest has no
+		# usable copy: once the user has saved a network in Settings, that
+		# copy wins and this import is skipped on every later boot.  The
+		# imported file is also picked up by the /data tar snapshot, so it
+		# survives the next restart without the card file.
+		WPA_SRC=/mnt/sd/wpa_supplicant.conf
+		WPA_DST=/data/misc/wifi/wpa_supplicant.conf
+		if [ -f "$WPA_SRC" ] && [ ! -s "$WPA_DST" ]; then
+			mkdir -p /data/misc/wifi 2>/dev/null
+			chown 1010:1010 /data/misc/wifi 2>/dev/null
+			chmod 0771 /data/misc/wifi 2>/dev/null
+			if cp "$WPA_SRC" "$WPA_DST" 2>/dev/null; then
+				chown 1010:1010 "$WPA_DST" 2>/dev/null
+				chmod 0660 "$WPA_DST" 2>/dev/null
+				say "Wi-Fi profiles: imported $WPA_SRC -> $WPA_DST (wifi:wifi 0660)"
+			else
+				say "Wi-Fi profiles: FAILED to copy $WPA_SRC into /data"
+			fi
+		elif [ -s "$WPA_DST" ]; then
+			say "Wi-Fi profiles: guest copy already present; left $WPA_DST untouched"
+		else
+			say "Wi-Fi profiles: no card file at $WPA_SRC; nothing imported"
+		fi
+		# CM7 does not read /net_profiles.conf (it is a linux3ds-enhanced
+		# convention); the exporter may still write it for other guests.
+		# Screen timeout.  The keep-awake PortHelper is not in this
+		# initramfs (it needs java + smali at build time) and "stay on while
+		# plugged in" does nothing on battery (the real MCU battery reports
+		# Discharging), so the saved settings' screen_off_timeout decides.
+		# CM7's default is 60000: 60 s after the last touch
+		# PowerManagerService turns the panels off ("power: ***
+		# set_screen_state 0"), and with the POWER button being a clean
+		# shutdown here, nothing can bring them back.  -1 is "never"
+		# to Gingerbread's PowerManagerService (mScreenOffDelay =
+		# Integer.MAX_VALUE).  A value in ms in CYANO3DS/screen-timeout
+		# (e.g. 120000) is used instead.
+		SETTINGS_DB=/data/data/com.android.providers.settings/databases/settings.db
+		SCREEN_TIMEOUT=-1
+		if [ -s "$LOGDIR/screen-timeout" ]; then
+			v=$(card_num_flag "$LOGDIR/screen-timeout")
+			if valid_screen_timeout "$v"; then
+				SCREEN_TIMEOUT=$v
+			else
+				say "screen-timeout: '$v' rejected (want -1 or 1..2147483647)"
+			fi
+		fi
+		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
+			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$SCREEN_TIMEOUT');" \
+				2>>"${LOGF:-/dev/null}"; then
+				say "screen_off_timeout=$SCREEN_TIMEOUT in settings.db"
+			else
+				say "screen_off_timeout: sqlite3 FAILED"
+			fi
+		else
+			say "screen_off_timeout: no settings.db yet (first boot) or no sqlite3; set on the next boot"
+		fi
+		# Window/transition animations off.  WindowManagerService composes
+		# every animation frame in software on the one 268 MHz core (a 300 ms
+		# activity transition is ~3 frames/s and keeps the CPU at 100%), so
+		# 0 makes menus and app switches instant.  A value in
+		# CYANO3DS/animation-scale (e.g. 0.5) is used instead.  The framework
+		# reads the scales when it starts, so a first boot (no settings.db
+		# yet) gets them on the next boot, like the screen timeout above.
+		ANIM_SCALE=0
+		if [ -s "$LOGDIR/animation-scale" ]; then
+			v=$(card_num_flag "$LOGDIR/animation-scale")
+			if valid_anim_scale "$v"; then
+				ANIM_SCALE=$v
+			else
+				say "animation-scale: '$v' rejected (want a number 0..10)"
+			fi
+		fi
+		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
+			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				"INSERT OR REPLACE INTO system (name, value) VALUES ('window_animation_scale', '$ANIM_SCALE'); INSERT OR REPLACE INTO system (name, value) VALUES ('transition_animation_scale', '$ANIM_SCALE'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_on', '0'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_off', '0');" \
+				2>>"${LOGF:-/dev/null}"; then
+				say "window/transition animation scale=$ANIM_SCALE in settings.db"
+			else
+				say "animation scale: sqlite3 FAILED"
+			fi
+		else
+			say "animation scale: no settings.db yet (first boot); set on the next boot"
+		fi
+		# Automatic brightness is disabled in framework-res.apk
+		# (config_automatic_brightness_available=false), so the old
+		# light_decrease seeding is gone: the time-of-day light policy is
+		# neither registered nor applied any more.
+		# "Unknown sources".  Android's built-in default is false
+		# (SettingsProvider/res/values/defaults.xml), and PackageInstaller
+		# then answers every ACTION_VIEW on an APK with
+		#
+		#     Install blocked - For security, your phone is set to block
+		#     installation of applications not obtained from Android Market.
+		#
+		# A handheld with no Market cannot install anything that way, and
+		# there is no reason to keep the restriction here.  This is the
+		# secure-table counterpart of the two settings above; the
+		# Settings > Applications switch still turns it off.  Same
+		# first-boot caveat: the row is written once settings.db exists.
+		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
+			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				"INSERT OR REPLACE INTO secure (name, value) VALUES ('install_non_market_apps', '1');" \
+				2>>"${LOGF:-/dev/null}"; then
+				say "install_non_market_apps=1 in settings.db"
+			else
+				say "install_non_market_apps: sqlite3 FAILED"
+			fi
+		else
+			say "install_non_market_apps: no settings.db yet (first boot); set on the next boot"
+		fi
+		# N3DS_CM7_DHCP_DIR: dhcpcd writes its pid file to
+		# /data/misc/dhcp/dhcpcd-wlan0.pid and its lease next to it, and it
+		# *exits* when that directory is missing:
+		#   dhcpcd: open `/data/misc/dhcp/dhcpcd-wlan0.pid': No such file or directory
+		#   WifiStateTracker: DHCP request failed: Timed out waiting for dhcpcd to start
+		#   WifiStateTracker: EVENT_INTERFACE_CONFIGURATION_FAILED -> disconnect()
+		# so a Wi-Fi link that had associated, completed the 4-way handshake and
+		# installed its keys was torn down eleven seconds later, every time.  The
+		# saved data tar carries misc/{wifi,keystore,...} but no misc/dhcp, and
+		# /data is a fresh tmpfs each boot, so create it here.
+		mkdir -p /data/misc/dhcp 2>/dev/null \
+			&& say "/data/misc/dhcp created for dhcpcd" \
+			|| say "/data/misc/dhcp mkdir FAILED"
+		# ...and owned by **dhcp**, not by system/1000: /system/bin/dhcpcd
+		# calls switchUser() (external/dhcpcd/dhcpcd.c:609) which does
+		#   setgroups({AID_INET=3003, AID_SHELL=2000}); setgid(AID_DHCP);
+		#   setuid(AID_DHCP);
+		# so it writes its pid/lease files as uid/gid **1014** and has no group
+		# in common with 1000, and cannot write to a system-owned directory.
+		# AOSP's own mode here is 0770 dhcp:dhcp
+		# (private/android_filesystem_config.h); this device's init.rc never
+		# creates the directory.  0777 rather than
+		# 0770: the supplementary groups are 3003/2000, not 1014, so a 0770
+		# dhcp:dhcp directory is only usable if the gid happens to match.
+		chown 1014:1014 /data/misc/dhcp 2>/dev/null
+		chmod 0777 /data/misc/dhcp 2>/dev/null
+		ls -ld /data/misc/dhcp 2>/dev/null | sed "s/^/  dhcp dir: /"
+		# dalvik-cache is always seeded from the read-only data.img.  Do NOT
+		# restore a saved dalvik.tar: if a broken boot ever saves its caches the
+		# next boot inherits them and the framework fails to register its
+		# natives (JNITest boot loop).  The root pre-dexopt below rebuilds the
+		# app caches from data.img, so this is safe.
+		if [ ! -d /data/dalvik-cache ] || [ -z "$(ls -A /data/dalvik-cache 2>/dev/null)" ]; then
+			if [ -f /mnt/sd/android/data.img ]; then
+				mkdir -p /mnt/data-img
+				if mount -o loop,ro -t ext4 /mnt/sd/android/data.img /mnt/data-img 2>/dev/null; then
+					cp -a /mnt/data-img/dalvik-cache /data/ 2>/dev/null \
+						&& say "seeded /data/dalvik-cache from data.img (ro)"
+					umount /mnt/data-img 2>/dev/null
+				else
+					say "data.img ro mount failed; dexopt will have to run"
+				fi
+			fi
+		fi
+		# The seed above restored the app caches that were built against the
+		# *original* services.jar.  When the overlay is active they are stale;
+		# remove them so the root pre-dexopt rebuilds them (installd's dexopt
+		# SIGSEGVs on them and boot-loops system_server).
+		if [ "${OVERLAY_SERVICES:-0}" = 1 ]; then
+			rm -f /data/dalvik-cache/system@app@*.apk@classes.dex
+			say "  stale app dexopt caches removed (services.jar changed)"
+		fi
+		# /bin/dataflush [periodic|lid-close|shutdown|manual]: save /data.
+		#
+		# /data persistence.  /data stays a tmpfs (see above), and all of it
+		# except the dex caches is saved to the card as two plain tars:
+		#   android/@@DATATAR@@         settings, accounts, Wi-Fi networks,
+		#                              app data and databases
+		#   android/<same>-apps.tar    installed apps (/data/app,
+		#                              /data/app-private)
+		# A tar is only rewritten when something under it changed since the
+		# last save (find -newer a stamp on the /mnt/probe tmpfs), so the
+		# card sees a write only after real changes.  It is saved every 60 s,
+		# before the console sleeps on lid close (the kernel's ctr_lid
+		# sleep_hook runs /bin/lid-sleep-hook) and on a clean shutdown.
+		# tmp+rename, so a power cut or a yanked card mid-write keeps the
+		# previous archive.  flock keeps two savers from interleaving.
+		if [ "$EXT4" = 1 ]; then
+			cat > /bin/dataflush <<'DF'
+#!/bin/sh
+# /data is a persistent ext4 filesystem; there is no tar snapshot to write.
+sync
+exit 0
+DF
+		else
+		cat > /bin/dataflush <<'DF'
+#!/bin/sh
+BB=/bin/busybox
+OUT=/mnt/sd/android
+STATE=$OUT/@@DATATAR@@
+APPS=${STATE%.tar}-apps.tar
+RUN=/mnt/probe
+why=${1:-manual}
+cd /data 2>/dev/null || exit 0
+[ -d "$OUT" ] || exit 0
+exec 9>>"$RUN/dataflush.lock"
+if [ "$why" = periodic ]; then
+	$BB flock -n 9 || exit 0
+else
+	# busybox flock has no -w: wait up to 60 s for a running save.
+	# The lid hook waits longer than this (120 s) plus the save itself,
+	# so a lid-close never suspends with this saver still queued.
+	i=0
+	until $BB flock -n 9; do
+		i=$((i + 1))
+		[ $i -ge 60 ] && exit 1
+		sleep 1
+	done
+fi
+# Flush pending writes before reading the tree: the tar below races
+# Android's own writes, and a sync at least settles what the filesystems
+# have already accepted.  (A file changed *during* the tar still has an
+# mtime newer than the stamp taken before it, so the next save rewrites
+# it; see save().)
+$BB sync
+# changed STAMP PATH...: something under PATH is newer than STAMP (or no STAMP)
+changed() {
+	stamp=$1; shift
+	[ -e "$stamp" ] || return 0
+	[ -n "$($BB find "$@" -newer "$stamp" 2>/dev/null | $BB head -n 1)" ]
+}
+# save TAR STAMP PATH...
+save() {
+	name=$1; stamp=$2; shift 2
+	changed "$stamp" "$@" || return 0
+	$BB touch "$stamp.new"
+	if $BB tar cf "$name.tmp" "$@" && $BB sync && $BB mv -f "$name.tmp" "$name"; then
+		$BB mv -f "$stamp.new" "$stamp"
+		echo "$($BB date +%H:%M:%S) $why: saved ${name##*/} ($($BB stat -c %s "$name") bytes)"
+	else
+		$BB rm -f "$name.tmp" "$stamp.new"
+		echo "$($BB date +%H:%M:%S) $why: FAILED to save ${name##*/}"
+		return 1
+	fi
+}
+rc=0
+set --
+for d in *; do
+	case "$d" in
+	'*'|app|app-private|dalvik-cache|lost+found) ;;
+	*) set -- "$@" "$d" ;;
+	esac
+done
+if [ $# -gt 0 ]; then
+	save "$STATE" "$RUN/dataflush-state.stamp" "$@" || rc=1
+fi
+set --
+for d in app app-private; do
+	[ -e "$d" ] && set -- "$@" "$d"
+done
+if [ $# -gt 0 ]; then
+	save "$APPS" "$RUN/dataflush-apps.stamp" "$@" || rc=1
+fi
+$BB sync
+exit $rc
+DF
+		fi
+		chmod 755 /bin/dataflush
+		# /bin/lid-sleep-hook: run by the kernel (ctr_lid "sleep_hook") before
+		# the console sleeps on lid close.  The kernel's UMH_WAIT_PROC has
+		# no timeout of its own, so the bound is this hook's: it waits for
+		# the saver (up to 120 s - longer than dataflush's 60 s flock wait
+		# plus a save) and then kills it, rather than suspending with a
+		# half-written tar frozen mid-write.  120 s is the most the screens
+		# stay lit in a bag if the SD write path has wedged.
+		cat > /bin/lid-sleep-hook <<'LH'
+#!/bin/sh
+echo "lid-sleep-hook: saving /data before sleep" > /dev/kmsg 2>/dev/null
+# The logs reach the card from RAM every 10 s, and suspend freezes the
+# copier: put them there now, so a sleep that never comes back still leaves
+# its start on the card.
+for f in kmsg.log android-log.txt; do
+	[ -f /mnt/probe/$f ] || continue
+	# tmp + rename, like the boot flusher: a reader on the card (or a
+	# suspend landing mid-copy) must never see a torn log.
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+done
+/bin/dataflush lid-close >> /mnt/sd/CYANO3DS/dataflush.log 2>&1 &
+pid=$!
+i=0
+while kill -0 $pid 2>/dev/null && [ $i -lt 120 ]; do
+	sleep 1
+	i=$((i + 1))
+done
+if kill -0 $pid 2>/dev/null; then
+	# Still running: suspend would freeze it mid-tar (the .tmp archive is
+	# never renamed, so the previous save survives, but this save is lost
+	# and its flock fd stays held until resume).  Kill the saver and its
+	# tar child instead, and say so in the log; the stamp is only moved
+	# after a successful rename, so the next save retries everything.
+	echo "lid-sleep-hook: save still running after 120 s, killing it before sleep" > /dev/kmsg 2>/dev/null
+	kill $pid 2>/dev/null
+	for t in $(pidof tar 2>/dev/null); do kill $t 2>/dev/null; done
+	sleep 2
+	kill -9 $pid 2>/dev/null
+	for t in $(pidof tar 2>/dev/null); do kill -9 $t 2>/dev/null; done
+fi
+echo "lid-sleep-hook: done, suspending" > /dev/kmsg 2>/dev/null
+cp /mnt/probe/kmsg.log /mnt/sd/CYANO3DS/kmsg.log 2>/dev/null
+sync
+exit 0
+LH
+		chmod 755 /bin/lid-sleep-hook
+		for f in /sys/bus/platform/devices/*mcu-lid*/sleep_hook; do
+			[ -e "$f" ] || continue
+			echo /bin/lid-sleep-hook > "$f" 2>/dev/null &&
+				say "lid close saves /data first (sleep_hook -> /bin/lid-sleep-hook)"
+		done
+		# Lid sleep starts disarmed (ctr_lid.c): a lid shut during boot must
+		# not stop Android coming up.  Arm it 15 s after Android reports
+		# boot completed; if the lid is shut by then, the console sleeps
+		# right away.  (getprop cannot read Android's properties from this
+		# init, so the signal is PowerManagerService's log line.)  After
+		# 30 minutes without it, arm anyway.
+		(
+			i=0
+			while [ $i -lt 1800 ]; do
+				grep -q "PowerManagerService: bootCompleted" /mnt/probe/android-log.txt 2>/dev/null && break
+				i=$((i + 2))
+				sleep 2
+			done
+			sleep 15
+			for f in /sys/bus/platform/devices/*mcu-lid*/sleep_on_close; do
+				[ -e "$f" ] || continue
+				echo 1 > "$f" 2>/dev/null
+				echo "lid sleep armed (boot completed $i s after the wait began, +15 s; lid $(cat "${f%/*}/closed" 2>/dev/null))" > /dev/kmsg 2>/dev/null
+			done
+		) &
+		say "lid sleep: armed 15 s after Android boot completes"
+		# /bin/shutdown: clean power-off for a short power-button press.
+		#
+		# Calling reboot(RB_POWER_OFF) directly would be a hard cut: apps are
+		# never told to save and no process is stopped.  This does the orderly
+		# version: broadcast ACTION_SHUTDOWN, stop the
+		# Android processes, flush the persistent /data subset, sync, then power
+		# off.  The 3DS still force-powers-off on a long hold, so a wedged
+		# shutdown can never brick the console.
+		cat > /bin/shutdown <<'SD'
+#!/bin/sh
+# clean shutdown triggered by the power button
+echo "shutdown: requested" > /dev/kmsg 2>/dev/null
+# 1. let Android save state (best effort; the system may already be down)
+if [ -x /system/bin/am ]; then
+	/bin/timeout 30 /system/bin/am broadcast \
+		-a android.intent.action.ACTION_SHUTDOWN >/dev/null 2>&1
+fi
+sleep 2
+# 2. stop Android: SIGTERM, then SIGKILL.  Never PID 1 (the bring-up init),
+#    this script, or its parent (powerkey).
+for sig in TERM KILL; do
+	for p in /proc/[0-9]*; do
+		pid=${p#/proc/}
+		[ "$pid" = "1" ] && continue
+		[ "$pid" = "$$" ] && continue
+		[ "$pid" = "$PPID" ] && continue
+		kill -$sig "$pid" 2>/dev/null
+	done
+	[ "$sig" = TERM ] && sleep 2
+done
+# 3. persist /data and flush the card
+[ -x /bin/dataflush ] && /bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
+sync
+sleep 1
+# 4. power off (kernel pm_power_off -> MCU)
+echo "shutdown: power off" > /dev/kmsg 2>/dev/null
+poweroff -f
+SD
+		chmod 755 /bin/shutdown
+		say "clean shutdown helper installed (/bin/shutdown)"
+		if [ "$EXT4" = 1 ]; then
+			# /data is a directory on the ext4 partition, so there is no
+			# tar snapshot to write; /bin/dataflush is the sync-only
+			# version (installed above).  Do not arm a 60 s timer that
+			# would just stat the whole tree.
+			say "/data is ext4: no tar saver (lid close and shutdown sync)"
+		else
+		# periodic save: cheap when nothing changed (one find), so a hard
+		# power-off loses at most about a minute of state
+		(
+			while true; do
+				sleep 60
+				/bin/dataflush periodic
+			done
+		) >> "$LOGDIR/dataflush.log" 2>&1 &
+		say "data saver armed (/data -> android/@@DATATAR@@ + apps tar, every 60 s when changed, on lid close and on shutdown)"
+		fi
+		mount -t tmpfs none /cache 2>/dev/null
+		# Keep /data/dalvik-cache on /data (persistent): dexopt then only runs
+		# once and survives reboots.  Also lift the system limits dalvik can
+		# hit (dsms of file-max, nr_open, max_map_count, overcommit).
+		mkdir -p /data/dalvik-cache 2>/dev/null
+		# CM7.2 routes /system dex through /cache/dalvik-cache (installd's
+		# DALVIK_SYSTEM_CACHE_PREFIX) and its early helper VMs look in
+		# $ANDROID_CACHE == /cache.  The port keeps one cache on /data, so make
+		# /cache/dalvik-cache an alias of it.  That way every path - the VM's
+		# libdex lookup, installd, and the port's own pre-dexopt - is the same
+		# directory, with or without dalvik.vm.dexopt-data-only.  Android's init
+		# later mkdir()s /cache/dalvik-cache; that EEXISTs on the symlink and
+		# leaves it in place (its chown/chmod follow the link to /data).
+		rm -rf /cache/dalvik-cache 2>/dev/null
+		ln -s /data/dalvik-cache /cache/dalvik-cache 2>/dev/null
+		# Persist the root pre-dexopt result across boots.  /data is a tmpfs, so
+		# without this every boot re-runs the ~100 s framework/app pre-dexopt.
+		# The tar is written only right after a *successful* pre-dexopt, before
+		# Android's own installd can leave a 0xff DexOptHeader in the cache, so
+		# it is exactly the cache the framework expects.  The pre-dexopt loop
+		# re-checks every entry's magic anyway, so a stale tar self-heals.
+		DALVIK_TAR=/mnt/sd/android/dalvik.tar
+		DALVIK_RESTORED=0
+		DALVIK_DIRTY=0
+		# The tar is only valid for the system.img it was made from: a rebuilt
+		# framework jar next to a stale framework dex makes every installd dexopt
+		# SIGSEGV ("Unable to get provider ...SettingsProvider", boot loop).  So
+		# remember the image's size+mtime beside the tar and drop the tar when
+		# the image changed (or the tar predates this check).
+		SYSSIG=$(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)
+		if [ -f "$DALVIK_TAR" ] && [ "$(cat "$DALVIK_TAR.sig" 2>/dev/null)" != "$SYSSIG" ]; then
+			say "android/system.img changed since dalvik.tar was saved: dropping the stale tar"
+			rm -f "$DALVIK_TAR" "$DALVIK_TAR.sig"
+		fi
+		if [ "$EXT4" != 1 ] && \
+		   [ ! -s /data/dalvik-cache/system@framework@core.jar@classes.dex ] && \
+		   [ -f "$DALVIK_TAR" ]; then
+			if tar xf "$DALVIK_TAR" -C /data 2>/dev/null; then
+				DALVIK_RESTORED=1
+				say "restored /data/dalvik-cache from android/dalvik.tar (skip pre-dexopt)"
+			else
+				say "dalvik.tar restore FAILED; pre-dexopt will rebuild"
+			fi
+		fi
+		# ---- boot pre-dexopt decision ------------------------------------
+		# The pass below (root VMs running /system/bin/dexopt) is a workaround
+		# for installd's non-root dexopt SIGSEGV.  fix-installd.sh patches that
+		# child to stay root and writes /system/etc/cyano3ds-installd-dexopt-root
+		# into the image; a from-source CM7 gets the same file from the device
+		# tree.  With the patch and a persistent ext4 /data, PackageManager can
+		# dexopt only the apps that changed, through installd, so the boot no
+		# longer has to re-dexopt the whole system after a card APK swap (the
+		# ~20-35 min pass on a cold /data).  Keep the pass when /data is
+		# tmpfs (its dalvik.tar cache depends on it) and on images without the
+		# marker.  Card flags:
+		#   CYANO3DS/nopredexopt   force the skip (bring-up only)
+		#   CYANO3DS/predexopt     force the pass
+		PRE_DEXOPT=1
+		if [ "$EXT4" = 1 ] && \
+		   [ -f /system/etc/cyano3ds-installd-dexopt-root ]; then
+			PRE_DEXOPT=0
+		fi
+		[ -f /mnt/sd/CYANO3DS/nopredexopt ] && PRE_DEXOPT=0
+		[ -f /mnt/sd/CYANO3DS/predexopt ] && PRE_DEXOPT=1
+		if [ "$PRE_DEXOPT" = 0 ]; then
+			say "pre-dexopt skipped (ext4 /data + patched installd: PackageManager dexopts what changed)"
+		fi
+		# On ext4 /data/dalvik-cache survives across boots, but /system does not
+		# necessarily: the installer can replace system.img and re-copy /system
+		# while leaving /data (and its odex files) untouched.  A stale-but-valid
+		# odex is skipped by the pre-dexopt below (magic byte only), so
+		# PackageManager asks installd to re-dexopt it as the app uid, which
+		# SIGSEGVs on this port; SettingsProvider then never registers and
+		# PowerManagerService NPEs -> system_server boot loop, bottom screen
+		# black.  Fingerprint the actual /system jars/APKs (name, size, mtime)
+		# and drop all framework/app odexes when it changes.  The tar check
+		# above only covers the FAT /data case, so do this for both.
+		# The installer copies /system with `cp -a`, which keeps the files'
+		# own timestamps, so name+size+mtime alone can be identical across two
+		# *different* builds (a reinstall with a fresh image did exactly that: new
+		# system.img, same signature, stale VM-build-19 odex left in place ->
+		# the boot loop below).  So also pin the card image itself (size+mtime
+		# change whenever the user drops a new android/system.img) and the
+		# build config, which is hashed by content.
+		# The manual invalidation below exists only because the pre-dexopt
+		# loop trusts a cache's magic byte and would reuse a stale odex.  With
+		# the pass skipped (PRE_DEXOPT=0) the framework's own dependency
+		# check invalidates the cache and installd re-dexopts it as root, so
+		# the signatures are not needed - and must not run, or every card APK
+		# swap would drop all 73 framework/system odexes again.
+		if [ "$PRE_DEXOPT" = 1 ]; then
+			SYSTEM_ODEX_SIG=/data/dalvik-cache/.system-odex.sig
+			SYSTEM_ODEX_SIG_NEW=/tmp/system-odex.sig
+			{
+				echo "image $(stat -c '%s %Y' /mnt/sd/android/system.img 2>/dev/null)"
+				[ -f /system/build.prop ] && busybox md5sum /system/build.prop
+				# -s: /system/app is a tmpfs that holds empty placeholders which are
+				# then bind-mounted over from the ext4 tree or the card.  A failed
+				# bind leaves a 0-byte file whose mtime is this boot's clock, which
+				# would make the signature differ on every boot and re-dexopt the
+				# whole system each time.  Such files never have an odex anyway.
+				for f in /system/framework/*.jar /system/app/*.apk; do
+					[ -s "$f" ] || continue
+					echo "$(basename "$f") $(stat -c '%s %Y' "$f" 2>/dev/null)"
+				done
+			} > "$SYSTEM_ODEX_SIG_NEW" 2>/dev/null
+			if [ -s "$SYSTEM_ODEX_SIG_NEW" ] && \
+			   [ "$(cat "$SYSTEM_ODEX_SIG_NEW")" != "$(cat "$SYSTEM_ODEX_SIG" 2>/dev/null)" ]; then
+				n=0
+				for c in /data/dalvik-cache/system@app@*@classes.dex \
+					  /data/dalvik-cache/system@framework@*@classes.dex; do
+					[ -f "$c" ] || continue
+					rm -f "$c" 2>/dev/null
+					n=$((n+1))
+				done
+				cp -f "$SYSTEM_ODEX_SIG_NEW" "$SYSTEM_ODEX_SIG" 2>/dev/null
+				DALVIK_DIRTY=1
+				say "  /system jars/apps changed -> dropped $n stale odex cache(s) for re-dexopt"
+			fi
+			# The card APKs override the baked-in ones, so a restored odex for such
+			# an app can belong to a *different* APK version.  The pre-dexopt only
+			# checks the cache's magic byte, so a stale-but-valid odex is skipped and
+			# the framework then asks installd to re-dexopt - which SIGSEGVs on this
+			# port (status=0x000b) and the app cannot load (Angry Birds: 1.5.3 card
+			# APK vs 2.1.1 baked, ClassNotFoundException).  Keep a signature of the
+			# card APK set in the cache dir; when it changes drop those odex files so
+			# the root pre-dexopt rebuilds them (and the tar is re-saved).
+			CARD_SIG_FILE=/data/dalvik-cache/.card-apps.sig
+			CARD_SIG_NEW=/tmp/card-apps.sig
+			: > "$CARD_SIG_NEW" 2>/dev/null
+			for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
+				[ -f "$apk" ] || continue
+				echo "$(basename "$apk") $(stat -c %s "$apk" 2>/dev/null) $(stat -c %Y "$apk" 2>/dev/null)" >> "$CARD_SIG_NEW"
+			done
+			if [ -s "$CARD_SIG_NEW" ] && \
+			   [ "$(cat "$CARD_SIG_NEW")" != "$(cat "$CARD_SIG_FILE" 2>/dev/null)" ]; then
+				n=0
+				while read -r bn _rest; do
+					# normalize like install_card_apps: the dalvik-cache key uses
+					# the installed name (extension forced to lower-case .apk),
+					# not the card's original case (GLTEST.APK -> GLTEST.apk)
+					obn=${bn}; obn=${obn%.*}.apk
+					rm -f "/data/dalvik-cache/system@app@$obn@classes.dex" 2>/dev/null
+					n=$((n+1))
+				done < "$CARD_SIG_NEW"
+				cp -f "$CARD_SIG_NEW" "$CARD_SIG_FILE" 2>/dev/null
+				DALVIK_DIRTY=1
+				say "  card APK set changed -> dropped $n card odex cache(s) for re-dexopt"
+			fi
+		fi
+		# AMS's prepareTraceFile(false) does not create this directory, and
+		# Android's init.rc has no `mkdir /data/anr` either - so create it here,
+		# owned by system and writable by it.  Dalvik (uid 1000) opens
+		# /data/anr/traces.txt itself on SIGQUIT; a root-owned 0644 file would
+		# make that open() fail with EACCES and lateprobe's kill -3 would
+		# produce nothing.
+		mkdir -p /data/anr 2>/dev/null
+		chown 1000:1000 /data/anr 2>/dev/null
+		# world-writable: Android's Signal Catcher writes the SIGQUIT thread dump
+		# *in the receiving process*, and app processes (uid 100NN) are not in
+		# the system group - 0770 made every lateprobe java dump fail with
+		# EACCES ("Unable to open stack trace file '/data/anr/traces.txt'").
+		chmod 0777 /data/anr 2>/dev/null
+		rm -f /data/anr/traces.txt 2>/dev/null
+		# GBCoid's Game Boy gamepad bindings.  Its built-in defaults map Game Boy
+		# A/B to Android SEARCH/BACK (or, when it thinks a QWERTY keyboard is
+		# attached, to P/O), which do not match this port's codes; and BACK is
+		# also intercepted by EmulatorActivity.onKeyDown() for the quit dialog.
+		# So on an unmodified GBCoid only the D-pad works.  Seed the app's
+		# SharedPreferences with the bindings that match port/scripts/fix-buttons.py;
+		# an explicit pref overrides the built-in default regardless of the
+		# qwerty/non-qwerty branch the app takes.
+		GBC_DIR=/data/data/com.androidemu.gbc
+		GBC_PREFS="$GBC_DIR/shared_prefs/com.androidemu.gbc_preferences.xml"
+		seed_gbc_keys() {
+			mkdir -p "$GBC_DIR/shared_prefs" 2>/dev/null
+			cat > "$GBC_PREFS" <<'GBCXML'
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <int name="gamepad_A" value="23" />
+    <int name="gamepad_B" value="62" />
+    <int name="gamepad_select" value="61" />
+    <int name="gamepad_start" value="66" />
+    <int name="gamepad_A_turbo" value="71" />
+    <int name="gamepad_B_turbo" value="72" />
+</map>
+GBCXML
+			# keep the app's ownership so it can rewrite the file itself later
+			ref=$(stat -c '%u:%g' "$GBC_DIR" 2>/dev/null)
+			[ -n "$ref" ] && chown "$ref" "$GBC_PREFS" 2>/dev/null
+			chmod 0666 "$GBC_PREFS" 2>/dev/null
+		}
+		if [ -d "$GBC_DIR" ]; then
+			seed_gbc_keys
+			say "GBCoid: seeded Game Boy gamepad key bindings"
+		else
+			say "GBCoid: no data dir yet; will seed keys when it appears"
+		fi
+		# GBCoid's Emulator.java hardcodes its engine path as
+		# /data/data/<pkg>/lib/lib<engine>.so.  It is a *system* app here, so its
+		# native libraries live in /system/lib and the private lib dir is empty ->
+		# "Cannot load .../lib/libgbc.so" and the emulator dies with SIGSEGV when
+		# it then dereferences the NULL engine.  Wait for the framework to create
+		# the app's data dir (so its owner stays correct) and link the engine
+		# libraries into it.
+		if [ -f /system/lib/libgbc.so ]; then
+			(
+				i=0
+				while [ $i -lt 180 ]; do
+					d=/data/data/com.androidemu.gbc
+					if [ -d "$d" ]; then
+						mkdir -p "$d/lib" 2>/dev/null
+						for l in libgbc.so libemumedia.so libemu.so; do
+							[ -f "/system/lib/$l" ] && ln -sfn "/system/lib/$l" "$d/lib/$l"
+						done
+						chmod 0755 "$d/lib" 2>/dev/null
+						ls -l "$d/lib" > /mnt/probe/gbc-lib.log 2>&1
+						cp /mnt/probe/gbc-lib.log "$LOGDIR/gbc-lib.log" 2>/dev/null
+						seed_gbc_keys
+						say "GBCoid: engine libs linked and gamepad keys seeded"
+						break
+					fi
+					i=$((i+1))
+					sleep 5
+				done
+			) >/dev/null 2>&1 &
+			say "GBCoid: engine libs will be linked into /data/data/com.androidemu.gbc/lib"
+		fi
+		if [ "$EXT4" = 1 ]; then
+			say "/data/dalvik-cache is on ext4 (persistent, no seeding)"
+		else
+			say "data/dalvik-cache seeded into /data (tmpfs)"
+		fi
+		for kv in "fs/file-max 200000" "fs/nr_open 200000" \
+			  "vm/max_map_count 1048576" "vm/overcommit_memory 1"; do
+			f=/proc/sys/${kv% *}
+			echo "${kv#* }" > "$f" 2>/dev/null && \
+				say "  $f = $(cat $f)" || say "  $f: cannot set"
+		done
+		say "free space:"
+		df -h /system /data /data/dalvik-cache /cache 2>/dev/null | tee -a "$LOGF"
+		mkdir -p /dev/graphics /dev/input 2>/dev/null
+		[ -e /dev/fb1 ] && ln -sf /dev/fb1 /dev/graphics/fb0
+		sync
+		say ""
+		say "=== starting @@ANDROID_NAME@@ init (as a child, not PID 1) ==="
+		# Console off from here on: the top-screen fbcon is a slow,
+		# software, rotated 24bpp framebuffer and every printk that reaches
+		# it holds console_lock for a long time; SurfaceFlinger's fb ioctls
+		# (FBIOPUT_VSCREENINFO / FBIOPAN_DISPLAY) take the *same* lock, so
+		# console output and the compositor would serialise against each
+		# other on the single CPU.  Messages are still stored in the kernel
+		# ring buffer, so kmsgdump keeps writing them all to kmsg.log on the
+		# SD; only the slow console rendering is muted.  KERN_EMERG (level 0)
+		# still prints, so a panic/oops remains visible on the top screen.
+		echo 1 > /proc/sys/kernel/printk 2>/dev/null
+		say "(console output muted now; the full log continues in CYANO3DS/)"
+		# dalvik's first GC allocates the mark stack with ashmem; if the
+		# process is short of file descriptors that fails.  Show the limit
+		# and raise it for everything we spawn.
+		say "fd limit before: $(ulimit -n 2>/dev/null)"
+		ulimit -n 65535 2>/dev/null && say "fd limit now: $(ulimit -n 2>/dev/null)"
+		cat /proc/sys/fs/file-nr 2>/dev/null | sed 's/^/  file-nr: /'
+		# ------------------------------------------------------------------
+		# Battery for BatteryService.
+		#
+		# Gingerbread/CM7's BatteryService walks /sys/class/power_supply/*,
+		# reads each subdirectory's `type` file and picks the Battery/Mains/
+		# USB entries.  The kernel's MCU charger driver already registers
+		# BAT0 (type=Battery) and ADP0 (type=Mains) from the real MCU
+		# registers, so the status-bar indicator shows the actual charge.
+		#
+		# The legacy BatteryService from older releases instead reads fixed legacy names
+		# (/sys/class/power_supply/battery/...) and finds nothing when only
+		# BAT0/ADP0 exist.  Only if no real battery device is present, fall
+		# back to a fake tmpfs that carries *both* the legacy names and
+		# their `type` files, so every BatteryService variant still gets a
+		# (healthy, charged) battery instead of the "connect charger"
+		# warning.  With the real MCU battery there is no shim.
+		# ------------------------------------------------------------------
+		if [ -e /sys/class/power_supply/BAT0 ] || [ -e /sys/class/power_supply/battery ]; then
+			say "power_supply: real MCU battery in use: $(ls /sys/class/power_supply 2>/dev/null | tr '\n' ' ')"
+			for d in /sys/class/power_supply/*; do
+				[ -d "$d" ] || continue
+				say "  $(basename "$d"): type=$(cat "$d/type" 2>/dev/null) capacity=$(cat "$d/capacity" 2>/dev/null) status=$(cat "$d/status" 2>/dev/null) online=$(cat "$d/online" 2>/dev/null)"
+			done
+		elif ! grep -q " /sys/class/power_supply " /proc/mounts 2>/dev/null; then
+			if mount -t tmpfs none /sys/class/power_supply 2>/dev/null; then
+				mkdir -p /sys/class/power_supply/battery \
+					 /sys/class/power_supply/ac \
+					 /sys/class/power_supply/usb
+				echo "Battery" > /sys/class/power_supply/battery/type
+				echo 1   > /sys/class/power_supply/battery/present
+				echo 100 > /sys/class/power_supply/battery/capacity
+				echo 4200 > /sys/class/power_supply/battery/batt_vol
+				echo 4200000 > /sys/class/power_supply/battery/voltage_now
+				echo 250 > /sys/class/power_supply/battery/batt_temp
+				echo 250 > /sys/class/power_supply/battery/temp
+				echo "Full"     > /sys/class/power_supply/battery/status
+				echo "Good"     > /sys/class/power_supply/battery/health
+				echo "Li-ion"   > /sys/class/power_supply/battery/technology
+				echo "Mains" > /sys/class/power_supply/ac/type
+				echo 1 > /sys/class/power_supply/ac/online
+				echo "USB" > /sys/class/power_supply/usb/type
+				echo 0 > /sys/class/power_supply/usb/online
+				say "power_supply shim: no real battery found; faked (type=Battery/Mains/USB)"
+			else
+				say "power_supply shim: tmpfs mount FAILED"
+			fi
+		fi
+		# ------------------------------------------------------------------
+		# Give Android a real /dev: a tmpfs that we populate.
+		#
+		# Android's init mknod()s /dev/__kmsg__ and /dev/__null__
+		# itself and logs through the former; devtmpfs refuses
+		# userspace-created device nodes, so on devtmpfs that mknod
+		# fails, klog_fd stays -1 and *every* message init produces is
+		# thrown away.  A tmpfs allows
+		# mknod, so we mount one and populate the nodes Android
+		# expects; init inherits it because its own tmpfs mount is
+		# disabled by the tmpfx patch (build-cm7-source.sh).
+		# ------------------------------------------------------------------
+		say "--- preparing /dev (tmpfs, populated by hand) ---"
+		mount -t tmpfs none /dev 2>/dev/null || say "  tmpfs mount on /dev FAILED"
+		mkdir -p /dev/pts /dev/socket /dev/graphics /dev/input /dev/block 2>/dev/null
+		# Mount devpts before Android's init does: this 2.6.35 kernel takes the
+		# slave uid/gid/mode from the MOUNT options (no per-opener grantpt), so
+		# 0620/gid=5 would leave pty slaves unopenable by app uids.  This is a
+		# single-user port; make slaves and ptmx world readable/writable so
+		# AndroidTerm can open both.  Android's init does NOT get EBUSY here:
+		# it stacks a second devpts mount with mode=600,ptmxmode=000 on top of
+		# ours.  This watcher re-applies our options to whichever mount is on
+		# top (that is what /dev/pts resolves to) and only reports success once
+		# /dev/pts/ptmx is really 0666 on a stack of >= 2 mounts, so it also
+		# heals the case where our own mount failed or the order flipped.
+		mount -t devpts devpts /dev/pts -o mode=0666,ptmxmode=0666 || true
+		chmod 0666 /dev/pts/ptmx 2>/dev/null
+		(
+			n=0
+			while [ "$n" -lt 180 ]; do
+				c=$(grep -c 'devpts /dev/pts devpts' /proc/mounts 2>/dev/null)
+				c=${c:-0}
+				m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				if [ "$m" != "666" ]; then
+					mount -o remount,mode=0666,ptmxmode=0666 devpts /dev/pts 2>/dev/null
+					chmod 0666 /dev/pts/ptmx 2>/dev/null
+					m=$(stat -c %a /dev/pts/ptmx 2>/dev/null)
+				fi
+				if [ "$m" = "666" ] && [ "$c" -ge 2 ]; then
+					say "devpts: $c mounts on /dev/pts, top one mode=666,ptmxmode=666"
+					break
+				fi
+				n=$((n+1))
+				sleep 1
+			done
+		) &
+		# the static "mem" devices: they announce no uevent, so nothing else
+		# would create them
+		mknod /dev/null    c 1 3  2>/dev/null
+		mknod /dev/zero    c 1 5  2>/dev/null
+		mknod /dev/full    c 1 7  2>/dev/null
+		mknod /dev/random  c 1 8  2>/dev/null
+		mknod /dev/urandom c 1 9  2>/dev/null
+		mknod /dev/kmsg    c 1 11 2>/dev/null
+		mknod /dev/tty     c 5 0  2>/dev/null
+		mknod /dev/console c 5 1  2>/dev/null
+		mknod /dev/tty0    c 4 0  2>/dev/null
+		mknod /dev/ptmx    c 5 2  2>/dev/null
+		# Apps open /dev/ptmx to make a terminal; with the default 0644 root only
+		# the root shell could, so every app's pty open failed.  ueventd would set
+		# this on stock Android, and the port has no ueventd.
+		chmod 0666 /dev/ptmx 2>/dev/null
+		# Gingerbread's init blocks up to COMMAND_RETRY_TIMEOUT (5 s) waiting for
+		# /dev/.coldboot_done, which stock ueventd creates.  The port disables
+		# ueventd (it hand-builds /dev), so provide the file to skip the wait.
+		# Do NOT pre-create /dev/__kmsg__ or /dev/__null__: GB init only enables
+		# its kmsg log when its own mknod() succeeds, and open_devnull_stdio()
+		# exit(1)s when it does not.
+		: > /dev/.coldboot_done
+		# Everything else comes from sysfs.  Explicit enumeration, no find:
+		# busybox' find needs CONFIG_FEATURE_FIND_NAME for -name, which this
+		# static busybox does not have; use explicit enumeration, no find.
+		# Misc device numbers come from /proc/misc.  Do NOT guess sysfs
+		# paths: the logger registers names containing '/' (log/main), so
+		# map them explicitly to /dev/log/* below.
+		say "  /proc/misc: $(tr '\n' ' ' < /proc/misc)"
+		say "  /sys/class/misc: $(ls /sys/class/misc 2>&1 | tr '\n' ' ')"
+		mkdir -p /dev/log 2>/dev/null
+		# Misc device names are kernel-side identifiers: binder, ashmem and
+		# log_main/log_events/log_radio (the 2009 ABI), mapped to
+		# /dev/log/main etc. below. A "log/main" name matches no Android
+		# init special case and would create /dev/main instead.
+		for m in binder ashmem alarm ctr_cam log_main log_events log_radio; do
+			case "$m" in
+				log_*) dev="/dev/log/${m#log_}" ;;
+				*)     dev="/dev/$m" ;;
+			esac
+			mm=$(awk -v n="$m" '$2 == n { print $1; exit }' /proc/misc 2>/dev/null)
+			[ -n "$mm" ] || continue
+			[ -c "$dev" ] || mknod "$dev" c 10 "$mm" 2>/dev/null
+		done
+		# The Android kernel interfaces must be world-accessible: zygote opens
+		# /dev/ashmem as root for the heap, then the GC (possibly after a
+		# setuid to system/uid 1000) opens it again for the mark stack.
+		# Keep re-applying the mode in the background - Android's own init can
+		# re-create device nodes - and log it so an EACCES can be told apart
+		# from a uid problem.
+		# /dev/alarm: AlarmManagerService (system_server, uid 1000) opens it O_RDWR
+		chmod 0666 /dev/binder /dev/ashmem /dev/alarm 2>/dev/null
+		# /dev/ctr_cam: the camera HAL runs in mediaserver (uid media)
+		chmod 0666 /dev/ctr_cam 2>/dev/null
+		chmod 0666 /dev/log/main /dev/log/events /dev/log/radio 2>/dev/null
+		# system_server (uid 1000) must be able to read/write /dev/urandom and
+		# open /dev/tty0; SurfaceFlinger also opens it.
+		chmod 0666 /dev/urandom /dev/random /dev/tty0 /dev/fb0 /dev/fb1 2>/dev/null
+		chmod 0755 /dev 2>/dev/null
+		mount -o remount,dev /dev 2>/dev/null
+		DEVLOG="$LOGDIR/devmode.log"
+		[ -n "$DIAG" ] && (
+			while true; do
+				# Hedge: if anything remounts /dev with nodev, opening *any*
+				# device node returns EACCES even for root (may_open_dev()).
+				mount -o remount,dev /dev 2>/dev/null
+				chmod 0755 /dev 2>/dev/null
+				chmod 0666 /dev/ashmem /dev/binder 2>/dev/null
+				chmod 0666 /dev/log/main /dev/log/events /dev/log/radio 2>/dev/null
+				chmod 0666 /dev/urandom /dev/random /dev/tty0 /dev/fb0 /dev/fb1 2>/dev/null
+				chmod 0666 /dev/snd/* 2>/dev/null
+				for f in /dev/input/event*; do chmod 0666 "$f" 2>/dev/null; done
+				ls -ld /dev /dev/ashmem /dev/binder /dev/log/main 2>&1 \
+					| sed 's/^/devmode: /' >> "$DEVLOG"
+				grep -E " /dev " /proc/mounts 2>/dev/null \
+					| sed 's/^/devmode-mount: /' >> "$DEVLOG"
+				# Only log the /dev state occasionally: frequent SD writes from
+				# here have coincided with storage-related freezes.
+				sleep 30
+			done
+		) &
+		for i in 0 1 2 3; do
+			s="/sys/class/graphics/fb$i/dev"
+			[ -e "$s" ] || continue
+			mm=$(cat "$s")
+			[ -c "/dev/fb$i" ] || mknod "/dev/fb$i" c "${mm%%:*}" "${mm##*:}" 2>/dev/null
+		done
+		for i in 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+			s="/sys/class/input/event$i/dev"
+			[ -e "$s" ] || continue
+			mm=$(cat "$s")
+			[ -c "/dev/input/event$i" ] || mknod "/dev/input/event$i" c "${mm%%:*}" "${mm##*:}" 2>/dev/null
+			# mknod creates these root-only (or the underlying devtmpfs did),
+			# so system_server (uid 1000) cannot open e.g. the physical Home
+			# button's event4 ("Permission denied" in the EventHub log).
+			chmod 0666 "/dev/input/event$i" 2>/dev/null
+		done
+		# The sensors HAL runs in system_server (uid system).  IIO's raw and
+		# scale attributes are world-readable, but the enable attribute is
+		# 0644 root, so system_server could not switch the accelerometer or
+		# gyroscope on.  ueventd would normally do this and the port has no
+		# ueventd, so open both enable attributes up here.
+		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
+			[ -e "$f" ] || continue
+			chmod 0666 "$f" 2>/dev/null
+		done
+		# The lights HAL runs in system_server (uid 1000) and writes the
+		# Settings brightness level to both kernel backlight class devices
+		# so the top console and the bottom Android screen stay equally
+		# bright.  Those class files are 0644 root and the port has no
+		# ueventd, so open both up here.
+		chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
+		chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
+		# The gyroscope does not read zero while sitting still (this unit
+		# shows about (-29, +10, -31) LSB, i.e. 2 deg/s), and Android would
+		# integrate that offset forever: a game's aim walks across the screen
+		# with the console on the table.  /bin/gyrocal averages a still
+		# period, writes the offset into in_anglvel_*_calibbias - which the
+		# driver subtracts from every read - and keeps it on the card, so a
+		# boot where the console is being handled still starts from the last
+		# known-good offset instead of none.
+		if [ -x /bin/gyrocal ]; then
+			/bin/gyrocal 2>&1 | while IFS= read -r line; do say "$line"; done
+		fi
+		# ALSA sound nodes.  ctr_snd.c registers an ALSA PCM card, but the
+		# Android ueventd is disabled (the port hand-builds /dev), so nothing
+		# would otherwise create /dev/snd/*.  Enumerate the sound class:
+		# controlC0, pcmC0D0p and timer each expose a dynamic major:minor in
+		# their sysfs `dev` attribute (ALSA minors are not fixed).
+		mkdir -p /dev/snd 2>/dev/null
+		for s in /sys/class/sound/*; do
+			[ -e "$s/dev" ] || continue
+			n=$(basename "$s")
+			mm=$(cat "$s/dev")
+			[ -c "/dev/snd/$n" ] || mknod "/dev/snd/$n" c "${mm%%:*}" "${mm##*:}" 2>/dev/null
+		done
+		# mediaserver (the ALSA HAL's home) runs as root here, but keep the
+		# nodes world-accessible just like the framebuffers and inputs.
+		chmod 0666 /dev/snd/* 2>/dev/null
+		say "  /dev/snd: $(ls /dev/snd 2>/dev/null | tr '\n' ' ')"
+		# Diagnostic boots: dump raw events from the dedicated touchscreen node
+		# ("Nintendo 3DS touchscreen", classes=0x4 in EventHub).  Flushed per
+		# event so the log survives even if the system later freezes.  tsdump
+		# scans /dev/input itself, so it does not depend on the evdev minor
+		# that probe order produced.
+		if [ -n "$DIAG" ] && [ -x /bin/tsdump ] && [ -d /dev/input ]; then
+			tsdump >> "$LOGDIR/tsdump.log" 2>&1 &
+			say "tsdump running on the touchscreen -> tsdump.log"
+		fi
+		# Visible touch marker on the TOP screen (fb0): lets us confirm the touch
+		# lands where the finger is, independently of Android and of the bottom
+		# screen (which SurfaceFlinger owns).
+		if [ -n "$DIAG" ] && [ -x /bin/tsmark ] && [ -e /dev/fb0 ] && [ -d /dev/input ]; then
+			tsmark /dev/fb0 >> "$LOGDIR/tsmark.log" 2>&1 &
+			say "tsmark running (touch marker on the top screen)"
+		fi
+		# The touchscreen driver (Octoblimp's android3ds-touch) turns the raw
+		# 12-bit ADC value into a pixel with a two-point linear calibration
+		# per axis; its built-in points assume the glass spans raw 256..3840,
+		# which is a guess, so taps drift towards whichever side of the
+		# screen the real span disagrees with.  CYANO3DS/touch-cal
+		# ("x0 x1 y0 y1": raw at screen x16, x303, y16, y223) is what tscal
+		# measures on this unit (see the calibrate step below); it is fed to
+		# the driver's module parameters on every boot.  No file = the
+		# driver's defaults.  (No extension on purpose: boot rotates every
+		# *.log/*.txt/*.bin in CYANO3DS/ away.)  The orientation is fixed in
+		# the driver.
+		TP=/sys/module/touch/parameters
+		if [ -f "$LOGDIR/touch-cal" ] && [ -e $TP/cal_x0_raw ]; then
+			read CX0 CX1 CY0 CY1 CXX < "$LOGDIR/touch-cal" 2>/dev/null
+			case "$CX0$CX1$CY0$CY1" in
+				''|*[!0-9]*) say "touch calibration: ignoring malformed touch-cal" ;;
+				*)
+					if [ -z "$CXX" ] && [ -n "$CY1" ] &&
+					   [ "$CX1" -gt "$CX0" ] && [ "$CY1" -gt "$CY0" ] &&
+					   [ "$CX0" -ge 1 ] && [ "$CY0" -ge 1 ] &&
+					   [ "$CX1" -le 4094 ] && [ "$CY1" -le 4094 ]; then
+						echo "$CX0" > $TP/cal_x0_raw; echo 16  > $TP/cal_x0_px
+						echo "$CX1" > $TP/cal_x1_raw; echo 303 > $TP/cal_x1_px
+						echo "$CY0" > $TP/cal_y0_raw; echo 16  > $TP/cal_y0_px
+						echo "$CY1" > $TP/cal_y1_raw; echo 223 > $TP/cal_y1_px
+						say "touch calibration: x $CX0..$CX1 (screen 16..303), y $CY0..$CY1 (screen 16..223); driver has x $(cat $TP/cal_x0_raw)..$(cat $TP/cal_x1_raw) y $(cat $TP/cal_y0_raw)..$(cat $TP/cal_y1_raw)"
+					else
+						say "touch calibration: ignoring out-of-range touch-cal"
+					fi
+					;;
+			esac
+		fi
+		# Cheap always-on flip-rate probe: the display driver exposes the flip
+		# count plus the pan/wait/blit counters.  A few bytes every 15 s lets us
+		# see whether the compositor is actually running at the panel rate.
+		if [ -e /proc/ctr_lcd_flips ]; then
+			(
+				while true; do
+					echo "$(date +%H:%M:%S) $(tr '\n' ' ' < /proc/ctr_lcd_flips)" \
+						>> /mnt/probe/flips.log
+					sleep 15
+				done
+			) >/dev/null 2>&1 &
+			say "flip-rate logger armed -> flips.log (every 15s)"
+		fi
+		# Diagnostic boots: once the launcher should be up, dump the window and
+		# activity state to see whether the launcher / battery dialog
+		# windows are visible, touchable and focused, and why a dispatched
+		# touch misses them.  Each call is a binder round trip to a possibly
+		# wedged service, so they run in the background after the boot settles.
+		if [ -n "$DIAG" ] && [ -x /system/bin/dumpsys ]; then
+			(
+				sleep 75
+				timeout 25 /system/bin/dumpsys window         > "$LOGDIR/dumpsys-window.txt"   2>&1
+				timeout 25 /system/bin/dumpsys activity       > "$LOGDIR/dumpsys-activity.txt" 2>&1
+				timeout 25 /system/bin/dumpsys SurfaceFlinger > "$LOGDIR/dumpsys-sf.txt"       2>&1
+				# Power state: mPowerState shows whether the screen timed out
+				# (SCREEN_ON_BIT / SCREEN_BRIGHT_BIT), which gates wake-key and
+				# touch delivery.
+				timeout 25 /system/bin/dumpsys power          > "$LOGDIR/dumpsys-power.txt"   2>&1
+				# Status bar disable flags (mDisabled).
+				timeout 25 /system/bin/dumpsys statusbar      > "$LOGDIR/dumpsys-statusbar.txt" 2>&1
+			) &
+			say "dumpsys window/activity/power probe armed (+75s)"
+		fi
+		# PortHelper: keep the screen awake (IPowerManager.userActivity every 5 s)
+		# and dismiss the keyguard.  Without it PowerManagerService's screen-off
+		# timer fires during music playback / games and WindowManagerService then
+		# drops every touch and consumes every WAKE_DROPPED key (the "screen went
+		# off and it does not accept input" report).  It retries until the window
+		# manager and power service are published, then runs forever; the
+		# supervisor restarts it if the VM dies - unless the user has asked for
+		# a real screen timeout.  A second Dalvik VM resident just to call
+		# userActivity forever also means the screen can never turn off
+		# (battery), so: a card screen-timeout other than -1 keeps the helper
+		# off entirely, and the supervisor polls settings.db and stops the
+		# helper (exiting for good, not restarting it) if a real
+		# screen_off_timeout is set through the Settings UI mid-session.
+		if [ -f /bin/porthelper.jar ] && [ ! -f "$LOGDIR/nohelper" ] && \
+		   [ "${SCREEN_TIMEOUT:--1}" = "-1" ]; then
+			(
+				BCP=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar
+				# let zygote finish its boot-class-path preload first: a second
+				# Dalvik VM starting on the single core at the same time just
+				# makes the boot slower.
+				sleep 20
+				# wait until servicemanager is registered AND "window" is
+				# published before the first getService: one early call gets
+				# BR_DEAD_REPLY and libbinder permanently poisons this VM's
+				# servicemanager BpBinder (mAlive=0), so PortHelper would
+				# otherwise spin in :wait_window on DeadObjectException forever.
+				# `service check` runs in its own app_process, so an early
+				# failure there cannot poison PortHelper's proxy.
+				# 'service check' prints "Service window: found" or
+				# "Service window: not found", so match ': found' and not
+				# plain 'found' (the latter matched "not found" too, which
+				# started PortHelper before the service existed and left it
+				# spinning with DeadObjectException).
+				i=0
+				while [ $i -lt 60 ]; do
+					/system/bin/service check window 2>/dev/null | \
+						grep -q ': found' && break
+					i=$((i+1))
+					sleep 5
+				done
+				sleep 1
+				# A real (non -1) screen_off_timeout in settings.db means the
+				# user wants the screen to be able to turn off: stop the
+				# helper and exit the supervisor instead of restarting it.
+				# Checked before each start and while it runs (the Settings
+				# UI writes the row behind our back).
+				SDB=${SETTINGS_DB:-/data/data/com.android.providers.settings/databases/settings.db}
+				# Only honour a real timeout once -1 has been seen: on a first
+				# boot the provider creates the row with CM7's 60000 default
+				# and the svc-stayon block below rewrites it to -1 a little
+				# later, so treating the first non--1 read as a user choice
+				# would kill the helper on every first boot.
+				SEEN_MINUS1=
+				helper_timeout_set() {
+					[ -f "$SDB" ] && [ -x /system/xbin/sqlite3 ] || return 1
+					sto=$(/system/xbin/sqlite3 "$SDB" \
+						"SELECT value FROM system WHERE name='screen_off_timeout';" \
+						2>/dev/null)
+					case "$sto" in
+						-1) SEEN_MINUS1=1; return 1 ;;
+						''|*[!0-9-]*) return 1 ;;
+						*) [ -n "$SEEN_MINUS1" ] ;;
+					esac
+				}
+				while true; do
+					if helper_timeout_set; then
+						echo "porthelper: screen_off_timeout=$sto set, exiting (no restart)"
+						exit 0
+					fi
+					PATH=/system/bin:$PATH BOOTCLASSPATH="$BCP" \
+						CLASSPATH=/bin/porthelper.jar \
+						/system/bin/app_process /system/bin com.cyano3ds.PortHelper &
+					HPID=$!
+					while kill -0 "$HPID" 2>/dev/null; do
+						sleep 15
+						if helper_timeout_set; then
+							echo "porthelper: screen_off_timeout=$sto set, stopping helper"
+							kill "$HPID" 2>/dev/null
+							wait "$HPID" 2>/dev/null
+							exit 0
+						fi
+					done
+					echo "porthelper: exited, restarting"
+					sleep 5
+				done
+			) > /mnt/probe/porthelper.log 2>&1 &
+			say "PortHelper armed (keep-awake + keyguard, supervised)"
+		elif [ -f /bin/porthelper.jar ] && [ "${SCREEN_TIMEOUT:--1}" != "-1" ]; then
+			say "PortHelper not started (CYANO3DS/screen-timeout=$SCREEN_TIMEOUT: user wants a real screen timeout)"
+		elif [ -f /bin/porthelper.jar ]; then
+			say "PortHelper DISABLED ($LOGDIR/nohelper present)"
+		fi
+		# Screen timeout on the first boot, and the stay-on backup.
+		#
+		# The screen_off_timeout written before system_server starts (above)
+		# needs a settings.db, which the very first boot does not have yet: the
+		# settings provider creates it with CM7's 60 s default, so 60 s after
+		# the last touch the panels go black with the CRT-off animation and
+		# nothing wakes them (POWER is a clean shutdown here).  So once the
+		# power service is up, write the timeout into the fresh
+		# settings.db, then poke PowerManagerService: `svc power stayon true`
+		# makes it write STAY_ON_WHILE_PLUGGED_IN through the settings
+		# provider, which reloads every system setting in the service,
+		# including the screen_off_timeout written behind its back.
+		# On the 3DS's discharging battery the stay-on value itself keeps
+		# nothing on.
+		# `svc` NPEs if it runs before system_server has published "power" (a
+		# fixed wait is too early on CM7), so wait for the service itself, and
+		# retry while svc exits on its own: when it works it never exits (CM6:
+		# ppid 1, 5.7 MB private, for the whole boot).
+		if [ -x /system/bin/svc ]; then
+			(
+				BCP=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar
+				i=0
+				while [ $i -lt 120 ]; do
+					[ -n "$(pidof system_server 2>/dev/null)" ] && break
+					i=$((i+1))
+					sleep 5
+				done
+				i=0
+				while [ $i -lt 90 ]; do
+					# ': found', not 'found': "not found" contains 'found'
+					/system/bin/service check power 2>/dev/null | \
+						grep -q ': found' && break
+					i=$((i+1))
+					sleep 5
+				done
+				sleep 5
+				STO=-1
+				if [ -s "$LOGDIR/screen-timeout" ]; then
+					v=$(card_num_flag "$LOGDIR/screen-timeout")
+					if valid_screen_timeout "$v"; then
+						STO=$v
+					else
+						echo "screen-timeout: '$v' rejected (want -1 or 1..2147483647)"
+					fi
+				fi
+				# The provider creates settings.db when the first client asks for
+				# a setting, which on a first boot is only around "system
+				# ready", after the power service is up: wait for the file and
+				# for the table to be writable.
+				SDB=/data/data/com.android.providers.settings/databases/settings.db
+				i=0
+				while [ $i -lt 60 ]; do
+					if [ -f "$SDB" ] && [ -x /system/xbin/sqlite3 ] && \
+					   /system/xbin/sqlite3 "$SDB" \
+						"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$STO'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_on', '0'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_off', '0'); INSERT OR REPLACE INTO secure (name, value) VALUES ('install_non_market_apps', '1');" 2>/dev/null; then
+						echo "screen_off_timeout=$STO + install_non_market_apps=1 written to the running settings.db at $(date +%T)"
+						break
+					fi
+					i=$((i+1))
+					sleep 5
+				done
+				[ $i -ge 60 ] && echo "screen_off_timeout: settings.db never became writable"
+				try=0
+				while [ $try -lt 4 ]; do
+					try=$((try+1))
+					PATH=/system/bin:$PATH BOOTCLASSPATH="$BCP" \
+						/system/bin/svc power stayon true &
+					SVCPID=$!
+					i=0
+					while [ $i -lt 5 ] && kill -0 "$SVCPID" 2>/dev/null; do
+						i=$((i+1))
+						sleep 5
+					done
+					if kill -0 "$SVCPID" 2>/dev/null; then
+						echo "svc stayon: applied (try $try), reaping it"
+						break
+					fi
+					echo "svc stayon: exited on its own (try $try), retrying"
+					sleep 15
+				done
+				kill "$SVCPID" 2>/dev/null
+			) > "$LOGDIR/svc-stayon.log" 2>&1 &
+			say "screen timeout + svc power stayon true armed (waits for the power service)"
+		fi
+		# No `service call statusbar` watchdog: IStatusBar code 2 is
+		# deactivate/collapse (1=activate, 3=toggle, 4=disable). The fix is
+		# the DISABLE_EXPAND helper above, with the TSC status-bar touch
+		# drop as fallback.
+		# Sample the focused window every 60 s: if the notification shade is
+		# what eats the touches, mCurrentFocus stays TrackingView.
+		if [ -n "$DIAG" ] && [ -x /system/bin/dumpsys ]; then
+			(
+				while true; do
+					sleep 60
+					/system/bin/dumpsys window 2>/dev/null | \
+						grep -E 'mCurrentFocus|mLastFocus' 2>/dev/null
+				done
+			) >> "$LOGDIR/focus.log" 2>&1 &
+			say "focus probe armed (every 60s)"
+		fi
+		for i in 0 1 2 3 4 5 6 7; do
+			s="/sys/class/block/loop$i/dev"
+			[ -e "$s" ] || continue
+			mm=$(cat "$s")
+			[ -b "/dev/loop$i" ] || mknod "/dev/loop$i" b "${mm%%:*}" "${mm##*:}" 2>/dev/null
+		done
+		for b in vda vda1 vdb vdb1 mmcblk0 mmcblk0p1 mmcblk1 mmcblk1p1; do
+			s="/sys/class/block/$b/dev"
+			[ -e "$s" ] || continue
+			mm=$(cat "$s")
+			[ -b "/dev/$b" ] || mknod "/dev/$b" b "${mm%%:*}" "${mm##*:}" 2>/dev/null
+		done
+		# Android's display is fb1 (the kernel console owns fb0)
+		ln -sf /dev/fb1 /dev/graphics/fb0 2>/dev/null
+		ln -sf /dev/fb0 /dev/graphics/fb1 2>/dev/null
+		say "  /dev now has $(ls /dev | wc -l) entries"
+		say "  graphics/fb0: $([ -e /dev/graphics/fb0 ] && echo ok || echo MISSING)"
+		for m in binder ashmem log/main log/events log/radio null zero kmsg console; do
+			[ -e "/dev/$m" ] && say "  /dev/$m present" \
+					   || say "  /dev/$m STILL MISSING"
+		done
+
+		# Smoke-test every kernel interface Android needs *before* handing over, so a
+		# crash in Android's init has an obvious suspect list.
+		if [ -x /bin/androidtest ]; then
+			# Keep a dedicated copy on the card: the tee pipeline can lose
+			# the tail if a test wedges, and this is the first place a
+			# kernel/ABI mismatch shows up.  Bounded: a wedged kernel
+			# interface must not hang the boot before Android starts.
+			timeout 60 androidtest > "$LOGDIR/androidtest.log" 2>&1
+			at_rc=$?
+			[ "$at_rc" -ne 0 ] && \
+				say "androidtest rc=$at_rc (124 = timed out after 60 s; continuing)"
+			cat "$LOGDIR/androidtest.log" | tee -a "$FBTXT" >> "$LOGF"
+		fi
+		# servicemanager is the critical service that crash-loops.  init
+		# zaps service stderr to /dev/null, so run it here directly with
+		# stderr captured: a failure prints its reason, a success blocks in
+		# binder_loop (which is itself the answer).
+		# The standalone servicemanager diagnostic is off by default: Android's
+		# init starts the real one, and this one leaves a stale context manager
+		# around.  Set SM_DIAG=1 in the init to re-enable it.
+		if [ -n "${SM_DIAG:-}" ] && [ -x /system/bin/servicemanager ]; then
+			say ""
+			say "=== diagnostic: servicemanager (5 s, stderr captured) ==="
+			/system/bin/servicemanager > "$LOGDIR/servicemanager.log" 2>&1 &
+			sp=$!
+			sleep 5
+			if kill -0 $sp 2>/dev/null; then
+				kill $sp 2>/dev/null
+				wait $sp 2>/dev/null
+				say "  still running after 5 s -> binder OK, blocked in binder_loop"
+			else
+				wait $sp
+				say "  exited early with status $?"
+			fi
+			say "  --- output ---"
+			cat "$LOGDIR/servicemanager.log" 2>/dev/null | tee -a "$LOGF"
+		fi
+		# Write a file to /data, flush, drop the caches and read it back, to
+		# check the card's write path really persists what the kernel wrote
+		# (loop image on the FAT card, or the ext4 partition when installed).
+		say ""
+		if [ "$EXT4" = 1 ]; then
+			say "=== /data write/verify test ($EXT4DEV ext4 partition) ==="
+		else
+			say "=== /data write/verify test (tmpfs /data, loop image on the SD card) ==="
+		fi
+		# Bounded as one unit: write + sync + drop_caches are exactly the
+		# operations that wedge when the card write path hangs, and this
+		# is a diagnostic, not a gate - a hang here must not stop Android
+		# from starting.  The read-back goes to a tmpfs file first so the
+		# timeout covers it too.
+		wt_out=/mnt/probe/wtest.out
+		: > "$wt_out"
+		timeout 20 sh -c ': > /data/wtest; dd if=/dev/zero of=/data/wtest bs=4096 count=8 2>/dev/null; printf "HEADER!!" | dd of=/data/wtest bs=1 seek=0 conv=notrunc 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; hexdump -C -n 16 /data/wtest 2>/dev/null' \
+			> "$wt_out" 2>&1
+		wt_rc=$?
+		[ "$wt_rc" -ne 0 ] && \
+			say "  /data write test rc=$wt_rc (124 = timed out after 20 s; continuing)"
+		say "  first 16 bytes read back from the device:"
+		[ -s "$wt_out" ] && cat "$wt_out" | tee -a "$LOGF"
+		rm -f /data/wtest 2>/dev/null       # do not litter (ext4) /data
+		# The Froyo HALs run in system_server (uid system): the IIO enable
+		# attributes are 0644 root so it cannot switch the accelerometer or
+		# gyroscope on, and the backlight class files are root-only so the
+		# lights HAL cannot set the brightness.  The port has no ueventd, so
+		# open exactly those up here.  Both panels are controlled by the
+		# Settings slider, so both files are opened.
+		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
+			[ -e "$f" ] || continue
+			chmod 0666 "$f" 2>/dev/null
+		done
+		chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
+		chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
+		# --- late diagnostics ------------------------------------------------
+		# The system freezes hard right when the app processes start doing heavy
+		# SD I/O (loop-mounted /system reads + log writes).  Probe output goes
+		# to a tmpfs file and the single boot flusher copies it to the SD every
+		# 5 s on DIAG boots, so the probes add almost no SD write load.
+		if [ -n "$DIAG" ] && [ -x /bin/lateprobe ]; then
+			: > /mnt/probe/late-diag.txt
+			: > /mnt/probe/late-probe.log
+			# No second flusher here: the single boot flusher (started in the
+			# handover above) mirrors /mnt/probe/* atomically, including these
+			# files, at 5 s on DIAG boots.
+			(
+				n=0
+				while [ $n -lt 300 ]; do
+					/system/bin/service list 2>/dev/null | grep -q SurfaceFlinger && break
+					n=$((n+1))
+					sleep 2
+				done
+				# Keep the periodic snapshot cheap: the app-start race is handled
+				# by /bin/appwatch, which writes straight to the SD card.  Heavy
+				# sysrq-t/Java probes here slow the boot so much that it never
+				# reaches the app at all.
+				/bin/lateprobe sf quick
+				# No periodic SIGQUIT Dalvik thread dumps: each one stops
+				# *every* app thread for up to a second, which shows up as
+				# glitchy, delayed touches.  The kernel-side detectors (hung
+				# task, softlockup, sysrq-t) are there if a hang needs naming.
+				i=0
+				while [ $i -lt 600 ]; do
+					/bin/lateprobe q$i quick
+					i=$((i+1))
+					sleep 30
+				done
+			) >> /mnt/probe/late-probe.log 2>&1 &
+			if [ -x /bin/appwatch ]; then
+				# Deliberately NOT at nice -20: on a single CPU
+				# the /proc scan that fires the moment an app
+				# forks could starve system_server/zygote,
+				# which looks exactly like a freeze.  Its
+				# steady state is cheap (one /proc/loadavg read
+				# and a sleep).
+				/bin/appwatch >/dev/null 2>&1 &
+			fi
+			say "late diagnostics armed (tmpfs-buffered, stack probe on app start)"
+		fi
+		# --- bring-up: pre-dexopt system packages as root ----------------
+		# installd's `dexopt --zip` dies with SIGSEGV (status=0x000b) and
+		# leaves a 0xff DexOptHeader, so system_server cannot load the system
+		# providers and the whole system process crashes (boot loop).  The
+		# boot-classpath jars were optimized by the VM's --dex path and are
+		# fine, so do the --zip optimization here, as root, writing exactly
+		# the cache files system_server expects.
+		#
+		# PRE_DEXOPT=0 (ext4 /data + patched installd, set above) skips this
+		# and lets PackageManager dexopt changed apps through installd.
+		if [ "$PRE_DEXOPT" = 1 ] && \
+		   [ -x /system/bin/dexopt ] && [ -d /data/dalvik-cache ]; then
+			say ""
+			say "=== pre-dexopt of /system/framework + /system/app (as root) ==="
+			export BOOTCLASSPATH=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar
+			# CM7 (2.3.7) resolves the optimized dex of every /system file through
+			# $ANDROID_CACHE/dalvik-cache (libdex/OptInvocation.c) and only falls
+			# back to $ANDROID_DATA/dalvik-cache when dalvik.vm.dexopt-data-only=1.
+			# That property is not set here because Android's init -- which loads
+			# build.prop -- has not started yet.  Point ANDROID_CACHE at /data so
+			# the pre-dexopt VM also looks in (and finds) /data/dalvik-cache, the
+			# directory this loop writes to.  Without it only the bootstrap
+			# core.jar succeeds and every other jar/app dexopt aborts.
+			export ANDROID_CACHE=/data
+			: > /mnt/probe/dexopt.log
+			: > /mnt/probe/dexopt-results.txt
+			ok=0; bad=0; skip=0
+			total=$(ls /system/framework/*.jar /system/app/*.apk 2>/dev/null | wc -l)
+			i=0
+			# Optimize the boot-classpath jars first, in BOOTCLASSPATH order.  A
+			# plain glob runs them alphabetically, so am.jar, bouncycastle.jar,
+			# android.policy.jar ... ran before core.jar had a cache, and their
+			# dexopt aborted (the NoClassDefFoundError path SIGSEGVs).  The
+			# later glob entries then skip the BCP jars as "already valid".
+			# Derive the list from the exported BCP: dexopt cuts the child VM's
+			# classpath just before the jar being optimized, so every earlier
+			# BCP jar must already have a valid odex.
+			BCP_FIRST=""
+			for b in $(echo "$BOOTCLASSPATH" | tr ':' ' '); do
+				[ -f "$b" ] || continue
+				BCP_FIRST="$BCP_FIRST $b"
+			done
+			for src in $BCP_FIRST /system/framework/*.jar /system/app/*.apk; do
+				[ -f "$src" ] || continue
+				i=$((i+1))
+				base=$(basename "$src")
+				# Live progress on the BOTTOM screen: the pre-dexopt is the
+				# longest single phase (~100 s) and looks like a hang otherwise.
+				say "  [$i/$total] $base"
+				case "$src" in
+					/system/framework/*) cache="/data/dalvik-cache/system@framework@$base@classes.dex" ;;
+					*)                   cache="/data/dalvik-cache/system@app@$base@classes.dex" ;;
+				esac
+				if [ -f "$cache" ]; then
+					fb=$(hexdump -C -n 1 "$cache" 2>/dev/null | awk 'NR==1{print $2}')
+					if [ "$fb" = "64" ]; then	# 'd' = valid "dey\n" DexOptHeader
+						skip=$((skip+1))
+						continue
+					fi
+				fi
+				rm -f "$cache"
+				/system/bin/dexopt --zip 3 4 "$src" "" \
+					3<"$src" 4<>"$cache" >> /mnt/probe/dexopt.log 2>&1
+				st=$?
+				echo "$st $src" >> /mnt/probe/dexopt-results.txt
+				if [ "$st" = 0 ]; then ok=$((ok+1)); else bad=$((bad+1)); fi
+			done
+			say "  dexopt: $ok ok, $bad failed, $skip already valid"
+			say "  results (status path):"
+			cat /mnt/probe/dexopt-results.txt | tee -a "$LOGF"
+			say "  /data after pre-dexopt (ENOSPC shows up here):"
+			df -h /data /data/dalvik-cache 2>/dev/null | tee -a "$LOGF"
+			[ -s /mnt/probe/dexopt.log ] && { say "  dexopt.log tail:"; tail -20 /mnt/probe/dexopt.log | tee -a "$LOGF"; }
+			# Save this known-good cache for the next boot.  Also re-save when a
+			# card APK changed and we deliberately dropped its stale odex above
+			# (otherwise the next boot would restore the stale cache again).
+			# On ext4 /data/dalvik-cache survives by itself; writing a 16 MiB
+			# tar to the FAT card for every changed cache would only slow the
+			# boot down.
+			if [ "$EXT4" != 1 ] && \
+			   { [ "$DALVIK_RESTORED" = 0 ] || [ "$DALVIK_DIRTY" = 1 ]; } && \
+			   [ -n "$(ls -A /data/dalvik-cache 2>/dev/null)" ]; then
+				tar cf "$DALVIK_TAR.tmp" -C /data dalvik-cache 2>/dev/null \
+					&& mv -f "$DALVIK_TAR.tmp" "$DALVIK_TAR" \
+					&& echo "$SYSSIG" > "$DALVIK_TAR.sig" \
+					&& say "  saved /data/dalvik-cache -> android/dalvik.tar"
+			fi
+		fi
+		# Kernel-side ALSA PCM probe: open the port's PCM card and push a few
+		# periods through it *before* Android starts, so a hang can be
+		# attributed to the kernel PCM path rather than to CM7's
+		# hardware/alsa_sound HAL.  It is a normal bionic binary out of
+		# /system (the same way the pre-dexopt runs /system/bin/dexopt); the
+		# output goes to tmpfs and the kernel's ctr_lcd_fb watchdog captures a
+		# stall.
+		if [ -x /bin/alsaprobe ]; then
+			say ""
+			say "=== ALSA PCM probe (kernel path, before Android) ==="
+			# Bounded (30 s is far longer than 8 periods take): a wedged
+			# ALSA/I2C path must not black-screen the boot here.
+			LD_LIBRARY_PATH=/system/lib timeout 30 /bin/alsaprobe hw:0,0 \
+				> /mnt/probe/alsaprobe.log 2>&1
+			say "alsaprobe rc=$? (124 = timed out after 30 s)"
+			tail -20 /mnt/probe/alsaprobe.log | tee -a "$LOGF"
+		fi
+		# Leave a clear message on the bottom screen: the renderer is about to be
+		# stopped so Android can own the display, and the first boot then spends
+		# minutes in Dalvik/zygote warm-up with a frozen screen.
+		say ""
+		say "Android is starting now - the first boot takes ~2-3 minutes."
+		say "Do NOT power off: watch the TOP screen - it counts the packages"
+		say "as system_server scans them; the BOTTOM screen shows ADW when ready."
+		# The pause only lets a diag boot's bottom-screen log renderer put
+		# the lines above on screen; a normal boot does not wait it out.
+		[ -n "$DIAG" ] && sleep 4
+		# Stop the log renderer while Android owns the display.  Make sure it
+		# is really gone (the bottom screen showing the boot log later means
+		# fbsay was still drawing, or Android never drew anything).
+		if [ -n "$DIAG" ]; then
+			kill -9 $(pidof fbsay) 2>/dev/null
+			sleep 1
+		fi
+		say "fbsay pids after kill: [$(pidof fbsay)]"
+		# Simple input test (bottom screen): if the card carries
+		# CYANO3DS/inputtest, let the user verify the touchscreen and every
+		# button at the evdev level before Android starts.  Holding START for
+		# ~1.5 s (or the 120 s timeout) continues the boot, so it does not need
+		# a separate build; remove the flag to skip it.  Keeping it before
+		# Android means the UI cannot be the cause of a missing event.
+		if [ -x /bin/inputtest ] && [ -e "$LOGDIR/inputtest" ]; then
+			say "=== input test: tap the box, press every button ==="
+			say "    (hold START ~1.5s, or wait, to continue to Android)"
+			inputtest /dev/fb1 120 > "$LOGDIR/inputtest.log" 2>&1
+			say "input test done -> $LOGDIR/inputtest.log"
+		fi
+		# Touch calibration: take over the bottom screen and measure this
+		# unit's digitizer.  tscal reads the raw ADC values from the driver's
+		# sysfs, fits the two-point calibration per axis, applies it to the
+		# driver at once and saves it to CYANO3DS/touch-cal, which the
+		# steps above feed to the driver on every later boot.  It runs when
+		# the card asks for it (an empty CYANO3DS/calibrate file; removed
+		# again after a good run) and once, by itself, on a card that has no
+		# touch-cal yet.  Nobody tapping the first target is not an
+		# error: it gives up after 30 s and does not ask again by itself
+		# (touch-cal-asked); create CYANO3DS/calibrate to try again.
+		TSCAL_WHY=""
+		[ -e "$LOGDIR/calibrate" ] && TSCAL_WHY="calibrate file"
+		if [ -z "$TSCAL_WHY" ] && [ ! -f "$LOGDIR/touch-cal" ] &&
+		   [ ! -e "$LOGDIR/touch-cal-asked" ]; then
+			TSCAL_WHY="no touch-cal yet"
+		fi
+		if [ -x /bin/tscal ] && [ -n "$TSCAL_WHY" ] && [ -e /sys/module/touch/parameters/cal_x0_raw ]; then
+			# fbsay renders the boot log onto the SAME framebuffer the
+			# calibration targets are drawn on and repaints a page every
+			# few seconds, so a page landing on top of a target hides it
+			# for the whole 30 s timeout.  It is already killed above, but
+			# do it again here (tscal also kills it by name itself, and
+			# repaints its target once a second).
+			kill -9 $(pidof fbsay) 2>/dev/null
+			sleep 1
+			say "tscal ($TSCAL_WHY): tap the five targets on the BOTTOM screen, in order"
+			tscal /dev/fb1 "$LOGDIR/touch-cal" > "$LOGDIR/tscal.log" 2>&1
+			say "tscal: $(tail -1 "$LOGDIR/tscal.log" 2>/dev/null)"
+			: > "$LOGDIR/touch-cal-asked" 2>/dev/null
+			sync
+			# Only a good fit counts: a boot where nobody could see or tap
+			# the targets must not leave a calibrate trigger consumed.
+			if grep -q "applied cal " "$LOGDIR/tscal.log" 2>/dev/null; then
+				rm -f "$LOGDIR/calibrate" 2>/dev/null
+				say "tscal: done"
+			fi
+		fi
+		# ------------------------------------------------------------------
+		# Dalvik-cache layout + optional CM7 JIT toggle.
+		#
+		# CM7.2 (unlike upstream AOSP) routes every /system dex through
+		# $ANDROID_CACHE/dalvik-cache (== /cache/dalvik-cache) unless the
+		# property dalvik.vm.dexopt-data-only=1 (libdex/OptInvocation.c and
+		# frameworks/base/cmds/installd/commands.c).  The port keeps one
+		# /data/dalvik-cache.  build.prop already carries the property, but
+		# /default.prop is loaded by Android's init *before* build.prop, and the
+		# pre-dexopt / helper VMs run even earlier, so set it here too.  Writing
+		# it to /default.prop (rootfs, writable) also fixes the early
+		# app_process helpers (svc/am/service) that otherwise look in /cache.
+		#
+		# Card toggles, because the CM7 JIT is built for armv6-vfp while the
+		# archived prebuilt build's JIT is armv5te:
+		#   CYANO3DS/nojit   -> dalvik.vm.execution-mode=int:fast
+		#   CYANO3DS/usejit  -> dalvik.vm.execution-mode=int:jit
+		for kv in "dalvik.vm.dexopt-data-only=1"; do
+			k=${kv%%=*}
+			sed -i "/^${k}=/d" /default.prop 2>/dev/null
+			echo "$kv" >> /default.prop
+		done
+		if [ -e "$LOGDIR/nojit" ]; then
+			sed -i '/^dalvik.vm.execution-mode=/d' /default.prop 2>/dev/null
+			echo 'dalvik.vm.execution-mode=int:fast' >> /default.prop
+			say "CM7 JIT DISABLED by $LOGDIR/nojit (int:fast)"
+		elif [ -e "$LOGDIR/usejit" ]; then
+			sed -i '/^dalvik.vm.execution-mode=/d' /default.prop 2>/dev/null
+			echo 'dalvik.vm.execution-mode=int:jit' >> /default.prop
+			say "CM7 JIT forced ON by $LOGDIR/usejit (int:jit)"
+		fi
+		export ANDROID_CACHE=/data
+		export ANDROID_DATA=/data
+		say "dalvik-cache: /data (dexopt-data-only=1); ANDROID_CACHE=/data"
+		# Hardware dump while Android was still not running: after a change
+		# to the i2c controller, a sensor driver or a DT address, one boot
+		# says which addresses answer on which bus and which IIO devices
+		# exist, without waiting for the five-minute self-test.  Written
+		# once to a small file, so a wedged card cannot hang the boot.
+		if [ -x /bin/i2cdetect ]; then
+			(
+				echo "== i2c buses =="
+				for d in /dev/i2c-*; do
+					[ -e "$d" ] || continue
+					echo
+					echo "-- ${d##*/} --"
+					# Per-bus bound: one wedged bus must not hang the
+					# whole dump (and with it the boot) forever.
+					timeout 10 /bin/i2cdetect -y -r "${d##*i2c-}" 2>&1
+				done
+				echo
+				echo "== iio devices =="
+				for f in /sys/bus/iio/devices/iio:device*/name; do
+					[ -e "$f" ] && echo "${f%*/name}: $(cat "$f")"
+				done
+				echo
+				echo "== dmesg (i2c, sensors, ir) =="
+				dmesg | grep -iE "i2c|gyro|accel|itg|sc16|3ds-" | tail -50
+			) > "$LOGDIR/i2c-boot.txt" 2>&1
+			sync
+			say "i2c/IIO dump: CYANO3DS/i2c-boot.txt"
+		fi
+		# Run Android's init as a CHILD instead of exec'ing it: as PID 1 a
+		# segfault panics the kernel ("Attempted to kill init!"). As a
+		# child we survive it, learn the signal, and keep the shell.
+		say ""
+		say "=== starting @@ANDROID_NAME@@ init (as a child, not PID 1) ==="
+		# Mute the (slow) top-screen console before the compositor takes off:
+		# see the matching note in the CM7 handover above.
+		echo 1 > /proc/sys/kernel/printk 2>/dev/null
+		# Run init directly: a syscall tracer adds overhead and the
+		# framework logs (android-log.txt) show init's own output.
+		# Stream the init's own stdout/stderr into *tmpfs*, not straight onto the
+		# SD card: if the card wedges, a tee blocked on the SD fills this pipe
+		# and stops the init dead (it is the parent of every service).  The
+		# single boot flusher mirrors the file to the SD every few seconds.
+		# On-device self-test (port/userland/tests/selftest.sh): once Android
+		# has had two minutes, check lid sleep, Wi-Fi, audio, cameras,
+		# storage, /data saving and the console log, and leave the report in
+		# CYANO3DS/selftest.txt.  CYANO3DS/noselftest turns it off.
+		# The report is written straight to the card, section by section, so
+		# pulling the card mid-run keeps what has already been checked
+		# instead of losing the whole run (it is a background subshell: if
+		# the card wedges, only this waits, never the init).
+		if [ -x /bin/selftest ] && [ ! -e "$LOGDIR/noselftest" ]; then
+			(
+				sleep 120
+				# A first boot can take longer than those two minutes to
+				# reach boot completed (the fresh CM7 card did: 196 s).
+				# The lid sleep is armed 15 s *after* bootCompleted, so a
+				# report taken before it says "sleep on close" FAIL when
+				# the console is only not armed yet.  Wait for the marker,
+				# bounded, then give the arming its 15 s.
+				i=0
+				while [ "$i" -lt 180 ]; do
+					grep -q "PowerManagerService: bootCompleted" \
+						/mnt/probe/android-log.txt 2>/dev/null && break
+					i=$((i + 2))
+					sleep 2
+				done
+				[ "$i" -lt 180 ] && sleep 20
+				/bin/selftest > "$LOGDIR/selftest.txt" 2>&1
+				sync
+			) &
+			say "self-test armed (CYANO3DS/selftest.txt about 2 min after Android starts, after boot completed)"
+		fi
+		# External storage: Android's EXTERNAL_STORAGE is /mnt/sdcard.  Bind
+		# the card there; /bin/fakevold (in place of vold, see init.rc) then
+		# reports it as mounted, so the Camera, Gallery, Music and the
+		# browser's downloads accept it.
+		mkdir -p /mnt/sdcard 2>/dev/null
+		if mount -o bind /mnt/sd /mnt/sdcard 2>/dev/null; then
+			say "SD card bound at /mnt/sdcard (external storage, reported mounted by fakevold)"
+		else
+			say "WARNING: bind /mnt/sd -> /mnt/sdcard failed: no external storage for Android"
+		fi
+		# Android's init runs under a wrapper subshell, in the background.
+		# busybox sh has no pipefail: in the old `android-init | tee` form
+		# $? was tee's status, so a crashed init was reported as a clean
+		# exit.  Here the subshell is init's parent, so the status it
+		# records is init's own; a fifo keeps the tee streaming (init's
+		# early output to the top screen and the log, as before).  The
+		# subshell is backgrounded because open_devnull_stdio() closes
+		# init's stdio very early and the pipeline returning used to be
+		# the cue to continue to sysmon below - a foreground wait here
+		# would block that for the whole Android session.  The status
+		# lines are therefore printed when init actually exits.
+		(
+			fifo=/mnt/probe/android-init.fifo
+			rm -f "$fifo" 2>/dev/null
+			mkfifo "$fifo" 2>/dev/null
+			tee -a /mnt/probe/android-init.log < "$fifo" &
+			tee_pid=$!
+			/bin/android-init > "$fifo" 2>&1
+			st=$?
+			kill -9 "$tee_pid" 2>/dev/null
+			wait "$tee_pid" 2>/dev/null
+			rm -f "$fifo" 2>/dev/null
+			echo "$st" > /mnt/probe/android-init.status
+			say ""
+			say "Android's init returned: status $st"
+			if [ "$st" -gt 128 ]; then
+				sig=$((st - 128))
+				say "  killed by signal $sig"
+				[ "$sig" = 11 ] && say "  signal 11 = SIGSEGV"
+				[ "$sig" = 6 ] && say "  signal 6 = SIGABRT"
+				[ "$sig" = 4 ] && say "  signal 4 = SIGILL"
+			fi
+			say "the machine stays alive on purpose; logs are in $LOGDIR/"
+		) &
+		say "android-init started (wrapper pid $!); its exit status is logged to android-init.status when it exits"
+		# Settle it (is the init process still there?) and keep a rolling
+		# `ps` on the SD card, so even a short boot shows how far the
+		# framework got.
+		sleep 3
+		if pidof android-init >/dev/null 2>&1; then
+			say "  android-init is ALIVE (pid $(pidof android-init))"
+		else
+			say "  android-init is NOT running"
+		fi
+		(
+			while true; do
+				{
+					echo "=== ps $(date) ==="
+					ps
+				} > /mnt/probe/ps.txt 2>&1
+				# The single log flusher mirrors ps.txt and
+				# android-init.log to the card atomically; do not copy
+				# them here too (that raced the flusher on the same file).
+				sleep 15
+			done
+		) >/dev/null 2>&1 &
+		# ------------------------------------------------------------------
+		# sysmon: the moment system_server dies, snapshot everything that still
+		# exists (its tombstone on the tmpfs /data is lost at power-off
+		# otherwise), and drop a BOOT-OK marker when the framework is up.  This
+		# is deliberately cheap: two pidof calls and one grep every 2 s.
+		# ------------------------------------------------------------------
+		(
+			seen_ss=0; deaths=0; tick=0; last_ss=""
+			while true; do
+				ss=$(pidof system_server 2>/dev/null | awk '{print $1}')
+				if [ -n "$ss" ]; then
+					seen_ss=1
+				else
+					if [ "$seen_ss" = 1 ]; then
+						seen_ss=0
+						deaths=$((deaths+1))
+						D="$LOGDIR/crash-$deaths"
+						mkdir -p "$D/tombstones" "$D/anr" 2>/dev/null
+						{
+							echo "=== system_server died (death #$deaths) at $(date) ==="
+							echo "uptime: $(cat /proc/uptime 2>/dev/null)"
+							echo "--- ps ---"; ps
+							echo "--- zygote present? $(pidof zygote 2>/dev/null) ---"
+							echo "--- dmesg tail ---"; dmesg | tail -200
+						} > "$D/report.txt" 2>&1
+						cp /mnt/probe/android-log.txt "$D/android-log.txt" 2>/dev/null
+						cp /data/tombstones/* "$D/tombstones/" 2>/dev/null
+						cp /data/anr/traces.txt "$D/anr/traces.txt" 2>/dev/null
+						say "sysmon: system_server DEATH #$deaths -> $D/report.txt"
+						sync
+					fi
+				fi
+				if [ ! -e "$LOGDIR/BOOT-OK.txt" ] && \
+				   grep -q 'PowerManagerService: system ready!' /mnt/probe/android-log.txt 2>/dev/null; then
+					echo "system ready at $(date)" > "$LOGDIR/BOOT-OK.txt"
+					say "sysmon: BOOT-OK - PowerManagerService system ready"
+					sync
+				fi
+				# Visible progress: the bottom screen is black until the launcher
+				# and the first boot is minutes long, so at least put a heartbeat
+				# on the TOP (kernel console) screen.
+				tick=$((tick+1))
+				if [ -n "$ss" ] && [ "$ss" != "$last_ss" ]; then
+					last_ss="$ss"
+					say "sysmon: system_server pid $ss up, PackageManager scanning"
+				fi
+				if [ -n "$ss" ] && [ $((tick % 8)) = 0 ]; then
+					n=$(grep -c 'collecting certs' /mnt/probe/android-log.txt 2>/dev/null)
+					echo "<4>FIRST BOOT: system_server up, ~$n/61 packages scanned, $((tick*2))s - do not power off" > /dev/kmsg 2>/dev/null
+				fi
+				sleep 2
+			done
+		) >/dev/null 2>&1 &
+		say "sysmon armed (system_server death capture + BOOT-OK marker)"
+		# If Android's init is not running at all, run servicemanager once on its
+		# own under the tracer, with output on the SD card, so we can see exactly
+		# which binder ioctl fails.  (If it IS running, its own log is the story.)
+		if ! pidof android-init >/dev/null 2>&1 && \
+		   [ -x /system/bin/servicemanager ] && [ -x /bin/trace ]; then
+			say ""
+			say "=== diagnostic: servicemanager under the tracer (15 s) ==="
+			trace /system/bin/servicemanager > "$LOGDIR/servicemanager.log" 2>&1 &
+			tp=$!
+			sleep 15
+			kill $tp 2>/dev/null
+			wait $tp 2>/dev/null
+			say "  trace -> $LOGDIR/servicemanager.log (last lines below)"
+			tail -20 "$LOGDIR/servicemanager.log" 2>/dev/null
+		fi
+		test -n "$LOGF" && sync
+		if [ -n "$DIAG" ] && [ -x /bin/fbsay ]; then
+			fbsay -s 2 < "$FBTXT" >/dev/null 2>&1 &
+		fi
+	fi
+fi
+
+# --------------------------------------------------------------------------
+say ""
+say "starting an interactive shell on this (top) screen."
+say "try: dmesg | tail -30"
+
+busybox stty echo isig < /dev/console 2>/dev/null
+while true; do
+	/bin/sh -i
+	echo "[init] shell exited, restarting"
+	sleep 1
+done

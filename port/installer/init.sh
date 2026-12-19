@@ -166,8 +166,20 @@ say "kernel $(uname -r 2>/dev/null)"
 # FAT partition, so finding the production initramfs also identifies the right
 # device.
 # --------------------------------------------------------------------------
-for d in /dev/vda1 /dev/vdb1 /dev/mmcblk0p1 /dev/mmcblk1p1 \
-	 /dev/sda1 /dev/sdb1; do
+# Same discovery shape as the production init (init.sh.in): glob every
+# block device, partitions before whole disks, so an enumeration the
+# hardcoded list missed (a second virtio disk, mmcblk2, ...) cannot make
+# the installer insist there is no card.
+PARTCANDS=""
+WHOCANDS=""
+for d in /dev/vd[a-z]* /dev/mmcblk* /dev/sd[a-z]*; do
+	[ -b "$d" ] || continue
+	case "$d" in
+		*p[0-9]|*[0-9]) PARTCANDS="$PARTCANDS $d" ;;
+		*)             WHOCANDS="$WHOCANDS $d" ;;
+	esac
+done
+for d in $PARTCANDS $WHOCANDS; do
 	[ -b "$d" ] || continue
 	SDDEV="$d"
 	if mount_sd; then
@@ -466,7 +478,11 @@ if [ "$NEED_IMAGE" = 1 ]; then
 				tail -c +$((COFF + 1)) "$IMG" 2>/dev/null \
 				  | head -c "$CLEN" 2>/dev/null \
 				  | gunzip -c > "/tmp/chunk.$M" 2>/dev/null
-				if [ $? -ne 0 ]; then
+				# $? is only gunzip's (no pipefail in busybox sh): a
+				# failing tail/head shows up as a short chunk, so the
+				# inflated size must match the index's raw length.
+				if [ $? -ne 0 ] || \
+				   [ "$(stat -c %s "/tmp/chunk.$M" 2>/dev/null)" != "$RLEN" ]; then
 					echo 1 > "/tmp/chunk.$M.rc"
 				else
 					dd if="/tmp/chunk.$M" of="$PART2" \
@@ -544,11 +560,22 @@ sync
 step "/data"
 if [ ! -d /mnt/ext4/data ]; then
 	mkdir -p /mnt/ext4/data
-	if [ -f /mnt/sd/android/data.img ] && \
-	   mount -o loop,ro -t ext4 /mnt/sd/android/data.img /mnt/data 2>/dev/null; then
+	# A present-but-unmountable or uncopyable seed is fatal (as the
+	# /system copy above): silently skipping it used to print "install
+	# complete" over an empty /data.  A missing data.img is fine - the
+	# seed is normally empty here.
+	if [ -f /mnt/sd/android/data.img ]; then
+		mount -o loop,ro -t ext4 /mnt/sd/android/data.img /mnt/data \
+			2>/dev/null \
+			|| die "cannot mount android/data.img to seed /data; run the installer again"
 		say "seeding /data from android/data.img"
-		cp -a /mnt/data/. /mnt/ext4/data/ 2>/dev/null
+		cp -a /mnt/data/. /mnt/ext4/data/ 2>/tmp/cp-data.log \
+			|| { cat /tmp/cp-data.log; \
+			     umount /mnt/data 2>/dev/null; \
+			     die "seeding /data from android/data.img failed; run the installer again"; }
 		umount /mnt/data 2>/dev/null
+	else
+		say "no android/data.img; starting with an empty /data"
 	fi
 	chown 1000:1000 /mnt/ext4/data 2>/dev/null
 	chmod 0771 /mnt/ext4/data 2>/dev/null

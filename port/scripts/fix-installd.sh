@@ -79,6 +79,11 @@ CM6_SHA_NEW = "27e05e3f3b7b6f7c371fdd74026702167f406a5e59bc70768ede29f4a3f940c9"
 # Same binary after this script's own in-place patch (the source patch also
 # removes the LOGE arguments, so it is not byte-identical to CM6_SHA_NEW).
 CM6_SHA_NEW_OFFLINE = "da87cefdf6c6670e5d251a64be6139859496be56a8c9a6cf446bb12bed318bff"
+# From-source CM6 build with fix-cm6-installd-dexopt-root.py + -mcpu=mpcore
+# (the ARMv6K SMP build): `setgid(0)` reuses r0 == 0 from fork() so the
+# binary is 4 bytes smaller and the second load/site shifts.  Already patched.
+CM6_SIZE_SRC = 18192
+CM6_SHA_NEW_SRC = "a87b7f65a9b69f36d234c4caa47317d5d1bca189aaf85b10631efaf9ee6f70e0"
 CM6_SITES = (0xA4D2, 0xA4EE)
 CM6_OLD = b"\x38\x1c"             # adds r0, r7, #0
 
@@ -158,6 +163,10 @@ def identify(data):
             return True, CM6_SITES, CM6_OLD
         if sha == CM6_SHA_NEW or sha == CM6_SHA_NEW_OFFLINE:
             return False, CM6_SITES, CM6_OLD
+    elif len(data) == CM6_SIZE_SRC:
+        sha = hashlib.sha256(data).hexdigest()
+        if sha == CM6_SHA_NEW_SRC:
+            return False, (), b""
     raise RuntimeError("unrecognised installd (size %d, sha256 %s); refusing" %
                        (len(data), hashlib.sha256(data).hexdigest()))
 

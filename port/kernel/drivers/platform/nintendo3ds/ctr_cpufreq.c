@@ -159,10 +159,24 @@ static int ctr_cpuclk_set_rate(struct clk_hw *hw, unsigned long rate,
 		 * every powered-on core in wfi, so a runtime switch from Linux
 		 * cannot complete.  The upclock is done in firm_linux_loader
 		 * instead, before the secondaries are released.)
+		 *
+		 * The rollback write goes through the same ack handshake as
+		 * a successful switch (wait for the ack bit, then write it
+		 * back to clear it): without it the register held the
+		 * requested mode, current_mode still reported the old one
+		 * and the hardware state diverged from both, so the *next*
+		 * set_rate started from a register that matched neither.
 		 */
 		writew((readw(c->base) & ~CTR_SOCMODE_MASK) | old_mode,
 		       c->base);
 		readw(c->base);
+		if (ctr_cpuclk_wait_ack(c)) {
+			pr_err("clock switch rollback also timed out (socmode=0x%04x); register/current_mode may diverge\n",
+			       readw(c->base));
+		} else {
+			/* write the ack bit back to clear it, as on success */
+			writew(readw(c->base), c->base);
+		}
 		return -ETIMEDOUT;
 	}
 
@@ -202,6 +216,7 @@ static void __init ctr_cpuclk_init(struct device_node *np)
 	}
 	info = readw(socinfo);
 	iounmap(socinfo);
+	socinfo = NULL;	/* mapped-and-released; the err path must not guess */
 
 	/*
 	 * An old-3DS device tree (nintendo,ctr) means "behave like an old 3DS"
@@ -262,6 +277,10 @@ static void __init ctr_cpuclk_init(struct device_node *np)
 	return;
 
 err:
+	/* socinfo is still mapped only when base failed but socinfo did
+	 * not (it is NULLed once unmapped after the read above). */
+	if (socinfo)
+		iounmap(socinfo);
 	if (c->base)
 		iounmap(c->base);
 	kfree(c);
@@ -274,10 +293,24 @@ CLK_OF_DECLARE(ctr_cpuclk, "nintendo,3ds-cpuclk", ctr_cpuclk_init);
 
 static struct cpufreq_frequency_table ctr_freq_table[3];
 
+/* The clk-change IRQ claimed by ctr_cpufreq_register() (0 = none). */
+static int ctr_clk_change_irq;
+static bool ctr_cpufreq_registered;
+
 static irqreturn_t ctr_clk_irq(int irq, void *data)
 {
-	/* The ack bit is polled; this only enables the wake-up line. */
-	return IRQ_HANDLED;
+	struct ctr_cpuclk *c = data;
+
+	/*
+	 * The ack bit is polled by ctr_cpuclk_wait_ack(); this line is
+	 * only a wake-up source for a core parked in WFI.  Claim the IRQ
+	 * only when the ack bit is actually set - returning IRQ_HANDLED
+	 * unconditionally masked spurious/shared-line interrupts the
+	 * kernel could never account for.
+	 */
+	if (c && (readw(c->base) & CTR_SOCMODE_ACK))
+		return IRQ_HANDLED;
+	return IRQ_NONE;
 }
 
 static int ctr_cpufreq_init(struct cpufreq_policy *policy)
@@ -307,6 +340,8 @@ static struct cpufreq_driver ctr_cpufreq_driver = {
 
 static int __init ctr_cpufreq_register(void)
 {
+	int ret;
+
 	/* Nothing to scale on a fixed-clock (old 3DS) system. */
 	if (!ctr_cpu || ctr_cpu->rate_fast == ctr_cpu->rate_slow)
 		return 0;
@@ -334,8 +369,11 @@ static int __init ctr_cpufreq_register(void)
 	if (ctr_cpu_np) {
 		int irq = irq_of_parse_and_map(ctr_cpu_np, 0);
 
-		if (irq > 0 && request_irq(irq, ctr_clk_irq, IRQF_NO_THREAD,
-					   "ctr-cpufreq", NULL))
+		if (irq > 0 &&
+		    !request_irq(irq, ctr_clk_irq, IRQF_NO_THREAD,
+				 "ctr-cpufreq", ctr_cpu))
+			ctr_clk_change_irq = irq;
+		else if (irq > 0)
 			pr_warn("could not claim clk-change IRQ %d\n", irq);
 	}
 
@@ -345,9 +383,30 @@ static int __init ctr_cpufreq_register(void)
 
 	pr_info("registering cpufreq driver (%u-%u kHz)\n",
 		ctr_freq_table[0].frequency, ctr_freq_table[1].frequency);
-	return cpufreq_register_driver(&ctr_cpufreq_driver);
+	ret = cpufreq_register_driver(&ctr_cpufreq_driver);
+	if (!ret)
+		ctr_cpufreq_registered = true;
+	return ret;
 }
 device_initcall(ctr_cpufreq_register);
+
+/*
+ * Built-in (the normal case) never runs this; it exists so the module
+ * case frees what register claimed instead of leaking the IRQ line
+ * (and its handler) for the module's lifetime.
+ */
+static void __exit ctr_cpufreq_exit(void)
+{
+	if (ctr_clk_change_irq > 0) {
+		free_irq(ctr_clk_change_irq, ctr_cpu);
+		ctr_clk_change_irq = 0;
+	}
+	if (ctr_cpufreq_registered) {
+		cpufreq_unregister_driver(&ctr_cpufreq_driver);
+		ctr_cpufreq_registered = false;
+	}
+}
+module_exit(ctr_cpufreq_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Nintendo 3DS ARM11 CPU clock and cpufreq driver");

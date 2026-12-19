@@ -121,6 +121,22 @@ for what in FIRM INIT; do
 	exit 2
 done
 
+# Clean the trees this script owns before staging into them.  A reused
+# $OUT otherwise keeps the other flavor's DTB (which the loader would
+# happily boot), stale android images, or a previous build's files next
+# to the new ones - and "done" would still print.  Only mksd-managed
+# paths are removed; anything else in $OUT (e.g. a copied installer/)
+# is untouched.  This runs after every input/flavor check above, so a
+# refused staging leaves the previous card tree alone.
+case "$(realpath -m "$OUT")" in
+	/|"$REPO")
+		echo "mksd.sh: refusing to clean '$OUT' (it is not a staging dir)." >&2
+		exit 2
+		;;
+esac
+rm -rf "$OUT/linux" "$OUT/android"
+rm -f "$OUT/Cyano3DS.firm" "$OUT/ANDROID-3DS-README.txt"
+
 say "creating $OUT"
 mkdir -p "$OUT/linux"
 
@@ -135,18 +151,28 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 	mkdir -p "$OUT/android"
 	# Fix su in the image we are about to stage (and in the build output
 	# itself), so cards, release bundles and the installer all carry it.
-	[ -f "$IMG_DIR/system.img" ] && \
-		bash "$REPO/port/scripts/fix-su.sh" "$IMG_DIR/system.img"
+	# Every image patch below is fatal on failure: each one fixes a
+	# boot-loop, a SIGSEGV or a similarly card-breaking defect, and
+	# staging the unpatched image anyway only moves the failure to the
+	# console, where "done" already said everything was fine.
+	if [ -f "$IMG_DIR/system.img" ]; then
+		bash "$REPO/port/scripts/fix-su.sh" "$IMG_DIR/system.img" || {
+			echo "mksd.sh: FAILED to fix su in $IMG_DIR/system.img;" >&2
+			echo "         refusing to stage a card with a broken su." >&2
+			exit 1
+		}
+	fi
 	# installd's dexopt child must run as root: a non-root dexopt dies with
 	# SIGSEGV on this port (installd logs status=0x000b), which makes every
 	# "install an APK from inside Android" fail.  The source build gets the
 	# same change from fix-cm7-installd-dexopt-root.py; this patches an image
-	# that was built before that.  Not fatal: an unrecognised installd only
-	# means in-Android installs stay broken, and the card is still usable.
+	# that was built before that.  Fatal: staging a card whose dexopt
+	# SIGSEGVs is not usable.
 	if [ -f "$IMG_DIR/system.img" ]; then
 		bash "$REPO/port/scripts/fix-installd.sh" "$IMG_DIR/system.img" || {
-			echo "    WARNING: could not patch installd; installing APKs from" >&2
-			echo "             inside Android will fail (dexopt SIGSEGV)." >&2
+			echo "mksd.sh: FAILED to patch installd in $IMG_DIR/system.img;" >&2
+			echo "         refusing to stage a card whose dexopt SIGSEGVs." >&2
+			exit 1
 		}
 	fi
 	# CM7-only image fixes: ThrottleService + ThemeManager gid.
@@ -154,19 +180,22 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 		# ThrottleService: getSubscriberId() must not kill system_server after
 		# a restart (SecurityException while the phone process is starting).
 		# Source builds get fix-cm7-throttle.py via apply-cm7-device.sh; this
-		# patches an image built before that.  Not fatal, same reasoning as
-		# installd above (a watchdog-killed system_server would crash-loop).
+		# patches an image built before that.  Fatal, like installd above:
+		# an unpatched ThrottleService crash-loops system_server.
 		python3 "$REPO/port/scripts/fix-throttle-services.py" "$IMG_DIR/system.img" || {
-			echo "    WARNING: could not patch services.jar ThrottleService;" >&2
-			echo "             a watchdog-killed system_server may crash-loop." >&2
+			echo "mksd.sh: FAILED to patch services.jar ThrottleService;" >&2
+			echo "         refusing to stage a card that may crash-loop." >&2
+			exit 1
 		}
 		# ThemeManager gid: platform.xml's ACCESS_DRM_THEME group must be the
 		# numeric 1300, not the nonexistent "theme_manager" (gid -1 made every
 		# thememanager zygote child abort in setgroups()).  Source builds get
 		# fix-cm7-theme-manager-gid.py; this patches an image built before it.
+		# Fatal: an unpatched gid aborts thememanager on every APK install.
 		python3 "$REPO/port/scripts/fix-platform-xml-gid.py" "$IMG_DIR/system.img" || {
-			echo "    WARNING: could not patch platform.xml theme gid;" >&2
-			echo "             thememanager will abort on every APK install." >&2
+			echo "mksd.sh: FAILED to patch platform.xml theme gid;" >&2
+			echo "         refusing to stage a card with a broken ThemeManager." >&2
+			exit 1
 		}
 	fi
 	# CM6 landscape keyboard: Froyo's InputMethodService refuses the implicit
@@ -175,8 +204,9 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 	# (idempotent).
 	if [ "$ANDROID_FLAVOR" = cm6 ] && [ -f "$IMG_DIR/system.img" ]; then
 		python3 "$REPO/port/scripts/fix-cm6-ime-fullscreen.py" "$IMG_DIR/system.img" || {
-			echo "    WARNING: could not patch CM6 framework.jar IME fullscreen;" >&2
-			echo "             the soft keyboard will not open in landscape." >&2
+			echo "mksd.sh: FAILED to patch CM6 framework.jar IME fullscreen;" >&2
+			echo "         refusing to stage a card with no landscape keyboard." >&2
+			exit 1
 		}
 	fi
 	for img in system data; do
@@ -185,11 +215,11 @@ if [ "$WITH_ANDROID" = 1 ] || [ -f "$IMG_DIR/system.img" ]; then
 			cp "$src" "$OUT/android/$img.img"
 		elif [ "${ALLOW_EMPTY_ANDROID:-0}" = 1 ]; then
 			# Empty images boot to a blank /system.  Only for testing the card layout.
+			# Always recreated fresh: a placeholder left from an earlier
+			# run must never be mistaken for (or survive as) this run's.
 			echo "    WARNING: $src missing, writing an EMPTY $img.img (ALLOW_EMPTY_ANDROID=1)" >&2
-			[ -f "$OUT/android/$img.img" ] || {
-				truncate -s 192M "$OUT/android/$img.img"
-				mkfs.ext4 -q -L "$img" -F "$OUT/android/$img.img"
-			}
+			truncate -s 192M "$OUT/android/$img.img"
+			mkfs.ext4 -q -L "$img" -F "$OUT/android/$img.img"
 		else
 			echo "mksd.sh: $src is missing: no Android image to put on the card." >&2
 			echo "         Build it with: bash port/scripts/cm7-rootless.sh package" >&2

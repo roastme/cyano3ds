@@ -150,8 +150,12 @@ end of this section. The L2 cache is a separate experiment, not part of
 enabling SMP. The rest of this section is the analysis behind that summary.
 
 **Status (merged into this tree from the former `all-cores` branch):
-implemented in source, not yet built or hardware-tested** (compilation
-deliberately deferred to a night run).
+compiled by CI (kernel-loader workflow) and installed on the New 3DS card;
+the first all-core hardware boot reached Android handover and froze.
+The card was updated with the rebuilt 5.11.22 kernel that adds the missing
+Octoblimp real-hardware fixes below; hardware retest pending.** (3Beans
+CM7 and CM6 SMP boots reach the launcher; the emulator does not exercise
+these hardware paths.)
 `port/scripts/patch-firm-loader-smp-eoi.py` adds the CPU1 SGI EOI to the
 loader (applied by `build-loader.sh` and to the installer FIRM copy);
 `fix-tls-slot.py`/`fix-vectors-rw.py` now *remove* the shared
@@ -159,9 +163,15 @@ loader (applied by `build-loader.sh` and to the installer FIRM copy);
 `CYANO3DS_LEGACY_SINGLE_CORE=1` restore the single-core pair, and
 `build-kernel.sh` emits `*-maxcpus1.dtb` rollback DTBs); `CONFIG_NR_CPUS=4`
 and `CONFIG_HOTPLUG_CPU=y` moved into the tracked defconfig;
-`fix-smp-ipi-barriers.py` adds the two GIC DSBs; `ctr_cpufreq` no longer
+`fix-smp-ipi-barriers.py` adds the GIC DSBs on the IPI-send
+(`gic_ipi_send_mask`) and CPU-interface-init paths; `fix-smp-hardware.py`
+ports the remaining real-hardware fixes (VFP11 `FPEXC.EX` save before
+context switch, drop the mismatched Device-memory bottom VRAM alias,
+re-kick `IPI_CPU_STOP`, and CSD/IPI progress recovery with stuck-CPU
+diagnostics); `ctr_cpufreq` no longer
 registers scaling with >1 CPU present (loader clock + performance governor)
-and `ctr_time` stays unregistered (per-CPU counter, jiffies on every core);
+and no HRES-valid clocksource is registered (timekeeping is jiffies at
+HZ=1000 on every core by design; see docs/BUILD.md "Timekeeping");
 `pm.c` refuses suspend with a secondary still online. Both BoardConfig.mk
 files set `ARCH_ARM_HAVE_TLS_REGISTER := true` and
 `TARGET_CPU_SMP := true`; `port/scripts/scan-kuser-tls.py` checks a built
@@ -169,10 +179,9 @@ tree for leftover `0xffff0ff0` references. The installer already runs
 all-core today: its FIRM loads `installer/nintendo3ds_{ktr,ctr}.dtb`
 (maxcpus stripped by `build-installer.sh`) and inflates its blocked-gzip
 ext4 images in parallel (`blocked-gzip.py` + index, `installer/init.sh`).
-**Night sequence:** build loader → apply kernel port → build kernel →
-rebuild CM7 (and CM6) → `scan-kuser-tls.py` on the result → hardware test
-(`Brought up 2/4 CPUs`, launcher, `CYANO3DS/selftest.txt`, lid cycles) with
-the `maxcpus=1` DTB as rollback if anything wedges.
+**Hardware check:** boot `Cyano3DS.firm`, verify `Brought up 2/4 CPUs`,
+launcher, `CYANO3DS/selftest.txt`, lid cycles; the `maxcpus=1` DTB and the
+previous single-core kernel are the rollback pair if anything still wedges.
 
 The hardware really is multi-core: 3dbrew lists the Old 3DS as **2x ARM11
 MPCore + 2x VFPv2 at 268 MHz** and the New 3DS as **4x MPCore/VFPv2, up to
@@ -241,12 +250,16 @@ a userspace rebuild: `TARGET_CPU_SMP := true` in `BoardConfig.mk`, rebuild
 everything consistently).  Not required for the cores to come up, but it
 belongs in the same change if the goal is a stable SMP card.
 
-Octoblimp also hardens the IPI path itself (`patches/linux.diff`): a `dsb()`
+Octoblimp also hardens the hardware paths (`patches/linux.diff`): a `dsb()`
 after the GIC distributor's SGI write and after each secondary's CPU-interface
-init, a re-kick every millisecond in `smp_send_stop()`, and a
-progress-recovery path in `kernel/smp.c` for `smp_call_function_many()`.  The
-two barriers are cheap insurance and belong with the loader fix; the recovery
-path is only needed if a core still drops an IPI.
+init, a re-kick every millisecond in `smp_send_stop()`, a progress-recovery
+path in `kernel/smp.c` for `smp_call_function_many()` (the integrated ARM11
+GIC can leave one queued), the VFP11 `FPEXC.EX` save fix (an undef in
+`__schedule` with IRQs off is fatal and wedges the other cores on their
+TLB-flush IPI), and dropping `nintendo3ds_bottom_lcd_map_fb()`'s Device alias
+of VRAM (mismatched attributes against simplefb's write-combining mapping
+cause imprecise aborts at the next `dsb`, typically a TLB-flush barrier).
+All of these are applied by `apply-kernel-port.sh`.
 
 Deliberately different from Octoblimp's build: `CONFIG_CACHE_L2X0` is **off**
 here.  Their New 3DS tree enables the PL310 (DT node `arm,pl310-cache` at
@@ -256,13 +269,9 @@ cache's own invalidate+enable sequence.  Our kernel leaves it unmanaged, so
 SMP coherency stays SCU-only.  Treat L2 as a separate performance experiment
 with its own A/B boot, not as part of enabling the cores.
 
-3Beans validates the core bring-up and UI boot on both New 3DS (4 CPUs) and
-Old 3DS (2 CPUs) once the fork's one-line `ArmInterp::unhalt()` scheduler fix
-is applied (resume at `core.globalCycles`, not 0; otherwise SMP wakeups rewind
-`globalCycles` and starve END_FRAME). It still has no gyro model or ARM9
-timer. The check is on the console: `smp: Brought up 4 CPUs` on a New 3DS
-(2 on an Old 3DS), a normal boot to the launcher, then
-`CYANO3DS/selftest.txt`.
+3Beans cannot validate any of this (one core, no gyro model, no ARM9 timer).
+The check is on the console: `smp: Brought up 4 CPUs` on a New 3DS (2 on an
+Old 3DS), a normal boot to the launcher, then `CYANO3DS/selftest.txt`.
 
 ## Graphics
 
@@ -358,7 +367,11 @@ CM7's screen-timeout would turn the panel off and then drop all input. A small
 helper (`com.cyano3ds.PortHelper`, built as `/bin/porthelper.jar` by
 `mkinitramfs.sh`) holds a `SCREEN_BRIGHT_WAKE_LOCK` and
 refreshes user activity, which keeps the screen on. A card file
-`CYANO3DS/nohelper` disables it.
+`CYANO3DS/nohelper` disables it. It also stays off when
+`CYANO3DS/screen-timeout` holds a real timeout, and its supervisor stops it
+for good if a real `screen_off_timeout` is later set in Settings, so the
+screen can turn off again when the user asks for that (at the cost of the
+input drop above).
 
 **The keyboard is always inline.** Gingerbread's
 `InputMethodService.onEvaluateFullscreenMode()` answers `true` whenever the
@@ -538,7 +551,6 @@ zero-rate calibration was not applied.
   hardware.
 - The microphone is unreliable (see [README.md](../README.md)).
 - Only one CPU core is brought up in the shipped release (`maxcpus=1`); the
-  current tree removes it.  CI-built CM7 (4 CPUs) and CM6 (2 CPUs) images
-  boot to the launcher in 3Beans with the fork's `ArmInterp::unhalt()` fix;
-  a hardware test is still pending.  See *CPU cores and SMP* above.
+  current tree removes it pending a rebuild + hardware test.  See
+  *CPU cores and SMP* above.
 - No GPU, no second Android screen — see [SCOPE.md](SCOPE.md).

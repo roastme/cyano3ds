@@ -53,7 +53,7 @@ CONFIG_HOTPLUG_CPU=y
 # CONFIG_HZ_100=y
 # N3DS_HZ1000: the MIC FIFO holds 32 samples = 3.9 ms at the 8180 Hz
 # divider, drained by a 1 ms soft hrtimer. With no HRES-valid clocksource
-# registered (ctr_time.c stays on jiffies) that hrtimer runs on the tick:
+# registered (timekeeping is jiffies by design) that hrtimer runs on the tick:
 # at HZ=100 it overruns every tick. HZ=1000 expires it every 1 ms, inside
 # the FIFO window (Octoblimp's configuration for this hardware/driver).
 # ctr_cam's 0.5-1 ms sleeps also land on the 1 ms tick, not 10 ms.
@@ -112,6 +112,12 @@ CONFIG_MTD_SPI_NOR=y
 CONFIG_BLK_DEV_NULL_BLK=y
 CONFIG_BLK_DEV_LOOP=y
 CONFIG_BLK_DEV_CRYPTOLOOP=y
+# ASEC ("Move to SD") secure containers: fakevold puts a dm-crypt
+# (twofish-cbc-plain, as stock GB vold did) mapping on a loop device.
+# BLK_DEV_DM lives inside the MD menu, so MD=y is required for it.
+CONFIG_MD=y
+CONFIG_BLK_DEV_DM=y
+CONFIG_DM_CRYPT=y
 CONFIG_BLK_DEV_RAM=y
 CONFIG_BLK_DEV_RAM_SIZE=65536
 CONFIG_VIRTIO_BLK=y
@@ -278,7 +284,7 @@ CONFIG_CRYPTO_SHA1=y
 # CONFIG_CRYPTO_FCRYPT is not set
 # CONFIG_CRYPTO_SALSA20 is not set
 # CONFIG_CRYPTO_SERPENT is not set
-# CONFIG_CRYPTO_TWOFISH is not set
+CONFIG_CRYPTO_TWOFISH=y
 # CONFIG_CRYPTO_DEFLATE is not set
 CONFIG_CRYPTO_LZO=y
 # CONFIG_CRYPTO_842 is not set

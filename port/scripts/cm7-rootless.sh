@@ -37,6 +37,9 @@ set -euo pipefail
 PORT_SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$PORT_SCRIPTS/../.." && pwd)"
 . "$PORT_SCRIPTS/../pins.sh"
+ROOTLESS_FLAVOR=cm7
+ROOTLESS_ARCH=amd64
+. "$PORT_SCRIPTS/lib/rootless-common.sh"
 
 CM7_DIR="${CM7_DIR:-$HOME/p3ds/cm7}"
 CM7_IMAGE="${CM7_IMAGE:-}"
@@ -65,77 +68,16 @@ export DEBOOTSTRAP_DIR="$TOOLS/dbs/usr/share/debootstrap"
 KEYRING="$TOOLS/kr/usr/share/keyrings/ubuntu-archive-keyring.gpg"
 CM_MANIFEST="https://github.com/CyanogenMod/android.git"
 
-say() { echo; echo "==> $*"; }
-die() { echo "FATAL: $*" >&2; exit 1; }
-
-# Downloads retry: the old-releases mirror drops connections (curl exit 52).
-# With a pinned SHA-256 (third argument), the file is verified before use and
-# a cached copy that does not match is re-downloaded.
-fetch() {
-	local url="$1" out="$2" want="${3:-}" i
-	if [ -s "$out" ]; then
-		if [ -z "$want" ] || verify_sha256 "$out" "$want" "$out" 2>/dev/null; then
-			return 0
-		fi
-		echo "    cached $out does not match the pinned SHA-256; re-downloading"
-		rm -f "$out"
-	fi
-	for i in 1 2 3 4 5 6; do
-		if curl -fsSL --retry 2 -o "$out.part" "$url"; then
-			if [ -n "$want" ]; then
-				verify_sha256 "$out.part" "$want" "$url" \
-					|| { rm -f "$out.part"; die "downloaded file failed SHA-256 verification: $url"; }
-			fi
-			mv "$out.part" "$out"
-			return 0
-		fi
-		rm -f "$out.part"
-		echo "    download failed (try $i), retrying in $((i * 10))s: $url"
-		sleep $((i * 10))
-	done
-	die "could not download $url"
-}
-
 # Run a command inside the 12.04 chroot as fake root.
 inchroot() {
-	mkdir -p "$TMP_DIR"
-	"$PROOT" -0 -r "$CHROOT" -b /proc -b /dev -b "$REPO:/port" -b "$SRC_ROOT:/cm7" \
-		-b "$TMP_DIR:/tmp" \
-		-w "${WD:-/}" \
-		/usr/bin/env -i HOME=/root TERM=xterm LANG=C \
-		PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-		/bin/bash -c "$*"
+	rootless_inchroot /cm7 "$SRC_ROOT" "$@"
 }
 
 TMP_DIR="$SRC_ROOT/../cm7-tmp"
 
 # ---------------------------------------------------------------------------
 stage_tools() {
-	say "tools: proot, fuse2fs, libtalloc, debootstrap 1.0.81, precise keyring"
-	bash "$PORT_SCRIPTS/check-deps.sh" cm7
-	mkdir -p "$TOOLS/debs"
-	cd "$TOOLS/debs"
-	# apt-get download needs no root, only a populated package index.
-	for p in fuse2fs proot libtalloc2; do
-		ls "$p"_*.deb >/dev/null 2>&1 || apt-get download "$p" \
-			|| die "apt-get download $p failed (run: apt-get update)"
-	done
-	local db_deb="${DEBOOTSTRAP_DEB_URL##*/}" kr_deb="${UBUNTU_KEYRING_DEB_URL##*/}"
-	fetch "$DEBOOTSTRAP_DEB_URL" "$db_deb" "$DEBOOTSTRAP_DEB_SHA256"
-	fetch "$UBUNTU_KEYRING_DEB_URL" "$kr_deb" "$UBUNTU_KEYRING_DEB_SHA256"
-
-	[ -x "$PROOT" ] || { for d in fuse2fs_*.deb proot_*.deb libtalloc2_*.deb; do
-		dpkg -x "$d" "$TOOLS"; done; }
-	[ -x "$DBS" ] || { mkdir -p "$TOOLS/dbs" && dpkg -x "$db_deb" "$TOOLS/dbs"; }
-	[ -f "$KEYRING" ] || { mkdir -p "$TOOLS/kr" && dpkg -x "$kr_deb" "$TOOLS/kr"; }
-
-	# debootstrap mounts /proc and /sys in the target.  Rootless, proot binds
-	# /proc and /dev instead, so those mount calls are skipped.  Idempotent.
-	sed -i 's|^\t\tin_target mount -t proc proc /proc$|\t\ttrue  # rootless: proot bind-mounts /proc|; s|^\t\t\tin_target mount -t sysfs sysfs /sys$|\t\t\ttrue|' \
-		"$DEBOOTSTRAP_DIR/functions"
-
-	"$PROOT" -V >/dev/null 2>&1 || die "proot does not run (see $TOOLS)"
-	echo "    tools ok"
+	rootless_stage_tools cm7
 }
 
 # ---------------------------------------------------------------------------
@@ -165,27 +107,6 @@ stage_image() {
 	touch "$CM7_MNT/.write-test" && rm -f "$CM7_MNT/.write-test"
 	mkdir -p "$SRC_ROOT"
 	echo "    mounted at $CM7_MNT"
-}
-
-# ---------------------------------------------------------------------------
-# Rootless fix to the precise initscripts package: its postinst runs `mount`,
-# which needs root.  The cached .deb is repacked with a no-op postinst
-# (gzip, because precise's dpkg cannot read zst).
-fix_initscripts_deb() {
-	local marker="$CHROOT/var/lib/cm7-rootless-initscripts"
-	[ -f "$marker" ] && return 0
-	local deb="$CHROOT/var/cache/apt/archives/initscripts_2.88dsf-13.10ubuntu11_amd64.deb"
-	[ -f "$deb" ] || die "no cached initscripts deb at $deb"
-	local work="$LOCAL/work-initscripts"
-	rm -rf "$work"
-	dpkg-deb -R "$deb" "$work"
-	printf '#!/bin/sh\n# rootless build: init-script setup calls mount, which needs root\nexit 0\n' \
-		> "$work/DEBIAN/postinst"
-	chmod 755 "$work/DEBIAN/postinst"
-	dpkg-deb -Zgzip -b "$work" "$LOCAL/initscripts-rootless.deb" >/dev/null
-	mv "$LOCAL/initscripts-rootless.deb" "$deb"
-	touch "$marker"
-	echo "    repacked initscripts deb"
 }
 
 stage_bootstrap() {
@@ -313,17 +234,4 @@ if [ "${1:-}" = "run" ]; then
 	exit $?
 fi
 
-mkdir -p "$LOGS" "$LOCAL"
-ALL="tools image bootstrap chroot sync port build package"
-STAGES="${*:-$ALL}"
-for s in $STAGES; do
-	log="$LOGS/$s.log"
-	echo "### stage $s (log: $log)"
-	# Not inside an `if`: bash ignores set -e there, so a failing step would
-	# be swallowed.  The ERR trap names the stage instead.
-	CUR_STAGE="$s"
-	trap 'echo "FATAL: stage $CUR_STAGE failed (full output: $LOGS/$CUR_STAGE.log)" >&2' ERR
-	"stage_$s" 2>&1 | tee -a "$log"
-	trap - ERR
-done
-echo; echo "all requested stages done"
+rootless_run_stages "tools image bootstrap chroot sync port build package" "$@"

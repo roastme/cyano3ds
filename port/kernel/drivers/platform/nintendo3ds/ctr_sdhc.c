@@ -112,19 +112,43 @@ static void ctr_sdhc_reset(struct ctr_sdhc *host)
 		  host->regs + SDHC_CARD_OPTION);
 }
 
-static void __ctr_sdhc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
+static void ctr_sdhc_ios_delay(unsigned int ms, bool atomic)
+{
+	if (atomic)
+		mdelay(ms);
+	else
+		msleep(ms);
+}
+
+static void __ctr_sdhc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios,
+			       bool atomic)
 {
 	struct ctr_sdhc *host = mmc_priv(mmc);
 
+	/*
+	 * The power/clock-change waits below used to be mdelay() under the
+	 * host spinlock (ctr_sdhc_set_ios took it with IRQs off): a wedged
+	 * or merely slow clock change then busy-waited up to ~25 ms with
+	 * IRQs off, long enough to overrun the camera/MIC FIFOs - the very
+	 * overruns error recovery here can cause.  set_ios is only ever
+	 * called from MMC-core process context (and from our own resume),
+	 * so those paths use plain msleep() with no lock held around them.
+	 *
+	 * The request timeout timer and the hard-IRQ error recovery path
+	 * also call this function, but under host->lock in atomic context:
+	 * they pass atomic=true and keep the short mdelay() busy-wait.
+	 * Sleeping there schedules out of hard-IRQ/softirq context with an
+	 * unbalanced RCU/IRQ nesting and wedges the CPU.
+	 */
 	switch (ios->power_mode) {
 	case MMC_POWER_OFF:
-		mdelay(1);
+		ctr_sdhc_ios_delay(1, atomic);
 		iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
 		return;
 	case MMC_POWER_UP:
 		break;
 	case MMC_POWER_ON:
-		mdelay(20);
+		ctr_sdhc_ios_delay(20, atomic);
 		break;
 	}
 
@@ -141,7 +165,7 @@ static void __ctr_sdhc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		clk_ctl = BIT(clk_div + 2) >> 2;
 		clk_ctl |= SDHC_CARD_CLKCTL_PIN_ENABLE;
 		iowrite16(clk_ctl, host->regs + SDHC_CARD_CLKCTL);
-		mdelay(5);
+		ctr_sdhc_ios_delay(5, atomic);
 	} else {
 		iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
 	}
@@ -223,7 +247,7 @@ static void ctr_sdhc_timeout(struct timer_list *t)
 			host->mrq->cmd->error = -ETIMEDOUT;
 
 		ctr_sdhc_reset(host);
-		__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios);
+		__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios, true);
 		ctr_sdhc_finish_request(host);
 	}
 	spin_unlock_irqrestore(&host->lock, flags);
@@ -478,7 +502,7 @@ static irqreturn_t ctr_sdhc_irq(int irq, void *dev_id)
 					int_reg, error);
 
 			ctr_sdhc_reset(host);
-			__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios);
+			__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios, true);
 			if (host->data) {
 				host->data->bytes_xfered = 0;
 				sg_miter_stop(&host->sg_miter);
@@ -536,8 +560,21 @@ static void ctr_sdhc_sdio_poll(struct timer_list *t)
 	 * function directly.  This is the path used by the independently
 	 * hardware-proven AR6014 bring-up and prevents the WMI READY mailbox
 	 * notification from being lost after HTC setup.
+	 *
+	 * The timer still polls, but it only dispatches when the card IRQ
+	 * is actually pending in SDHC_CARD_IRQ_STAT - the same indication
+	 * ctr_sdhc_enable_sdio_irq() already trusts to re-signal a level
+	 * IRQ, and the bit ctr_sdhc_sdio_irq() tests.  Signalling
+	 * unconditionally every SDHC_SDIO_POLL_MS queued the SDIO IRQ work
+	 * (and its CCCR read) ~333 times a second for the whole Wi-Fi
+	 * association even with nothing pending; this leaves one MMIO read
+	 * per tick and dispatches only on a real pending IRQ.  The MMC
+	 * core's ack path (ack_sdio_irq -> enable_sdio_irq(1)) re-arms and
+	 * clears the stat bit, so a still-asserted card re-signals on the
+	 * next tick.
 	 */
-	mmc_signal_sdio_irq(host->mmc);
+	if (ioread16(host->regs + SDHC_CARD_IRQ_STAT) & SDHC_SDIO_STAT_IOIRQ)
+		mmc_signal_sdio_irq(host->mmc);
 	mod_timer(&host->sdio_timer,
 		  jiffies + msecs_to_jiffies(SDHC_SDIO_POLL_MS));
 }
@@ -706,12 +743,13 @@ static void ctr_sdhc_request(struct mmc_host *mmc, struct mmc_request *mrq)
 
 static void ctr_sdhc_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
-	struct ctr_sdhc *host = mmc_priv(mmc);
-	unsigned long flags;
-
-	spin_lock_irqsave(&host->lock, flags);
-	__ctr_sdhc_set_ios(mmc, ios);
-	spin_unlock_irqrestore(&host->lock, flags);
+	/*
+	 * No host->lock here: __ctr_sdhc_set_ios() sleeps (msleep in the
+	 * power/clock-change waits) and the MMC core serialises set_ios
+	 * against requests on this host.  Taking the spinlock across the
+	 * sleeps was the IRQ-off busy-wait this file used to have.
+	 */
+	__ctr_sdhc_set_ios(mmc, ios, false);
 }
 
 static int ctr_sdhc_get_ro(struct mmc_host *mmc)
@@ -827,7 +865,6 @@ static int ctr_sdhc_pm_suspend(struct device *dev)
 static int ctr_sdhc_pm_resume(struct device *dev)
 {
 	struct ctr_sdhc *host = dev_get_drvdata(dev);
-	unsigned long flags;
 
 	/*
 	 * The card kept its power and its state (MMC_PM_KEEP_POWER), so the
@@ -836,15 +873,18 @@ static int ctr_sdhc_pm_resume(struct device *dev)
 	 * have reset the controller), and restart the SDIO interrupt poll the
 	 * suspend stopped.
 	 */
-	spin_lock_irqsave(&host->lock, flags);
+	/*
+	 * Sleepable (see ctr_sdhc_set_ios): __ctr_sdhc_set_ios() msleeps,
+	 * so it must not run under host->lock.  The timeout timer is
+	 * stopped and no request can be in flight into a suspended host.
+	 */
 	ctr_sdhc_reset(host);
-	__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios);
+	__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios, false);
 	if (host->sdio_irq_on) {
 		ctr_sdhc_sdio_arm(host, true);
 		mod_timer(&host->sdio_timer,
 			  jiffies + msecs_to_jiffies(SDHC_SDIO_POLL_MS));
 	}
-	spin_unlock_irqrestore(&host->lock, flags);
 	return 0;
 }
 #endif /* CONFIG_PM_SLEEP */
@@ -889,8 +929,12 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 	clkrate = clk_get_rate(sdclk);
 
 	mmc = mmc_alloc_host(sizeof(struct ctr_sdhc), dev);
-	if (!mmc)
+	if (!mmc) {
+		/* sdclk was enabled above (plain clk_prepare_enable, not
+		 * devm): every failure path from here on must undo it. */
+		clk_disable_unprepare(sdclk);
 		return -ENOMEM;
+	}
 
 	host = mmc_priv(mmc);
 	host->mmc = mmc;
@@ -964,8 +1008,40 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 	return 0;
 
 free_mmc:
+	clk_disable_unprepare(sdclk);
 	mmc_free_host(mmc);
 	return ret;
+}
+
+static int ctr_sdhc_remove(struct platform_device *pdev)
+{
+	struct ctr_sdhc *host = platform_get_drvdata(pdev);
+
+	/* First: no new recovery-store invocations, and clear drvdata so
+	 * a store through an already-open sysfs fd sees NULL (its first
+	 * check) instead of the host we are about to free.  Then take
+	 * recovery_lock so a store already in flight (it removes and
+	 * re-adds the host under this lock) finishes before we tear the
+	 * host down underneath it. */
+	platform_set_drvdata(pdev, NULL);
+	device_remove_file(&pdev->dev, &dev_attr_wifi_recover);
+	mutex_lock(&host->recovery_lock);
+	if (host->host_registered) {
+		mmc_remove_host(host->mmc);
+		host->host_registered = false;
+	}
+	del_timer_sync(&host->timeout_timer);
+	del_timer_sync(&host->sdio_timer);
+	host->sdio_irq_on = false;
+	/* Mask the controller interrupts and stop its clock before the
+	 * devm-requested IRQs are released (devres runs after remove)
+	 * and the host memory is freed. */
+	iowrite32(~0, host->regs + SDHC_IRQ_MASK);
+	iowrite16(0, host->regs + SDHC_CARD_CLKCTL);
+	clk_disable_unprepare(host->sdclk);
+	mutex_unlock(&host->recovery_lock);
+	mmc_free_host(host->mmc);
+	return 0;
 }
 
 static const struct dev_pm_ops ctr_sdhc_pm_ops = { SET_SYSTEM_SLEEP_PM_OPS(
@@ -979,6 +1055,7 @@ MODULE_DEVICE_TABLE(of, ctr_sdhc_of_match);
 
 static struct platform_driver ctr_sdhc_driver = {
 	.probe = ctr_sdhc_probe,
+	.remove = ctr_sdhc_remove,
 
 	.driver = { .name = DRIVER_NAME,
 		    .owner = THIS_MODULE,

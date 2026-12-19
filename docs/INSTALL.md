@@ -271,7 +271,10 @@ early-suspend handshake with SurfaceFlinger.
 
 **Screen timeout:** the screens never turn off on their own (the POWER button
 is a clean shutdown here, so nothing could turn them back on). For a timeout,
-put it in milliseconds in `CYANO3DS/screen-timeout`, e.g. `120000`.
+put it in milliseconds in `CYANO3DS/screen-timeout`, e.g. `120000` (or `-1`
+for never). The value is validated (`-1` or `1`..`2147483647`); anything else
+is ignored and logged. A real timeout also keeps the keep-awake PortHelper
+off, and setting one in Settings stops it mid-session.
 
 **Diagnostics:** about two minutes after Android starts, the boot stage writes
 `CYANO3DS/selftest.txt`, a PASS/FAIL report on lid sleep, Wi-Fi, audio,

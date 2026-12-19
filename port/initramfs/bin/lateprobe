@@ -1,0 +1,242 @@
+#!/bin/sh
+# lateprobe - one snapshot of the running Android bring-up.
+#
+# Output goes to tmpfs; a separate flusher in /init copies it to the SD
+# card every 10 s. SD writes from the probe itself would add load and
+# stop mid-write on a hang. /bin/heartbeat (top screen) shows whether
+# the kernel is alive.
+#
+# Modes:
+#   quick   ps / services / flips / dmesg tail
+#   stack   quick + per-thread state/wchan/kernel stack + binder debugfs
+#   full    stack + bounded dumpsys activity/window/SurfaceFlinger
+#   java    full + a Dalvik thread dump (SIGQUIT -> /data/anr/traces.txt)
+#   am      java + try to start the HOME activity
+LABEL="${1:-probe}"
+MODE="${2:-quick}"
+# /init mounts a private tmpfs at /mnt/probe *before* Android's init remounts
+# the rootfs read-only ("mount rootfs rootfs / ro remount" in Android's init.rc);
+# /tmp is read-only by then.
+L=/mnt/probe/late-diag.txt
+
+# Mount debugfs only if it is not already mounted: remounting on every probe
+# is wasted work (and fails noisily when something else owns the mountpoint).
+ensure_debugfs() {
+	grep -q ' /sys/kernel/debug ' /proc/mounts 2>/dev/null && return 0
+	mount -t debugfs none /sys/kernel/debug 2>/dev/null
+}
+
+# Resolve system_server fresh at each use.  The old version captured SYS once
+# at startup and SIGQUIT-ed it at the end of a long probe with only an
+# existence check: if system_server died and the PID was reused meanwhile,
+# the dump went to an innocent process.
+find_sys() {
+	ps 2>/dev/null | awk '$NF == "system_server" { print $1; exit }'
+}
+
+# proc_starttime PID: field 22 of /proc/<pid>/stat (20th field after ") ").
+proc_starttime() {
+	awk '{ i = index($0, ") "); print substr($0, i + 2) }' "/proc/$1/stat" 2>/dev/null | \
+		cut -d' ' -f20
+}
+
+{
+	echo ""
+	echo "===== probe $LABEL/$MODE  uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s  $(date 2>/dev/null) ====="
+	echo "--- ps ---"
+	ps
+	echo "--- top CPU (ticks pid comm state) ---"
+	# One awk over all of /proc/<pid>/stat: the field after the comm is state,
+	# and utime/stime are fields 12/13 of the remainder.  This is what tells a
+	# busy-looping app process from a blocked one, which ps alone does not.
+	awk '{
+		i = index($0, ")");
+		pid = FILENAME; sub("/proc/", "", pid); sub("/stat", "", pid);
+		comm = substr($0, index($0, "(") + 1, i - index($0, "(") - 1);
+		rest = substr($0, i + 2);
+		split(rest, f, " ");
+		printf "%d %s %s %s\n", f[12] + f[13], pid, comm, f[1];
+	}' /proc/[0-9]*/stat 2>/dev/null | sort -rn | head -15
+	echo "--- app processes (comm contains a dot) ---"
+	awk '{
+		i = index($0, ")");
+		pid = FILENAME; sub("/proc/", "", pid); sub("/stat", "", pid);
+		comm = substr($0, index($0, "(") + 1, i - index($0, "(") - 1);
+		rest = substr($0, i + 2);
+		split(rest, f, " ");
+		if (comm ~ /\./)
+			printf "pid %s comm=%s state=%s cpu=%d\n", pid, comm, f[1], f[12] + f[13];
+	}' /proc/[0-9]*/stat 2>/dev/null
+	echo "--- service list ---"
+	# /system/bin/service is a *Dalvik* command in Android: it starts a whole new
+	# VM and reads am.jar off the SD card.  Doing that on every routine probe
+	# added seconds of CPU and a burst of SD reads to the exact window we are
+	# debugging (and tripled the probe cost).  Only the heavyweight stack/full
+	# snapshots need it; the quick path uses the kernel binder state instead.
+	if [ "$MODE" != "quick" ]; then
+		/system/bin/service list 2>&1 | head -60
+	else
+		ensure_debugfs
+		# grep | head masks grep's failure (head still exits 0 without
+		# pipefail), so test grep on its own first, then print the head.
+		if grep -a "^proc\|^node" /sys/kernel/debug/binder/state \
+			> /mnt/probe/binder-quick.txt 2>/dev/null; then
+			head -20 /mnt/probe/binder-quick.txt
+		else
+			echo "(binder debugfs unavailable; run a stack probe for the service list)"
+		fi
+	fi
+	echo "--- ctr-lcd flips ---"
+	cat /proc/ctr_lcd_flips 2>/dev/null || echo "(no /proc/ctr_lcd_flips)"
+	echo "--- memory ---"
+	free 2>/dev/null
+	grep -E "^(MemTotal|MemFree|MemAvailable|Buffers|Cached|Dirty|Writeback|Slab|Shmem|SwapCached|Committed_AS|CommitLimit):" /proc/meminfo 2>/dev/null
+	grep -E "(allocstall|pgscan_|pgsteal_|pgmajfault|pswpin|pswpout|nr_dirty|nr_writeback|nr_unstable)" /proc/vmstat 2>/dev/null | head -20
+	echo "--- block/loop state ---"
+	cat /sys/block/loop0/loop/backing_file 2>/dev/null
+	# NB: not $L - that clobbered the output path above, and everything from
+	# here to the closing brace landed in ./loop1 instead of late-diag.txt.
+	for LV in loop0 loop1; do
+		[ -r "/sys/block/$LV/stat" ] && echo "$LV stat: $(cat /sys/block/$LV/stat 2>/dev/null)"
+	done
+	echo "--- inspectable states (D = blocked) ---"
+	for d in /proc/[0-9]*; do
+		[ -d "$d" ] || continue
+		st=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f1)
+		[ "$st" = "D" ] || continue
+		p=${d#/proc/}
+		cm=$(cat "$d/comm" 2>/dev/null)
+		echo "D pid $p comm=$cm wchan=$(cat $d/wchan 2>/dev/null)"
+	done
+	echo "--- dmesg tail ---"
+	dmesg 2>/dev/null | tail -12
+} >> "$L" 2>&1
+
+[ "$MODE" = "quick" ] && exit 0
+
+{
+	ensure_debugfs
+	echo "--- binder state ---"
+	head -80 /sys/kernel/debug/binder/state 2>/dev/null
+	echo "--- binder transactions ---"
+	head -300 /sys/kernel/debug/binder/transactions 2>/dev/null
+	echo "--- sysrq-t (all task kernel stacks) ---"
+	# MAGIC_SYSRQ is on: this prints every task's kernel stack to the kernel
+	# log, which is the only reliable way to see a spin that /proc/<tid>/stack
+	# returns empty for.  kmsgdump also captures it.
+	echo t > /proc/sysrq-trigger 2>/dev/null
+	sleep 1
+	dmesg 2>/dev/null | tail -220
+	for WHO in system_server zygote; do
+		P=$(ps 2>/dev/null | awk -v n="$WHO" '$NF == n { print $1; exit }')
+		[ -n "$P" ] || continue
+		echo "--- $WHO ($P) threads: tid comm state wchan ---"
+		for d in /proc/$P/task/*; do
+			[ -d "$d" ] || continue
+			t=${d##*/}
+			cm=$(sed 's/^.*(//; s/).*$//' "$d/stat" 2>/dev/null)
+			st=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | cut -d' ' -f1)
+			echo "$t $cm $st $(cat "$d/wchan" 2>/dev/null)"
+		done
+		echo "--- $WHO ($P) kernel stacks (top frame per thread) ---"
+		for d in /proc/$P/task/*; do
+			[ -d "$d" ] || continue
+			t=${d##*/}
+			echo "tid $t: $(head -1 "$d/stack" 2>/dev/null)"
+		done
+	done
+	echo "--- user processes (state + wchan) ---"
+	ps 2>/dev/null | awk 'NR > 1 && $NF !~ /^\[/ { print $1, $NF }' | while read p n; do
+		[ -d "/proc/$p" ] || continue
+		st=$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null | cut -d' ' -f1)
+		echo "pid $p $n state=$st wchan=$(cat /proc/$p/wchan 2>/dev/null)"
+	done
+} >> "$L" 2>&1
+
+if [ "$MODE" = "java" ] || [ "$MODE" = "am" ]; then
+	# SIGQUIT makes Dalvik write every Java thread stack of the target to
+	# dalvik.vm.stack-trace-file (/data/anr/traces.txt).  Delete the old file
+	# so Dalvik creates it with the right owner.  This suspends all VM
+	# threads of the target for a few seconds, so it is only done by the
+	# `java` mode, never by the routine `full`/`quick` snapshots.
+	# dump_java revalidates the target's starttime immediately before
+	# SIGQUIT: the caller captures it just before the call, and a changed
+	# (or vanished) starttime means the PID was reused - do not signal it.
+	dump_java() {
+		who="$1"; pid="$2"; want_start="$3"
+		[ -n "$pid" ] || return 0
+		[ -d "/proc/$pid" ] || return 0
+		now_start=$(proc_starttime "$pid")
+		if [ -z "$now_start" ] || [ -z "$want_start" ] || [ "$now_start" != "$want_start" ]; then
+			echo "--- Dalvik dump of $who (pid $pid) skipped: stale pid (start=$want_start now=$now_start) ---" >> "$L" 2>&1
+			return 0
+		fi
+		rm -f /data/anr/traces.txt 2>/dev/null
+		kill -3 "$pid" 2>/dev/null
+		sleep 5
+		{
+			echo "--- Dalvik dump of $who (pid $pid) ---"
+			head -500 /data/anr/traces.txt 2>/dev/null || echo "(no traces file for $who)"
+		} >> "$L" 2>&1
+	}
+	# system_server resolved fresh, here, immediately before its dump.
+	SYS=$(find_sys)
+	if [ -n "$SYS" ]; then
+		dump_java system_server "$SYS" "$(proc_starttime "$SYS")"
+	fi
+	# and every app process (comm contains a dot), one at a time.  Each
+	# starttime is captured fresh in its own iteration, after the previous
+	# dump's 5 s sleep, so a pid reused meanwhile is not SIGQUIT-ed.
+	for d in /proc/[0-9]*; do
+		[ -d "$d" ] || continue
+		p=${d#/proc/}
+		# App processes have comm=app_process and the package name only in
+		# cmdline, so match both (the old comm-only test found nothing and
+		# the app's Java stacks were never captured).
+		cm=$(cat "$d/comm" 2>/dev/null)
+		cl=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null)
+		case "$cm $cl" in
+		*.*) dump_java "$cm" "$p" "$(proc_starttime "$p")" ;;
+		esac
+	done
+fi
+
+if [ "$MODE" = "full" ] || [ "$MODE" = "am" ]; then
+	# dumpsys goes through binder; a wedged service blocks the call, so bound
+	# all three and never let one stall the snapshot.
+	/system/bin/dumpsys SurfaceFlinger > /mnt/probe/d-sf.txt  2>&1 &
+	p1=$!
+	/system/bin/dumpsys window         > /mnt/probe/d-win.txt 2>&1 &
+	p2=$!
+	/system/bin/dumpsys activity       > /mnt/probe/d-act.txt 2>&1 &
+	p3=$!
+	sleep 12
+	kill $p1 $p2 $p3 2>/dev/null
+	{
+		echo "--- dumpsys SurfaceFlinger ---"
+		head -100 /mnt/probe/d-sf.txt 2>/dev/null
+		echo "--- dumpsys window ---"
+		head -100 /mnt/probe/d-win.txt 2>/dev/null
+		echo "--- dumpsys activity ---"
+		head -150 /mnt/probe/d-act.txt 2>/dev/null
+	} >> "$L" 2>&1
+fi
+
+if [ "$MODE" = "am" ]; then
+	# `am start` can print its verdict and then hang; this probe bounds it
+	# with sleep 20 + kill.  If "--- am start HOME ---" is empty in
+	# late-diag.txt, read the verdict from android-log.txt instead of
+	# removing the probe.
+	# If this brings the UI up, ActivityManager is alive and only the
+	# systemReady -> startHomeActivity step never ran.
+	( /system/bin/am start -a android.intent.action.MAIN \
+		-c android.intent.category.HOME > /mnt/probe/am.txt 2>&1 ) &
+	p=$!
+	sleep 20
+	kill $p 2>/dev/null
+	{
+		echo "--- am start HOME ---"
+		cat /mnt/probe/am.txt 2>/dev/null
+	} >> "$L" 2>&1
+fi
+exit 0

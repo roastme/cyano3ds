@@ -1,0 +1,67 @@
+#!/bin/sh
+# heartbeat - prove the kernel is still scheduling, two ways that never touch
+# the SD card:
+#   * /dev/kmsg  -> printk -> console + kmsg.log, and
+#   * fbsay on /dev/fb1 -> the BOTTOM screen, bypassing printk/console_lock.
+#
+# If the bottom screen keeps counting after everything else stops, the
+# kernel is alive and only the console/storage path is stuck; if it stops,
+# the kernel stopped scheduling. The bottom-screen copy exists because
+# printk can block on console_lock, which looks like a frozen kernel.
+# It also reports the wait channel of the two SD-logging processes.
+SYS=""; KM=""; LD=""
+n=0
+while true; do
+	up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)
+	fl=$(awk '{print $2}' /proc/ctr_lcd_flips 2>/dev/null)
+	{ [ -n "$SYS" ] && [ -d "/proc/$SYS" ]; } || SYS=$(ps 2>/dev/null | awk '$NF == "system_server" { print $1; exit }')
+	{ [ -n "$KM" ] && [ -d "/proc/$KM" ]; } || KM=$(ps 2>/dev/null | awk '$4 == "kmsgdump" { print $1; exit }')
+	{ [ -n "$LD" ] && [ -d "/proc/$LD" ]; } || LD=$(ps 2>/dev/null | awk '$4 == "logdump" { print $1; exit }')
+	st="-"; wc="-"
+	if [ -n "$SYS" ] && [ -d "/proc/$SYS" ]; then
+		st=$(sed 's/^.*) //' "/proc/$SYS/stat" 2>/dev/null | cut -d' ' -f1)
+		wc=$(cat "/proc/$SYS/wchan" 2>/dev/null)
+	fi
+	km=$(cat "/proc/$KM/wchan" 2>/dev/null)
+	ld=$(cat "/proc/$LD/wchan" 2>/dev/null)
+	# Top CPU-consuming thread of system_server.  If the freeze is a spinning
+	# realtime userspace thread, this names it (cumulative utime+stime ticks).
+	top=""; topn=0
+	if [ -n "$SYS" ] && [ -d "/proc/$SYS/task" ]; then
+		for d in /proc/$SYS/task/*; do
+			[ -d "$d" ] || continue
+			c=$(awk '{print $14+$15}' "$d/stat" 2>/dev/null)
+			[ -n "$c" ] || continue
+			if [ "$c" -gt "$topn" ]; then
+				topn=$c
+				top=${d##*/}
+			fi
+		done
+	fi
+	tcm="-"
+	# A TID is not a PID: the thread's files live under
+	# /proc/<pid>/task/<tid>/, not /proc/<tid>/.  Reading the latter blanked
+	# this whole block (unless the TID happened to collide with a PID).
+	[ -n "$top" ] && tcm=$(sed 's/^.*(//; s/).*$//' "/proc/$SYS/task/$top/stat" 2>/dev/null)
+	# What is that thread actually doing?  If it is in a syscall,
+	# /proc/<pid>/task/<tid>/syscall gives the syscall number, args and the
+	# PC; the kernel PC is field 30 (kstkeip) of the task stat.  The last
+	# heartbeat before the freeze therefore names the kernel path spinning.
+	tst="-"; twc="-"; tsy="-"
+	if [ -n "$top" ]; then
+		tst=$(sed 's/^.*) //' "/proc/$SYS/task/$top/stat" 2>/dev/null | cut -d' ' -f1)
+		twc=$(cat "/proc/$SYS/task/$top/wchan" 2>/dev/null)
+		tsy=$(cat "/proc/$SYS/task/$top/syscall" 2>/dev/null | tr '\t' ',')
+	fi
+	echo "<4>[hb $n] t=$up flips=$fl sys=$st/$wc top=$tcm($top)=$topn $tst $twc syscall=$tsy kmsgdump=$km logdump=$ld" > /dev/kmsg 2>/dev/null
+	# NOTE: the top-screen liveness bar is drawn by a *separate* /bin/hbfb
+	# --loop process started from /init, not from here: this line's printk can
+	# block on console_lock, and the indicator must survive that.
+	# Log-only heartbeat.  It is deliberately NOT drawn on the bottom screen:
+	# that panel belongs to Android now, and clearing/repainting it every 6 s
+	# wiped whatever the framework had composited (and raced SurfaceFlinger
+	# for the single panel).  The kernel log is the record; the top screen is
+	# the console.
+	n=$((n+1))
+	sleep 6
+done

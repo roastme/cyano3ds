@@ -35,21 +35,16 @@ kmsg() {
 echo "selftest: $(date) (uptime $(cut -d' ' -f1 /proc/uptime) s)"
 echo "kernel: $(cat /proc/version 2>/dev/null)"
 
-echo "--- clocksource / high-resolution timers (ctr_time.c) ---"
+echo "--- clocksource / high-resolution timers ---"
 CS=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
 # jiffies is deliberate: precise 1 ms hrtimers saturate the single core
-# under Android.  ctr_time.c logs
-# "clocksource NOT registered" when it skips registration on purpose, so
-# accept jiffies only with that line present; ctr-mpcore-wdt passes again
-# if/when HRT is re-enabled after the saturation source is found.
+# under Android, so no HRES-valid clocksource is registered (the old
+# ctr_time.c probe that verified the counter and then declined to
+# register was removed).  ctr-mpcore-wdt still passes on a
+# card running an older kernel that has it.
 case "$CS" in
 	ctr-mpcore-wdt) pass "clocksource $CS (MPCore watchdog, 32-bit)" ;;
-	jiffies)
-		if kmsg 'clocksource NOT registered' >/dev/null 2>&1; then
-			pass "clocksource jiffies (by design: HRT saturates Android)"
-		else
-			fail "clocksource jiffies without the NOT-registered line"
-		fi ;;
+	jiffies) pass "clocksource jiffies (by design: HRT saturates Android)" ;;
 	'') fail "clocksource unreadable" ;;
 	*) fail "clocksource $CS (expected ctr-mpcore-wdt or jiffies-by-design)" ;;
 esac

@@ -55,6 +55,34 @@ struct ctr_extrapad {
 	unsigned errors;
 };
 
+/*
+ * Release any ZL/ZR we have reported as pressed.  Called when the I2C
+ * read fails (error or the all-ones no-answer reply): without it a
+ * chip that dies mid-press leaves KEY_VOLUMEUP/DOWN down in Android
+ * forever (volume pinned at max, repeat events) until reboot.
+ */
+static void ctr_extrapad_clear_pressed(struct ctr_extrapad *ep,
+				       const char *why)
+{
+	bool released = false;
+
+	if (ep->zl) {
+		ep->zl = false;
+		input_report_key(ep->input, KEY_VOLUMEDOWN, false);
+		released = true;
+	}
+	if (ep->zr) {
+		ep->zr = false;
+		input_report_key(ep->input, KEY_VOLUMEUP, false);
+		released = true;
+	}
+	if (released) {
+		input_sync(ep->input);
+		dev_warn(&ep->client->dev,
+			 "%s: released stuck ZL/ZR key(s)\n", why);
+	}
+}
+
 static void ctr_extrapad_poll(struct work_struct *work)
 {
 	struct ctr_extrapad *ep = container_of(to_delayed_work(work),
@@ -77,6 +105,7 @@ static void ctr_extrapad_poll(struct work_struct *work)
 				dev_warn(&ep->client->dev,
 					 "all-ones reply (raw ff ff): is this node on the right I2C bus?"
 					 " ZL/ZR is on 0x10148000 (bus 2), not 0x10144000\n");
+			ctr_extrapad_clear_pressed(ep, "all-ones reply");
 			schedule_delayed_work(&ep->work, msecs_to_jiffies(POLL_MS));
 			return;
 		}
@@ -105,8 +134,10 @@ static void ctr_extrapad_poll(struct work_struct *work)
 			dev_info(&ep->client->dev,
 				 "ZR=%d (raw %02x %02x)\n", zr, buf[0], buf[1]);
 		}
-	} else if (++ep->errors == 1 || (ep->errors % 500) == 0) {
-		dev_warn(&ep->client->dev, "read failed: %d\n", err);
+	} else {
+		if (++ep->errors == 1 || (ep->errors % 500) == 0)
+			dev_warn(&ep->client->dev, "read failed: %d\n", err);
+		ctr_extrapad_clear_pressed(ep, "read failed");
 	}
 
 	schedule_delayed_work(&ep->work, msecs_to_jiffies(POLL_MS));
@@ -151,6 +182,8 @@ static int ctr_extrapad_remove(struct i2c_client *client)
 	struct ctr_extrapad *ep = i2c_get_clientdata(client);
 
 	cancel_delayed_work_sync(&ep->work);
+	/* No release event would ever come from a removed driver. */
+	ctr_extrapad_clear_pressed(ep, "removed");
 	return 0;
 }
 

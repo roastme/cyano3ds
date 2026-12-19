@@ -117,8 +117,14 @@ python3 "$REPO/port/scripts/fix-cm6-lowmem.py"   "$CM6_DIR"
 # ARMv6K SMP: hardware TLS in Thumb-1 (kuser helper) + mpcore CPU target
 python3 "$REPO/port/scripts/fix-smp-armv6k.py"   "$CM6_DIR"
 
-say "9/9  installd: dexopt child keeps root (ext4 /data pre-dexopt skip)"
+say "9/10 installd: dexopt child keeps root (ext4 /data pre-dexopt skip)"
 # A non-root dexopt SIGSEGVs on this port.  With a persistent ext4 /data the
 # boot init may skip its root pre-dexopt, but only once installd's own dexopt
 # works; the device tree also ships the marker the init looks for.
 python3 "$REPO/port/scripts/fix-cm6-installd-dexopt-root.py" "$CM6_DIR"
+
+say "10/10 packages.xml timestamp compatibility"
+# A CM7 -> CM6 card keeps /data, and CM7's packages.xml lacks Froyo's ts=
+# attribute: PackageManagerService.writeLP() then NPEs on a null string and
+# system_server never starts.
+python3 "$REPO/port/scripts/fix-cm6-packages-timestamp.py" "$CM6_DIR"

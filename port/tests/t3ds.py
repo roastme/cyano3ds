@@ -18,6 +18,7 @@ PORT = pathlib.Path(__file__).resolve().parent.parent
 REPO = PORT.parent
 SCRIPTS = PORT / "scripts"
 USERLAND = PORT / "userland"
+INITRAMFS_SRC = PORT / "initramfs"
 KERNEL_TREE = pathlib.Path(os.environ.get(
     "KERNEL_TREE", os.path.expanduser("~/p3ds/src/linux-3ds")))
 

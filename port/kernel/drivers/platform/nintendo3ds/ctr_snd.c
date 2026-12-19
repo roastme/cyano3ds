@@ -186,9 +186,14 @@ static int cdc_w(struct regmap *map, u16 pr, u8 val)
 
 static int cdc_r(struct regmap *map, u16 pr, u8 *val)
 {
-	unsigned int tmp;
+	unsigned int tmp = 0;
 	int err = regmap_read(map, pr, &tmp);
-	*val = tmp & 0xff;
+
+	/* Only publish the value on success: on a failed read regmap
+	 * leaves tmp untouched, and copying it out anyway fed callers
+	 * that ignore the error an uninitialized stack byte. */
+	if (!err)
+		*val = tmp & 0xff;
 	return err;
 }
 
@@ -205,16 +210,23 @@ static int cdc_mask(struct regmap *map, u16 pr, u8 val, u8 mask)
 static int cdc_wait_mask(struct regmap *map, u16 pr, u8 val, u8 mask)
 {
 	int i;
+	u8 d = 0;
+
 	for (i = 0; i < 100; i++) {
-		u8 d;
 		int err = cdc_r(map, pr, &d);
+
 		if (err)
 			return err;
 		if ((d & mask) == val)
 			return 0;
 		usleep_range(1000, 2000);
 	}
-	return 0;
+	/* A DAC that never comes up is a dead codec, not success: the
+	 * old `return 0` here let bring-up report "codec ready" over a
+	 * link that had timed out (the DAC-up wait below). */
+	pr_err("codec reg %u: bits 0x%02x never became 0x%02x (last 0x%02x)\n",
+	       pr, mask, val, d);
+	return -ETIMEDOUT;
 }
 
 static int ctr_set_i2s_freq(struct regmap *map, int line, bool khz47)
@@ -248,6 +260,21 @@ static void ctr_pdn_mclk(bool enable)
  * coefficients, does not touch p100.49/p100.123, runs I2S line 2 at
  * 32.73 kHz and uses Octoblimp's speaker/headphone gains.
  */
+/*
+ * One checked codec step (5.11 style: a macro here is clearer than 30
+ * open-coded `err = ...; if (err) return err;` lines, and the caller,
+ * ctr_tsc probe, already warns-and-continues on a failed codec init,
+ * so bailing out reports a dead link instead of "codec ready").
+ */
+#define CDC_STEP(expr)							\
+	do {								\
+		err = (expr);						\
+		if (err) {						\
+			pr_err("codec init: %s failed: %d\n", #expr, err); \
+			return err;					\
+		}							\
+	} while (0)
+
 int ctr_snd_codec_init(struct regmap *map)
 {
 	u8 id = 0, rev = 0, hpval;
@@ -276,21 +303,21 @@ int ctr_snd_codec_init(struct regmap *map)
 			id);
 
 	/* Headset detection timing + reset the detection state machine. */
-	cdc_w(map, CDC_100_67, 0x11);
-	cdc_mask(map, CDC_101_119, 1, 1);
+	CDC_STEP(cdc_w(map, CDC_100_67, 0x11));
+	CDC_STEP(cdc_mask(map, CDC_101_119, 1, 1));
 	/* Don't force the GPIO pins; VREF on; PLL on. */
-	cdc_mask(map, CDC_GPI1_GPI2_PIN_CTRL, 0x66, 0x66);
-	cdc_w(map, CDC_101_122, 1);
-	cdc_mask(map, CDC_100_34, 0x18, 0x18);
+	CDC_STEP(cdc_mask(map, CDC_GPI1_GPI2_PIN_CTRL, 0x66, 0x66));
+	CDC_STEP(cdc_w(map, CDC_101_122, 1));
+	CDC_STEP(cdc_mask(map, CDC_100_34, 0x18, 0x18));
 
 	/* Force the speaker path rather than reading the headphone-jack GPIO. */
-	cdc_mask(map, CDC_HEADSET_SEL, 0x20, 0x30);
-	cdc_mask(map, CDC_100_67, 0, 0x80);
-	cdc_mask(map, CDC_100_67, 0x80, 0x80);
+	CDC_STEP(cdc_mask(map, CDC_HEADSET_SEL, 0x20, 0x30));
+	CDC_STEP(cdc_mask(map, CDC_100_67, 0, 0x80));
+	CDC_STEP(cdc_mask(map, CDC_100_67, 0x80, 0x80));
 
 	/* Codec-side I2S dividers: line 1 32 kHz, line 2 32 kHz (or 47 kHz). */
-	ctr_set_i2s_freq(map, 1, false);
-	ctr_set_i2s_freq(map, 2, i2s2_47k);
+	CDC_STEP(ctr_set_i2s_freq(map, 1, false));
+	CDC_STEP(ctr_set_i2s_freq(map, 2, i2s2_47k));
 
 	/* SoC I2S controller.  Bits 12-14 are only writable while disabled. */
 	i2s = ioremap(I2S_BASE, I2S_SIZE);
@@ -308,42 +335,55 @@ int ctr_snd_codec_init(struct regmap *map)
 	iounmap(i2s);
 
 	/* Output stage: power the DAC, unmute both lines, power the drivers. */
-	cdc_mask(map, CDC_101_17, 0x10, 0x1C);
-	cdc_w(map, CDC_100_122, 0);	/* I2S1 volume 0 dB */
-	cdc_w(map, CDC_100_120, 0);	/* I2S2 volume 0 dB */
-	cdc_mask(map, CDC_100_118, 0xC0, 0xC0);
+	CDC_STEP(cdc_mask(map, CDC_101_17, 0x10, 0x1C));
+	CDC_STEP(cdc_w(map, CDC_100_122, 0));	/* I2S1 volume 0 dB */
+	CDC_STEP(cdc_w(map, CDC_100_120, 0));	/* I2S2 volume 0 dB */
+	CDC_STEP(cdc_mask(map, CDC_100_118, 0xC0, 0xC0));
 	msleep(10);
-	cdc_wait_mask(map, CDC_100_37, 0x88, 0x88);
-	cdc_w(map, CDC_101_10, 0xA);
+	CDC_STEP(cdc_wait_mask(map, CDC_100_37, 0x88, 0x88));
+	CDC_STEP(cdc_w(map, CDC_101_10, 0xA));
 
-	cdc_mask(map, CDC_DAC_DATA_PATH_SETUP, 0xC0, 0xC0);	/* I2S1 unmute */
-	cdc_w(map, CDC_DAC_VOLUME_CTRL, 0);
-	cdc_mask(map, CDC_100_119, 0, 0xC);			/* I2S2 unmute */
+	CDC_STEP(cdc_mask(map, CDC_DAC_DATA_PATH_SETUP, 0xC0, 0xC0)); /* I2S1 unmute */
+	CDC_STEP(cdc_w(map, CDC_DAC_VOLUME_CTRL, 0));
+	CDC_STEP(cdc_mask(map, CDC_100_119, 0, 0xC));		/* I2S2 unmute */
 
 	/* Headphone driver.  Two vendor/revision variants exist. */
 	if ((id & 0xF) <= 1 && ((rev & 0x70) >> 4) <= 2)
 		hpval = 0x3C;
 	else
 		hpval = 0x1C;
-	cdc_w(map, CDC_101_11, hpval);
-	cdc_w(map, CDC_101_12, (DRIVER_GAIN_HP << 3) | 4);
-	cdc_w(map, CDC_101_22, ANALOG_VOLUME_HP);
-	cdc_w(map, CDC_101_23, ANALOG_VOLUME_HP);
+	CDC_STEP(cdc_w(map, CDC_101_11, hpval));
+	CDC_STEP(cdc_w(map, CDC_101_12, (DRIVER_GAIN_HP << 3) | 4));
+	CDC_STEP(cdc_w(map, CDC_101_22, ANALOG_VOLUME_HP));
+	CDC_STEP(cdc_w(map, CDC_101_23, ANALOG_VOLUME_HP));
 
 	/* Speaker driver: power on, unmute, analog volume. */
-	cdc_mask(map, CDC_101_17, 0xC0, 0xC0);
-	cdc_w(map, CDC_101_18, (DRIVER_GAIN_SP << 2) | 2);
-	cdc_w(map, CDC_101_19, (DRIVER_GAIN_SP << 2) | 2);
-	cdc_w(map, CDC_101_27, ANALOG_VOLUME_SP);
-	cdc_w(map, CDC_101_28, ANALOG_VOLUME_SP);
+	CDC_STEP(cdc_mask(map, CDC_101_17, 0xC0, 0xC0));
+	CDC_STEP(cdc_w(map, CDC_101_18, (DRIVER_GAIN_SP << 2) | 2));
+	CDC_STEP(cdc_w(map, CDC_101_19, (DRIVER_GAIN_SP << 2) | 2));
+	CDC_STEP(cdc_w(map, CDC_101_27, ANALOG_VOLUME_SP));
+	CDC_STEP(cdc_w(map, CDC_101_28, ANALOG_VOLUME_SP));
 
 	/* Let the headphone/speaker outputs settle. */
 	msleep(38);
 
-	cdc_r(map, CDC_101_11, &id);
-	pr_info("codec ready (readback p101.11 = 0x%02x, wrote 0x%02x)\n", id, hpval);
+	/* Readback is diagnostic only (every write above already
+	 * succeeded): warn on failure instead of failing a bring-up
+	 * whose writes all landed. */
+	{
+		u8 rb = 0;
+		int rerr = cdc_r(map, CDC_101_11, &rb);
+
+		if (rerr)
+			pr_warn("codec ready (readback p101.11 failed: %d, wrote 0x%02x)\n",
+				rerr, hpval);
+		else
+			pr_info("codec ready (readback p101.11 = 0x%02x, wrote 0x%02x)\n",
+				rb, hpval);
+	}
 	return 0;
 }
+#undef CDC_STEP
 EXPORT_SYMBOL_GPL(ctr_snd_codec_init);
 
 /* ------------------------------------------------------------------------- */

@@ -1,0 +1,52 @@
+#!/bin/sh
+# Capture SystemServer just before/after its systemReady handoff, without the
+# recurring ps/service/dumpsys workload of lateprobe.  The delays are measured
+# from init's SD mount (early in boot).  The boot now reaches
+# ActivityManager "Start running!" / the home activity around t=90-120 s, so
+# sample well past that to see whether the launcher ever draws and flips.
+D="${1:-/mnt/sd/CYANO3DS}"
+[ -d "$D" ] || exit 0
+n=0
+for delay in 68 12 8 8 10 20 40 60; do
+	sleep "$delay"
+	n=$((n + 1))
+	TMP="/mnt/probe/firstframe-$n.txt"
+	TRACE="/mnt/probe/firstframe-traces-$n.txt"
+	P=$(ps 2>/dev/null | awk '$NF == "system_server" { print $1; exit }')
+	: > "$TMP"
+	{
+		echo "===== first-frame sample $n uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s $(date 2>/dev/null) ====="
+		echo "--- flips ---"
+		cat /proc/ctr_lcd_flips 2>/dev/null
+		echo "--- processes ---"
+		ps
+		if [ -n "$P" ] && [ -d "/proc/$P" ]; then
+			echo "--- system_server pid=$P stat/wchan/syscall ---"
+			cat "/proc/$P/stat" "/proc/$P/wchan" "/proc/$P/syscall" 2>/dev/null
+			rm -f /data/anr/traces.txt "$TRACE" 2>/dev/null
+			kill -3 "$P" 2>/dev/null
+			sleep 3
+			if [ -s /data/anr/traces.txt ]; then
+				cp /data/anr/traces.txt "$TRACE" 2>/dev/null
+				echo "Dalvik thread dump captured."
+			else
+				echo "Dalvik thread dump not available."
+			fi
+		else
+			echo "system_server not found."
+		fi
+		# The home app runs in android.process.acore / com.android.launcher
+		# on this build.  Capture it too: the panel only updates once it
+		# draws its first frame, and that is what "stuck at flinger" is.
+		A=$(ps 2>/dev/null | awk '$1 ~ /^[0-9]+$/ && /acore|launcher/ { print $1; exit }')
+		if [ -n "$A" ] && [ -d "/proc/$A" ]; then
+			echo "--- app pid=$A stat/wchan/syscall ---"
+			cat "/proc/$A/stat" "/proc/$A/wchan" "/proc/$A/syscall" 2>/dev/null
+		else
+			echo "--- no home-app process yet ---"
+		fi
+	} >> "$TMP" 2>&1
+	cp "$TMP" "$D/firstframe-$n.txt" 2>/dev/null
+	[ -s "$TRACE" ] && cp "$TRACE" "$D/firstframe-traces-$n.txt" 2>/dev/null
+	sync
+ done

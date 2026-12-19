@@ -59,8 +59,9 @@ check("sensors.nintendo3ds.so" in st,
 mkinit = read(SCRIPTS / "mkinitramfs.sh")
 for applet in ("i2cget", "i2cdetect", "i2ctransfer"):
     check(applet in mkinit, f"mkinitramfs.sh does not install the {applet} applet")
-check("/dev/i2c-*" in mkinit and "i2c-boot.txt" in mkinit,
-      "mkinitramfs.sh does not dump the i2c buses at boot")
+init = read(INITRAMFS_SRC / "init.sh.in")
+check("/dev/i2c-*" in init and "i2c-boot.txt" in init,
+      "init.sh.in does not dump the i2c buses at boot")
 
 # Packing a system tree without the HAL must fail loudly, not silently
 # produce an image with no sensors.

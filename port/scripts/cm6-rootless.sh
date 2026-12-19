@@ -28,6 +28,10 @@ PORT_SCRIPTS="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$PORT_SCRIPTS/../.." && pwd)"
 ROOT="$(cd "$REPO/.." && pwd)"
 . "$PORT_SCRIPTS/../pins.sh"
+ROOTLESS_FLAVOR=cm6
+ROOTLESS_ARCH=i386
+ROOTLESS_LINUX32=1
+. "$PORT_SCRIPTS/lib/rootless-common.sh"
 
 BASE="${BASE:-$ROOT/cm6}"
 CM6_DIR="${CM6_DIR:-$BASE/src}"
@@ -46,40 +50,13 @@ DBS="$TOOLS/dbs/usr/sbin/debootstrap"
 export DEBOOTSTRAP_DIR="$TOOLS/dbs/usr/share/debootstrap"
 KEYRING="$TOOLS/kr/usr/share/keyrings/ubuntu-archive-keyring.gpg"
 
-say() { echo; echo "==> $*"; }
-die() { echo "FATAL: $*" >&2; exit 1; }
-
 # Run a command inside the i386 12.04 chroot as fake root.  linux32 makes
 # uname report i686, which Froyo's build/core/envsetup.mk keys on.
 inchroot() {
-	mkdir -p "$TMP_DIR"
-	"$PROOT" -0 -r "$CHROOT" -b /proc -b /dev -b "$REPO:/port" -b "$CM6_DIR:/cm6" \
-		-b "$TMP_DIR:/tmp" \
-		-w "${WD:-/}" \
-		/usr/bin/env -i HOME=/root TERM=xterm LANG=C \
-		PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin \
-		/usr/bin/linux32 /bin/bash -c "$*"
+	rootless_inchroot /cm6 "$CM6_DIR" "$@"
 }
 
 # ---------------------------------------------------------------------------
-fix_initscripts_deb() {
-	local marker="$CHROOT/var/lib/cm6-rootless-initscripts"
-	[ -f "$marker" ] && return 0
-	local deb
-	deb=$(ls "$CHROOT"/var/cache/apt/archives/initscripts_*_i386.deb 2>/dev/null | head -1)
-	[ -n "$deb" ] || die "no cached initscripts deb under $CHROOT/var/cache/apt/archives"
-	local work="$LOCAL/work-initscripts"
-	rm -rf "$work"
-	dpkg-deb -R "$deb" "$work"
-	printf '#!/bin/sh\n# rootless build: init-script setup calls mount, which needs root\nexit 0\n' \
-		> "$work/DEBIAN/postinst"
-	chmod 755 "$work/DEBIAN/postinst"
-	dpkg-deb -Zgzip -b "$work" "$LOCAL/initscripts-rootless.deb" >/dev/null
-	mv "$LOCAL/initscripts-rootless.deb" "$deb"
-	touch "$marker"
-	echo "    repacked initscripts deb"
-}
-
 stage_bootstrap() {
 	say "bootstrap: debootstrap precise (i386) into $CHROOT"
 	[ -x "$PROOT" ] || die "no proot at $PROOT (run cm7-rootless.sh tools first)"
@@ -151,14 +128,4 @@ if [ "${1:-}" = "run" ]; then
 	exit $?
 fi
 
-mkdir -p "$LOGS" "$LOCAL"
-STAGES="${*:-bootstrap chroot}"
-for s in $STAGES; do
-	log="$LOGS/$s.log"
-	echo "### stage $s (log: $log)"
-	CUR_STAGE="$s"
-	trap 'echo "FATAL: stage $CUR_STAGE failed (full output: $LOGS/$CUR_STAGE.log)" >&2' ERR
-	"stage_$s" 2>&1 | tee -a "$log"
-	trap - ERR
-done
-echo; echo "all requested stages done"
+rootless_run_stages "bootstrap chroot" "$@"

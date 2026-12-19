@@ -666,6 +666,7 @@ static void ctr_cam_drain(struct ctr_cam *cam, struct ctr_cam_port *p,
 static void ctr_cam_overrun(struct ctr_cam *cam, struct ctr_cam_port *p)
 {
 	struct ctr_cam_sensor *s = &cam->sensor[cam->cur];
+	int ret;
 
 	ctr_cam_port_stop(p, &cam->win);
 	cam->stats.overruns++;
@@ -678,7 +679,11 @@ static void ctr_cam_overrun(struct ctr_cam *cam, struct ctr_cam_port *p)
 		dev_warn(cam->dev,
 			 "%s: %u overruns without a frame; slowing the pixel clock to P1 %u\n",
 			 s->name, cam->consec_overruns, cam->p1);
-		ctr_cam_sensor_start(cam, s, cam->width, cam->height, cam->p1);
+		ret = ctr_cam_sensor_start(cam, s, cam->width, cam->height, cam->p1);
+		if (ret)
+			dev_warn(cam->dev,
+				 "%s: sensor restart at P1 %u failed: %d (continuing at the old rate)\n",
+				 s->name, cam->p1, ret);
 		cam->consec_overruns = 0;
 	} else if (cam->consec_overruns == CAM_OVERRUN_SLOWDOWN * 4) {
 		dev_warn(cam->dev,
@@ -735,8 +740,15 @@ static void ctr_cam_recover(struct ctr_cam *cam, struct ctr_cam_port *p,
 		usleep_range(5000, 6000);
 	}
 	ctr_cam_port_reset(p, &cam->win);
-	if (step >= 2)
-		ctr_cam_sensor_start(cam, s, cam->width, cam->height, cam->p1);
+	if (step >= 2) {
+		int ret = ctr_cam_sensor_start(cam, s, cam->width,
+					       cam->height, cam->p1);
+
+		if (ret)
+			dev_warn(cam->dev,
+				 "%s: sensor restart (recovery step %u) failed: %d\n",
+				 s->name, step, ret);
+	}
 	ctr_cam_reset_framing(cam);
 	ctr_cam_port_start(cam, p);
 }
@@ -796,6 +808,14 @@ static int ctr_cam_thread(void *data)
 					 div_u64(cam->last_data_ns - started,
 						 NSEC_PER_MSEC), recovery);
 			}
+			/*
+			 * Data is flowing again: reset the recovery ladder
+			 * and its deadline, so a later stall gets the full
+			 * escalation (steps 1-3) instead of none (the old
+			 * !seen_data gate) or a spent one.
+			 */
+			recovery = 0;
+			next_recovery = cam->last_data_ns + CAM_NODATA_NS;
 			continue;
 		}
 
@@ -807,17 +827,25 @@ static int ctr_cam_thread(void *data)
 				/*
 				 * A frame is arriving.  Poll fast at every
 				 * resolution: a sleep here is at best the
-				 * requested 0.5-1 ms, and without the ARM9
-				 * clocksource (see ctr_time.c) it is the
-				 * 10 ms tick, which overruns the FIFO before
-				 * the next line arrives.
+				 * requested 0.5-1 ms, and without an
+				 * HRES-valid clocksource (none is registered
+				 * on this port; timekeeping is the HZ=1000
+				 * tick) it is a whole tick, which overruns
+				 * the FIFO before the next line arrives.
 				 */
 				udelay(20);
 				continue;
 			}
 		}
 
-		if (!seen_data && now > next_recovery) {
+		/*
+		 * No data for CAM_NODATA_NS (next_recovery is refreshed on
+		 * every drain above and by each recovery step): escalate
+		 * whether or not data was ever seen.  The old !seen_data
+		 * gate meant a sensor that streamed once and then stalled
+		 * forever never recovered.
+		 */
+		if (now > next_recovery) {
 			if (!recovery)
 				ctr_cam_report_nodata(cam, p);
 			if (recovery < CAM_RECOVERY_STEPS)
@@ -1049,12 +1077,37 @@ static ssize_t ctr_cam_read(struct file *f, char __user *ubuf, size_t len,
 	u32 n;
 
 	if (!(f->f_flags & O_NONBLOCK)) {
-		left = wait_event_interruptible_timeout(cam->frame_wq,
-				ctr_cam_frame_waiting(cam), 2 * HZ);
-		if (left < 0)
-			return left;
-		if (!left)
-			return -ETIMEDOUT;
+		/*
+		 * Wait in 2 s chunks, but only give up with -ETIMEDOUT
+		 * when a whole chunk passes with no progress at all (no
+		 * frame, no FIFO data): the camera HAL's preview thread
+		 * joins against this timeout, so a wedged sensor must
+		 * still surface periodically.  A legitimately slow frame
+		 * (uncapped AE is ~1 fps, and a dark-scene exposure can
+		 * run longer) keeps making FIFO progress, so the read
+		 * waits for it instead of spuriously timing out every
+		 * 2 s mid-frame.  A stop (stream_stop wakes frame_wq)
+		 * breaks out via !streaming below.
+		 */
+		for (;;) {
+			u64 progress = READ_ONCE(cam->last_data_ns);
+			bool streaming, ready;
+
+			left = wait_event_interruptible_timeout(cam->frame_wq,
+					ctr_cam_frame_waiting(cam), 2 * HZ);
+			if (left < 0)
+				return left;
+			if (left > 0)
+				break;
+			spin_lock(&cam->buf_lock);
+			streaming = cam->streaming;
+			ready = cam->ready_seq != cam->user_seq;
+			spin_unlock(&cam->buf_lock);
+			if (!streaming || ready)
+				break;
+			if (READ_ONCE(cam->last_data_ns) == progress)
+				return -ETIMEDOUT;
+		}
 	}
 
 	spin_lock(&cam->buf_lock);
@@ -1066,13 +1119,20 @@ static ssize_t ctr_cam_read(struct file *f, char __user *ubuf, size_t len,
 		spin_unlock(&cam->buf_lock);
 		return -EAGAIN;
 	}
+	/*
+	 * Length check before consuming the frame: swapping first (the
+	 * old order) silently dropped the frame on a short buffer, and
+	 * the caller could never retry with a big enough one.
+	 */
+	if (len < cam->ready_len) {
+		spin_unlock(&cam->buf_lock);
+		return -EINVAL;
+	}
 	swap(cam->ready, cam->user);
 	cam->user_seq = cam->ready_seq;
 	n = cam->ready_len;
 	spin_unlock(&cam->buf_lock);
 
-	if (len < n)
-		return -EINVAL;
 	if (copy_to_user(ubuf, cam->buf[cam->user], n))
 		return -EFAULT;
 	return n;
@@ -1285,6 +1345,16 @@ static int ctr_cam_remove(struct platform_device *pdev)
 {
 	struct ctr_cam *cam = platform_get_drvdata(pdev);
 
+	/*
+	 * Stop streaming first (under cam->lock, like release/open):
+	 * stream_stop() kthread_stops the drain thread and parks the
+	 * sensor.  Deregistering the misc device and freeing the state
+	 * while the thread was still draining FIFO words into it was a
+	 * use-after-free on unbind-while-streaming.
+	 */
+	mutex_lock(&cam->lock);
+	ctr_cam_stream_stop(cam);
+	mutex_unlock(&cam->lock);
 	misc_deregister(&cam->misc);
 	ctr_cam_put_buses(cam);
 	iowrite8(ioread8(cam->pdn) & ~PDN_CAM_CLOCK_ENABLE, cam->pdn);

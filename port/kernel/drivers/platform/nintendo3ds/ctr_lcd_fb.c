@@ -1043,13 +1043,35 @@ static void ctr_cap_setup_file(void)
 		return;
 	}
 	pos = 0;
-	for (i = 0; i < ARM9CAP_SLOTS; i++)
-		kernel_write(f, zeros, ARM9CAP_SIZE, &pos);
+	for (i = 0; i < ARM9CAP_SLOTS; i++) {
+		ssize_t written = kernel_write(f, zeros, ARM9CAP_SIZE, &pos);
+
+		/*
+		 * Every write must land in full: the ARM9 is later told to
+		 * write this file's sectors directly, so a short/failed
+		 * write here that went unnoticed left the mapping (and the
+		 * published sector below) describing blocks the filesystem
+		 * may never have allocated for us.
+		 */
+		if (written != ARM9CAP_SIZE) {
+			pr_err("ctr-cap: writing %s slot %u failed: %zd of %u bytes; not publishing\n",
+			       f->f_path.dentry->d_name.name, i, written,
+			       ARM9CAP_SIZE);
+			kfree(zeros);
+			filp_close(f, NULL);
+			return;		/* ctr_cap_file_ready stays false: retry next time */
+		}
+	}
 	kfree(zeros);
 
 	/* let the data reach the card and the pages go clean: after this the
 	 * kernel never writes the file again, so the ARM9's raw writes stick. */
-	vfs_fsync(f, 0);
+	if (vfs_fsync(f, 0)) {
+		pr_err("ctr-cap: fsync of %s failed; not publishing capture range\n",
+		       f->f_path.dentry->d_name.name);
+		filp_close(f, NULL);
+		return;
+	}
 
 	inode = file_inode(f);
 
@@ -1067,6 +1089,19 @@ static void ctr_cap_setup_file(void)
 		} else {
 			break;
 		}
+	}
+
+	/*
+	 * Never publish sector 0: if bmap found no block at offset 0 (or
+	 * no complete slot), `first` is still 0 and the ARM9 would be
+	 * handed the card's MBR sector to scribble capture frames over.
+	 * Leave file_ready false so a later attempt retries the setup.
+	 */
+	if (!run || run / (ARM9CAP_SIZE / 512u) == 0) {
+		pr_err("ctr-cap: no complete capture slot contiguously mapped (run=%u sectors, first=%u); not publishing\n",
+		       run, first);
+		filp_close(f, NULL);
+		return;
 	}
 
 	ctr_cap_page->magic = ARM9CAP_MAGIC;

@@ -149,8 +149,8 @@ static void ctr_lid_run_hook(struct ctr_lid *lid)
 	dev_info(lid->dev, "sleep hook %s returned %d\n", path, ret);
 }
 
-static void ctr_lid_screen_off(struct ctr_lid *lid);
-static void ctr_lid_screen_on(struct ctr_lid *lid);
+static int ctr_lid_screen_off(struct ctr_lid *lid);
+static int ctr_lid_screen_on(struct ctr_lid *lid);
 
 static void ctr_lid_sleep_work(struct work_struct *work)
 {
@@ -173,9 +173,14 @@ static void ctr_lid_sleep_work(struct work_struct *work)
 		 * enter a real suspend below.
 		 */
 		if (pm_wakelocks_active()) {
+			ret = ctr_lid_screen_off(lid);
+
 			dev_info(lid->dev,
 				 "shell closed: wakelock held, screen off only\n");
-			ctr_lid_screen_off(lid);
+			if (ret)
+				dev_warn(lid->dev,
+					 "screen-off sequence failed: %d (see above; retrying on real suspend)\n",
+					 ret);
 			while (READ_ONCE(lid->closed) &&
 			       READ_ONCE(lid->sleep_on_close) &&
 			       pm_wakelocks_active()) {
@@ -383,14 +388,32 @@ static int ctr_lid_remove(struct platform_device *pdev)
  * path in ctr_lid_sleep_work().  The flag keeps the latter from stacking a
  * second mask save on the real suspend's callbacks.
  */
-static void ctr_lid_screen_off(struct ctr_lid *lid)
+/*
+ * Both halves are best-effort (a failed LED write must not skip the
+ * backlight-off), but no failure is silent any more and the first
+ * error is returned: suspend() propagates it so the PM core aborts
+ * (and the lid work retries) instead of entering a sleep whose
+ * IRQ-mask write never landed - the instant-wake loop - and resume()
+ * propagates it so a dark screen is at least in the log.
+ */
+static int ctr_lid_screen_off(struct ctr_lid *lid)
 {
 	unsigned int v;
-	int i;
+	int i, ret, first_err = 0;
 
 	if (lid->screen_off)
-		return;
+		return 0;
 	lid->screen_off = true;
+
+#define LID_STEP(expr)							\
+	do {								\
+		ret = (expr);						\
+		if (ret) {						\
+			dev_warn(lid->dev, "%s failed: %d\n", #expr, ret); \
+			if (!first_err)					\
+				first_err = ret;			\
+		}							\
+	} while (0)
 
 	/*
 	 * Only "shell opened" may raise the MCU interrupt line while asleep;
@@ -408,7 +431,13 @@ static void ctr_lid_screen_off(struct ctr_lid *lid)
 	 */
 	lid->irq_mask_saved = true;
 	for (i = 0; i < MCU_IRQ_REGS; i++) {
-		if (regmap_read(lid->map, MCU_REG_IRQ_MASK + i, &v)) {
+		ret = regmap_read(lid->map, MCU_REG_IRQ_MASK + i, &v);
+		if (ret) {
+			dev_warn(lid->dev,
+				 "cannot read MCU interrupt mask reg %d: %d\n",
+				 i, ret);
+			if (!first_err)
+				first_err = ret;
 			lid->irq_mask_saved = false;
 			break;
 		}
@@ -420,10 +449,8 @@ static void ctr_lid_screen_off(struct ctr_lid *lid)
 		if (!READ_ONCE(lid->closed))
 			sleep_mask &= ~(u32)(MCU_IRQ_HOME | MCU_IRQ_HOME_REL);
 		for (i = 0; i < MCU_IRQ_REGS; i++)
-			regmap_write(lid->map, MCU_REG_IRQ_MASK + i,
-				     (sleep_mask >> (8 * i)) & 0xff);
-	} else {
-		dev_warn(lid->dev, "cannot read the MCU interrupt mask\n");
+			LID_STEP(regmap_write(lid->map, MCU_REG_IRQ_MASK + i,
+					      (sleep_mask >> (8 * i)) & 0xff));
 	}
 
 	/*
@@ -431,42 +458,73 @@ static void ctr_lid_screen_off(struct ctr_lid *lid)
 	 * panels down as well would need the LCD controllers re-initialised
 	 * on wake (libn3ds LCD_init(), not done here).
 	 */
-	regmap_write(lid->map, MCU_REG_LCD_PWR,
-		     MCU_LCD_TOP_BL_OFF | MCU_LCD_BOT_BL_OFF);
+	LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
+			      MCU_LCD_TOP_BL_OFF | MCU_LCD_BOT_BL_OFF));
 	if (ctr_pm_sleep_is_deep())
-		regmap_write(lid->map, MCU_REG_LCD_PWR, MCU_LCD_PWR_OFF);
-	regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_SLEEP);
+		LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
+				      MCU_LCD_PWR_OFF));
+	LID_STEP(regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_SLEEP));
 
 	/* like power_sleep(): drop whatever is already pending (read clears) */
 	for (i = 0; i < MCU_IRQ_REGS; i++)
-		regmap_read(lid->map, MCU_REG_IRQ_STAT + i, &v);
+		LID_STEP(regmap_read(lid->map, MCU_REG_IRQ_STAT + i, &v));
 
 	/* "the application processor enters sleep": only for PDN sleep */
 	if (ctr_pm_sleep_is_deep())
-		regmap_write(lid->map, MCU_REG_SYS_PWR, MCU_SYS_PWR_SLEEP);
+		LID_STEP(regmap_write(lid->map, MCU_REG_SYS_PWR,
+				      MCU_SYS_PWR_SLEEP));
 	/*
 	 * No enable_irq_wake(): the wake-up is done by the PDN hardware (wake
 	 * sources set in pm.c), and the MCU interrupt controller's parent, a
 	 * GPIO3 pin, cannot be marked as a wake IRQ.
 	 */
+#undef LID_STEP
+	if (first_err) {
+		/*
+		 * Clear the flag so a retry (suspend aborted -> the lid
+		 * work retries pm_suspend; wakelock path -> the real
+		 * suspend) redoes the whole sequence instead of finding
+		 * screen_off set and skipping the write that failed.
+		 * screen_on() no longer gates on the flag, so a lid-open
+		 * in between still runs the restore sequence.
+		 */
+		lid->screen_off = false;
+	}
+	return first_err;
 }
 
-static void ctr_lid_screen_on(struct ctr_lid *lid)
+static int ctr_lid_screen_on(struct ctr_lid *lid)
 {
-	int i;
+	int i, ret, first_err = 0;
 
-	if (!lid->screen_off)
-		return;
+	/*
+	 * Not gated on screen_off: the writes are idempotent (LED auto,
+	 * backlights on), and screen_off() clears its flag when it
+	 * returns an error, so gating here would skip the restore
+	 * exactly for the partial-failure case that needs it.  The mask
+	 * restore still runs only when a mask was saved.
+	 */
 	lid->screen_off = false;
 
+#define LID_STEP(expr)							\
+	do {								\
+		ret = (expr);						\
+		if (ret) {						\
+			dev_warn(lid->dev, "%s failed: %d\n", #expr, ret); \
+			if (!first_err)					\
+				first_err = ret;			\
+		}							\
+	} while (0)
+
 	/* the display controllers are running again (pm.c), so the LCDs can start */
-	regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_AUTO);
+	LID_STEP(regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_AUTO));
 	if (ctr_pm_sleep_is_deep()) {
-		regmap_write(lid->map, MCU_REG_LCD_PWR, MCU_LCD_PWR_ON);
+		LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
+				      MCU_LCD_PWR_ON));
 		msleep(20);
 	}
-	regmap_write(lid->map, MCU_REG_LCD_PWR,
-		     MCU_LCD_TOP_BL_ON | MCU_LCD_BOT_BL_ON);
+	LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
+			      MCU_LCD_TOP_BL_ON | MCU_LCD_BOT_BL_ON));
 
 	/*
 	 * Restore the mask last, after the LCD acknowledgements are out (the
@@ -482,28 +540,36 @@ static void ctr_lid_screen_on(struct ctr_lid *lid)
 		 * 24-29), which nothing in the kernel handles: clear them.
 		 * Bytes 0-2 stay pending for the MCU interrupt controller.
 		 */
-		regmap_read(lid->map, MCU_REG_IRQ_STAT + 3, &v);
+		LID_STEP(regmap_read(lid->map, MCU_REG_IRQ_STAT + 3, &v));
 		for (i = 0; i < MCU_IRQ_REGS; i++)
-			regmap_write(lid->map, MCU_REG_IRQ_MASK + i,
-				     lid->irq_mask[i]);
+			LID_STEP(regmap_write(lid->map,
+					      MCU_REG_IRQ_MASK + i,
+					      lid->irq_mask[i]));
 		lid->irq_mask_saved = false;
 	}
+#undef LID_STEP
+	return first_err;
 }
 
 #ifdef CONFIG_PM_SLEEP
 static int ctr_lid_suspend(struct device *dev)
 {
-	ctr_lid_screen_off(dev_get_drvdata(dev));
-	return 0;
+	/*
+	 * Propagate the first MCU error: aborting the suspend (the lid
+	 * work retries with backoff) beats sleeping with the interrupt
+	 * mask write unlanded, which is an instant wake loop, and beats
+	 * silently staying awake with the backlights on.
+	 */
+	return ctr_lid_screen_off(dev_get_drvdata(dev));
 }
 
 static int ctr_lid_resume(struct device *dev)
 {
 	struct ctr_lid *lid = dev_get_drvdata(dev);
+	int ret = ctr_lid_screen_on(lid);
 
-	ctr_lid_screen_on(lid);
 	ctr_lid_update(lid);
-	return 0;
+	return ret;
 }
 #endif
 

@@ -15,7 +15,7 @@ import re
 import sqlite3
 from t3ds import *
 
-init = read(SCRIPTS / "mkinitramfs.sh")
+init = read(INITRAMFS_SRC / "init.sh.in")
 m = re.search(r'"(INSERT OR REPLACE INTO system [^"]*screen_off_timeout[^"]*)"', init)
 check(m is not None, "no INSERT OR REPLACE of screen_off_timeout in the init")
 if m:

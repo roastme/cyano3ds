@@ -1,0 +1,192 @@
+#!/bin/sh
+# appwatch - snapshot the first app process the instant it appears.
+#
+# The machine stops within ~1 s of the first app process forking, so the
+# snapshot MUST go straight to the SD card and be synced immediately; the
+# buffered tmpfs+flusher design loses it.  The heavy (slow) probes run
+# afterwards, after the fast one is already on the card.
+D=/mnt/sd/CYANO3DS
+[ -d "$D" ] || D=/mnt/probe
+seen=""
+lastpid=""
+pending=""
+n=0
+while true; do
+	cur=""; apppids=""
+	# Cheap detection: /proc/loadavg's 5th field is the last PID the kernel
+	# allocated, so only examine PIDs created since the previous poll.  The
+	# old version scanned all of /proc four times a second at nice -20, used
+	# 21 % CPU and tripled the boot time (it starved system_server).
+	if [ -z "$lastpid" ]; then
+		read _ _ _ _ lastpid _ < /proc/loadavg 2>/dev/null
+		[ -n "$lastpid" ] || lastpid=0
+	fi
+	curpid=""
+	read _ _ _ _ curpid _ < /proc/loadavg 2>/dev/null
+	[ -n "$curpid" ] || curpid=0
+	# re-check app_process of the previous polls: a freshly forked app still
+	# carries zygote's argv[0] for a few ms before ActivityThread.setArgV0().
+	left=""
+	for p in $pending; do
+		[ -d "/proc/$p" ] || continue
+		a0=""
+		[ -r "/proc/$p/cmdline" ] && a0=$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | head -1)
+		case "$a0" in
+		*.*) cur="$cur $a0"; apppids="$apppids $p" ;;
+		*) left="$left $p" ;;
+		esac
+	done
+	pending="$left"
+	# app argv[0] is set within milliseconds; a 1 s window is plenty, and this
+	# keeps a non-app app_process (system_server) from being re-read forever.
+	[ $((n % 10)) = 0 ] && pending=""
+	if [ "$curpid" != "$lastpid" ]; then
+		p=$((lastpid + 1))
+		[ "$curpid" -lt "$lastpid" ] 2>/dev/null && p=1
+		while [ "$p" -le "$curpid" ]; do
+			# PIDs allocated in the interval may already be gone (many
+			# short-lived children), so never read /proc/<p>/... unguarded:
+			# busybox ash reports the failed redirection on the console.
+			if [ -d "/proc/$p" ]; then
+				cm=""
+				read cm < "/proc/$p/comm" 2>/dev/null
+				case "$cm" in
+				app_process|zygote)
+					# A freshly forked app still carries the zygote's comm
+					# ("app_process" / "zygote") until
+					# ActivityThread.setArgV0() runs; watch its cmdline for
+					# the dotted package name.
+					a0=""
+					[ -r "/proc/$p/cmdline" ] && a0=$(tr '\0' '\n' < "/proc/$p/cmdline" 2>/dev/null | head -1)
+					case "$a0" in
+					*.*) cur="$cur $a0"; apppids="$apppids $p" ;;
+					*) pending="$pending $p" ;;
+					esac ;;
+				*.*)
+					# A dotted comm is either an app whose name was set, or a
+					# system_server thread (er.ServerThread).  Only a
+					# thread-group leader is a process.
+					tgid=""
+					if [ -r "/proc/$p/status" ]; then
+						while read -r k v _; do
+							case "$k" in Tgid:) tgid="$v"; break;; esac
+						done < "/proc/$p/status" 2>/dev/null
+					fi
+					if [ "$tgid" = "$p" ]; then
+						cur="$cur $cm"; apppids="$apppids $p"
+					fi ;;
+				esac
+			fi
+			p=$((p + 1))
+		done
+		lastpid=$curpid
+	fi
+	if [ -n "$cur" ] && [ "$cur" != "$seen" ]; then
+		seen="$cur"
+		echo "<4>appwatch: app pids=$apppids up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s" > /dev/kmsg 2>/dev/null
+		# Everything below runs in the background: the rapid trace alone
+		# blocks ~60 s (300 x 0.2 s) and the lateprobe dumps minutes more.
+		# Foreground, that meant no later app was ever detected - `seen`
+		# was set, then the poll loop only resumed over a minute later.
+		# The subshell forks with $cur/$apppids/$seen already snapshotted.
+		(
+		# RAPID TRACE: the machine stops ~1 s after the fork, so sample the
+		# app and system_server every ~0.3 s, syncing each time, so the last
+		# sample before the freeze is safely on the card.
+		SYS=""
+		for q in /proc/[0-9]*; do
+			[ -d "$q" ] || continue
+			read cm < "$q/comm" 2>/dev/null
+			[ "$cm" = "app_process" ] || continue
+			a0=""
+			[ -r "$q/cmdline" ] && a0=$(tr '\0' '\n' < "$q/cmdline" 2>/dev/null | head -1)
+			[ "$a0" = "system_server" ] && SYS=${q#/proc/}
+		done
+		r=0
+		# One-time per-thread dump of the app(s) and system_server, taken the
+		# instant the app appears: the freeze is ~2 s later, and this names the
+		# thread and the syscall that is spinning or blocked.
+		{
+			echo "===== thread dump at app detection: up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s pids=$apppids sys=$SYS ====="
+			for p in $apppids $SYS; do
+				[ -d "/proc/$p" ] || continue
+				for t in /proc/$p/task/*; do
+					[ -d "$t" ] || continue
+					ti=${t##*/}
+					tst=$(sed 's/^.*) //' "$t/stat" 2>/dev/null | cut -d' ' -f1)
+					tcm=$(sed 's/^.*(//; s/).*$//' "$t/stat" 2>/dev/null)
+					tcp=$(sed 's/^.*) //' "$t/stat" 2>/dev/null | awk '{print $12+$13}')
+					echo " pid $p tid $ti comm=$tcm state=$tst cpu=$tcp wchan=$(cat "$t/wchan" 2>/dev/null) syscall=$(cat "$t/syscall" 2>/dev/null | tr '\t' ',')"
+				done
+			done
+		} >> "$D/rapid.txt" 2>&1
+		sync
+		while [ $r -lt 300 ]; do
+			{
+				echo "=t $(cut -d' ' -f1 /proc/uptime 2>/dev/null) flips $(awk '{print $2}' /proc/ctr_lcd_flips 2>/dev/null)"
+				for p in $apppids; do
+					if [ -d "/proc/$p" ]; then
+						rst=$(sed 's/^.*) //' "/proc/$p/stat" 2>/dev/null)
+						echo " app $p $(echo "$rst" | cut -d' ' -f1) cpu$(echo "$rst" | awk '{print $12+$13}') wchan=$(cat /proc/$p/wchan 2>/dev/null) syscall=$(cat /proc/$p/syscall 2>/dev/null | tr '\t' ',')"
+					else
+						echo " app $p GONE"
+					fi
+				done
+				if [ -n "$SYS" ] && [ -d "/proc/$SYS" ]; then
+					rst=$(sed 's/^.*) //' "/proc/$SYS/stat" 2>/dev/null)
+					echo " sys $SYS $(echo "$rst" | cut -d' ' -f1) cpu$(echo "$rst" | awk '{print $12+$13}') wchan=$(cat /proc/$SYS/wchan 2>/dev/null) syscall=$(cat /proc/$SYS/syscall 2>/dev/null | tr '\t' ',')"
+				fi
+			} >> "$D/rapid.txt" 2>&1
+			# Sync rarely: a sync() every 0.3 s hammered the FAT, and a
+			# blocked sync stops the trace exactly when it is needed.
+			[ $((r % 15)) = 0 ] && sync
+			r=$((r+1))
+			sleep 0.2
+		done
+		# FASTEST first: the app's own /proc state, straight to the SD card
+		# and synced, before the slow whole-system view.
+		{
+			echo ""
+			echo "===== appwatch: app at uptime=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s: $cur pids=$apppids ====="
+			echo "--- ctr-lcd flips ---"; cat /proc/ctr_lcd_flips 2>/dev/null
+			for p in $apppids; do
+				echo "--- pid $p ---"
+				echo "stat:  $(cat /proc/$p/stat 2>/dev/null)"
+				echo "wchan: $(cat /proc/$p/wchan 2>/dev/null)"
+				echo "stack: $(head -5 /proc/$p/stack 2>/dev/null | tr '\n' '|')"
+				for t in /proc/$p/task/*; do
+					[ -d "$t" ] || continue
+					echo "  tid ${t##*/} state=$(sed 's/^.*) //' "$t/stat" 2>/dev/null | cut -d' ' -f1) wchan=$(cat "$t/wchan" 2>/dev/null)"
+				done
+			done
+		} >> "$D/appwatch.txt" 2>&1
+		sync
+		echo "<4>appwatch: app pids=$apppids up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null)s flips=$(awk '{print $2}' /proc/ctr_lcd_flips 2>/dev/null)" > /dev/kmsg 2>/dev/null
+		# slower: whole-system view
+		{
+			echo "--- ps ---"; ps
+			echo "--- top CPU (ticks pid comm state) ---"
+			awk '{ i=index($0,")"); pid=FILENAME; sub("/proc/","",pid); sub("/stat","",pid);
+			       comm=substr($0,index($0,"(")+1,i-index($0,"(")-1); rest=substr($0,i+2);
+			       split(rest,f," "); printf "%d %s %s %s\n", f[12]+f[13], pid, comm, f[1]; }' \
+			    /proc/[0-9]*/stat 2>/dev/null | sort -rn | head -20
+		} >> "$D/appwatch.txt" 2>&1
+		sync
+		# heavy dumps, once the fast snapshot is safe on the card
+		/bin/lateprobe "watch" stack
+		/bin/lateprobe "watchj" java
+		cp /mnt/probe/late-diag.txt "$D/late-diag.txt" 2>/dev/null
+		[ -s /data/anr/traces.txt ] && cp /data/anr/traces.txt "$D/traces.txt" 2>/dev/null
+		sync
+		) &
+	fi
+	n=$((n+1))
+	# userspace SD heartbeat: if this stops while the kernel's own /dev/kmsg
+	# heartbeat (kmsg.log) keeps going, only the SD writers are stuck; if both
+	# stop, the kernel stopped too.  Written every ~2 s to keep the sync load
+	# low.
+	if [ $((n % 100)) = 0 ]; then
+		echo "watchbeat $n up=$(cut -d' ' -f1 /proc/uptime 2>/dev/null) flips=$(awk '{print $2}' /proc/ctr_lcd_flips 2>/dev/null)" >> /mnt/probe/watchbeat.txt 2>/dev/null
+	fi
+	sleep 0.1
+done

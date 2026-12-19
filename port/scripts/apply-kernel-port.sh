@@ -377,6 +377,12 @@ python3 "$PORT/scripts/fix-vectors-rw.py" "$KD"
 # secondary's CPU-interface init, ordering both before anything waits on them.
 python3 "$PORT/scripts/fix-smp-ipi-barriers.py" "$KD"
 
+# Real-hardware SMP stability (Octoblimp): VFP11 EX state save before a
+# context switch, bottom VRAM mapped only write-combining (no mismatched
+# Device alias), re-kick IPI_CPU_STOP, and recover/diagnose a lost CSD IPI
+# instead of wedging every core in a TLB-flush wait.
+python3 "$PORT/scripts/fix-smp-hardware.py" "$KD"
+
 # The CPU ID makes the generic detector conclude ARMv7 from MMFR0; the ARM11
 # is ARMv6K.  Force the correct answer (fault hooks, alignment decoding,
 # /proc/cpuinfo and the HWCAP userspace sees).
@@ -692,6 +698,40 @@ install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_lid.c" \
 	"$KD/drivers/platform/nintendo3ds/ctr_lid.c"
 python3 "$PORT/scripts/add-ctr-sleep.py" "$KD"
 
+# CM6 runs the old-3DS/CTR device tree on a New 3DS too.  The SCU then reports
+# all four cores while the CTR DT describes only two, so nr_cpu_ids is 2 and
+# per-CPU areas exist only for CPUs 0 and 1.  Never mark possible CPUs past
+# nr_cpu_ids: cpumask walks would otherwise touch per_cpu_offset() for cores
+# that have no per-CPU area.
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+
+smp = kd / "arch/arm/mach-ctr/platsmp.c"
+s = smp.read_text()
+if "if (ncores > nr_cpu_ids)" in s:
+    print("    arch/arm/mach-ctr/platsmp.c: nr_cpu_ids cap already present")
+else:
+    old = ("\t\tncores = scu_get_core_count(scu_base);\n"
+           "\t\tfor (i = 0; i != ncores; ++i)\n"
+           "\t\t\tset_cpu_possible(i, true);\n")
+    new = ("\t\tncores = scu_get_core_count(scu_base);\n"
+           "\t\t/*\n"
+           "\t\t * CM6 CTR DT has 2 CPUs but a New 3DS SCU reports 4.\n"
+           "\t\t * Never mark possible CPUs beyond nr_cpu_ids/per-cpu setup.\n"
+           "\t\t */\n"
+           "\t\tif (ncores > nr_cpu_ids) {\n"
+           "\t\t\tpr_warn(\"ctr-smp: SCU reports %u cores, nr_cpu_ids=%d; ignoring extras\\n\",\n"
+           "\t\t\t\tncores, nr_cpu_ids);\n"
+           "\t\t\tncores = nr_cpu_ids;\n"
+           "\t\t}\n"
+           "\t\tfor (i = 0; i != ncores; ++i)\n"
+           "\t\t\tset_cpu_possible(i, true);\n")
+    assert old in s, "platsmp.c: SCU core loop not found"
+    smp.write_text(s.replace(old, new, 1))
+    print("    arch/arm/mach-ctr/platsmp.c: cap possible CPUs at nr_cpu_ids")
+PY
+
 # Android wakelocks: mainline 5.11 already has the sysfs wakeup-source
 # interface CONFIG_PM_WAKELOCKS provides (/sys/power/wake_lock, wake_unlock),
 # which is the same surface CM7's hardware/libhardware_legacy/power uses.
@@ -842,50 +882,49 @@ say "10/10  kernel: Nintendo 3DS WiFi (Octoblimp staging ath6k + AR6014/NWM)"
 python3 "$PORT/scripts/fix-wifi-octoblimp.py" "$KD"
 
 # ---------------------------------------------------------------------------
-say "11/11  kernel: ARM9 timer clocksource (high-resolution timers)"
+say "11/12  kernel: remove ctr_time (dead clocksource probe)"
 # ---------------------------------------------------------------------------
-# The kernel had no clocksource driver, so timekeeping used jiffies and
-# CLOCK_SOURCE_VALID_FOR_HRES was never set: high-resolution timers stayed
-# off and every hrtimer ran on the 10 ms tick.  The ARM9 firmware already
-# keeps the four 0x10003000 timers as a 64-bit free-running counter at
-# 67.027964 MHz; ctr_time.c just reads it (the ARM9 owns the programming).
-# This is what makes the MIC 1 ms drain and ctr_cam's sub-millisecond sleep
-# real.  See docs/BUILD.md.
-install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_time.c" \
-	"$KD/drivers/platform/nintendo3ds/ctr_time.c"
-
+# ctr_time.c probed the MPCore watchdog for 10 ms at every boot, then
+# deliberately never registered it (precise 1 ms hrtimers saturate the
+# core under Android; see docs/BUILD.md) and unmapped it
+# again.  Dead code costing boot time and a misleading log line, so it
+# is gone (recoverable from git history); timekeeping stays on jiffies
+# at HZ=1000 by design (see docs/BUILD.md).  This section actively
+# removes the Kconfig/Makefile entries and the installed file from
+# trees an older apply left behind, so a re-run of this script cleans
+# them up instead of silently keeping the dead driver.
 python3 - "$KD" <<'PY'
-import sys, pathlib
+import pathlib, sys
 kd = pathlib.Path(sys.argv[1])
 
 kc = kd / "drivers/platform/nintendo3ds/Kconfig"
-s = kc.read_text()
-if "CTR_TIME" not in s:
-    entry = '''
-config CTR_TIME
-	tristate "Nintendo 3DS clocksource (MPCore watchdog timer)"
-	default y
-	help
-	  Run the ARM11 MPCore's per-CPU watchdog timer (0x17E00620) as a
-	  free-running 32-bit counter at PERIPHCLK and register it as the
-	  system clocksource.  Without it the kernel runs on jiffies, which has
-	  10 ms resolution and is not valid for high-resolution timers:
-	  hrtimers never leave tick mode and the MIC/camera drivers miss their
-	  poll deadlines.  The ARM9's 0x10003000 timers cannot be used: they
-	  are ARM9-only IO and an ARM11 read of them hangs the boot.
-
-'''
-    i = s.rindex("\nendif")
-    s = s[:i] + entry + s[i:]
+lines = kc.read_text().splitlines(keepends=True)
+out, skip = [], False
+for ln in lines:
+    if ln.startswith("config CTR_TIME"):
+        skip = True
+        continue
+    if skip and ln.strip() and not ln[0].isspace():
+        skip = False	# next config/endif/...: the CTR_TIME block is over
+    if not skip:
+        out.append(ln)
+s = "".join(out)
+if s != "".join(lines):
     kc.write_text(s)
-    print("    drivers/platform/nintendo3ds/Kconfig: added CTR_TIME")
+    print("    drivers/platform/nintendo3ds/Kconfig: removed CTR_TIME")
 
 mk = kd / "drivers/platform/nintendo3ds/Makefile"
-s = mk.read_text()
-if "CTR_TIME" not in s:
-    s += "obj-$(CONFIG_CTR_TIME)\t+= ctr_time.o\n"
-    mk.write_text(s)
-    print("    drivers/platform/nintendo3ds/Makefile: added ctr_time.o")
+lines = mk.read_text().splitlines(keepends=True)
+kept = [ln for ln in lines if "ctr_time.o" not in ln and "CTR_TIME" not in ln]
+if len(kept) != len(lines):
+    mk.write_text("".join(kept))
+    print("    drivers/platform/nintendo3ds/Makefile: removed ctr_time.o")
+
+try:
+    (kd / "drivers/platform/nintendo3ds/ctr_time.c").unlink()
+    print("    drivers/platform/nintendo3ds/ctr_time.c: removed")
+except FileNotFoundError:
+    pass
 PY
 
 say "12/12  kernel: print the oops PC/LR again at the end of the dump"

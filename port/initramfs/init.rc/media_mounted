@@ -1,0 +1,14 @@
+
+# ---------------------------------------------------------------------------
+# External media scan of the SD card (port/initramfs/init.rc/media_mounted)
+# ---------------------------------------------------------------------------
+on property:sys.boot_completed=1
+    start media_mounted
+
+# /system/bin/am is a shell script, and init execve()s the program directly
+# ("cannot execve('/system/bin/am'): Exec format error"), so go through sh.
+service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard
+    user root
+    group root
+    oneshot
+    disabled
