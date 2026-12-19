@@ -223,9 +223,9 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "am" ]; then
 fi
 
 if [ "$MODE" = "am" ]; then
-	# TODO(cm9): ICS `am start` can print its verdict and then hang; this
-	# probe bounds it with sleep 20 + kill.  If "--- am start HOME ---" is
-	# empty in late-diag.txt, read the verdict from android-log.txt instead of
+	# `am start` can print its verdict and then hang; this probe bounds it
+	# with sleep 20 + kill.  If "--- am start HOME ---" is empty in
+	# late-diag.txt, read the verdict from android-log.txt instead of
 	# removing the probe.
 	# If this brings the UI up, ActivityManager is alive and only the
 	# systemReady -> startHomeActivity step never ran.

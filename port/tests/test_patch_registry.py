@@ -135,7 +135,7 @@ import re
 driver_files = list(SCRIPTS.glob("apply-*.sh")) + [
     SCRIPTS / n for n in (
         "build-loader.sh", "build-kernel.sh", "build-cm6-source.sh",
-        "build-cm7-source.sh", "build-cm9-source.sh", "build-installer.sh",
+        "build-cm7-source.sh", "build-installer.sh",
         "mksd.sh", "mkinitramfs.sh")]
 for drv in driver_files:
     if not drv.is_file():

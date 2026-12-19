@@ -49,6 +49,7 @@
 /.scratch/
 /AGENTS.md
 /run.pid
+/port/userland/*test
 # --- binaries / archives / images / media ----------------------------------
 *.apk
 *.apks

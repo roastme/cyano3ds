@@ -117,8 +117,7 @@ def code_only(text):
 
 
 packaging = {}
-for _name in ("mksd.sh", "build-cm6-source.sh", "build-cm7-source.sh",
-              "build-cm9-source.sh"):
+for _name in ("mksd.sh", "build-cm6-source.sh", "build-cm7-source.sh"):
     _p = SCRIPTS / _name
     check(_p.is_file(), f"packaging script {_name} is missing")
     packaging[_name] = code_only(read(_p)) if _p.is_file() else ""
@@ -158,8 +157,6 @@ for _name in ("build-cm6-source.sh", "build-cm7-source.sh"):
     if _scan_call in _code and "mke2fs -q -t ext4" in _code:
         check(_code.index(_scan_call) < _code.index("mke2fs -q -t ext4"),
               f"{_name} scans markers only after packing (must fail before mke2fs)")
-check("verify-system-img.py" in packaging["build-cm9-source.sh"],
-      "build-cm9-source.sh does not verify the packed image read-only")
 
 # Build/package paths must not require local-only inputs: no machine-local
 # trees, no source-tree-in-an-image testkey extraction, no card staging dir

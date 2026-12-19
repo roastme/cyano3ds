@@ -11,12 +11,12 @@ Two rules keep the Android builds honest:
 
 * **Every Android fix is a source patch or a tracked device-tree/product
   file, applied before `make`.** The apply drivers
-  (`apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh`) copy
+  (`apply-cm6-device.sh`, `apply-cm7-device.sh`) copy
   the device/product trees in, run these patchers in place, and assert the
   `[3ds]` markers landed — CI fails in seconds, not after a compile, when a
   fresh upstream sync moved an anchor.
 * **Packaging is verify-only.** `build-cm6-source.sh` / `build-cm7-source.sh`
-  / `build-cm9-source.sh` and `mksd.sh` only copy/pack/verify: they run
+  and `mksd.sh` only copy/pack/verify: they run
   `scan-cm-source.py` before packing and the read-only
   `verify-system-img.py` after packing (and `mksd.sh` verifies before
   staging). They never modify a compiled binary, jar, APK, `build.prop`,
@@ -87,8 +87,8 @@ drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
 
 | Script | Applied by | Purpose | Tests |
 | --- | --- | --- | --- |
-| `fix-cm-init-dev-mount.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh` | Disable Android init's `mount("tmpfs", "/dev", ...)`: the port's initramfs already owns `/dev` | `test_patch_idempotence.py` |
-| `fix-cm-init-rc.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh` | Apply the 3DS `init.rc` deltas (`ANDROID_CACHE=/data`, storage mounts and apanic/LMK writes commented out, unusable services dropped, 3DS on init/boot/post-fs + Wi-Fi additions) to the source `init.rc` for cm6/cm7/cm9 | `test_patch_idempotence.py` |
+| `fix-cm-init-dev-mount.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Disable Android init's `mount("tmpfs", "/dev", ...)`: the port's initramfs already owns `/dev` | `test_patch_idempotence.py` |
+| `fix-cm-init-rc.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Apply the 3DS `init.rc` deltas (`ANDROID_CACHE=/data`, storage mounts and apanic/LMK writes commented out, unusable services dropped, 3DS on init/boot/post-fs + Wi-Fi additions) to the source `init.rc` for cm6/cm7 | `test_patch_idempotence.py` |
 | `fix-cm6-audio.py` | `apply-cm6-device.sh` | Audio HAL routing for Froyo | — |
 | `fix-cm6-camera.py` | `apply-cm6-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Froyo's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm6-ime.py` | `apply-cm6-device.sh` | Always use the inline IME (framework source; landscape fullscreen-extract eats keystrokes) | `test_patch_idempotence.py` |
@@ -116,11 +116,11 @@ packing and again in `mksd.sh` before staging.
 
 | Script | Used by | Purpose | Tests |
 | --- | --- | --- | --- |
-| `scan-cm-source.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh`, `build-cm6-source.sh`, `build-cm7-source.sh`, `build-cm9-source.sh` | Assert every expected `[3ds]` source marker for cm6/cm7/cm9 is present; exit non-zero on any missing marker (also called by `.github/workflows/cm6.yml`/`cm7.yml` right after the port stage) | `test_p0_failclosed.py` `test_workflows.py` |
-| `verify-system-img.py` | `build-cm6-source.sh`, `build-cm7-source.sh`, `build-cm9-source.sh`, `mksd.sh` | Read-only release gate on a packed `system.img`: source-build stamp, `su` mode/owner, installd marker, platform gid, HALs/feature files/media profiles | `test_p0_failclosed.py` |
+| `scan-cm-source.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `build-cm6-source.sh`, `build-cm7-source.sh` | Assert every expected `[3ds]` source marker for cm6/cm7 is present; exit non-zero on any missing marker (also called by `.github/workflows/cm6.yml`/`cm7.yml` right after the port stage) | `test_p0_failclosed.py` `test_workflows.py` |
+| `verify-system-img.py` | `build-cm6-source.sh`, `build-cm7-source.sh`, `mksd.sh` | Read-only release gate on a packed `system.img`: source-build stamp, `su` mode/owner, installd marker, platform gid, HALs/feature files/media profiles | `test_p0_failclosed.py` |
 | `blocked-gzip.py` | `build-installer.sh` | Multi-member gzip + index for parallel installer inflate | — |
 | `nwm-extract.py` | manual (documented in `docs/BUILD.md`, `docs/WIFI.md`) | Carve Wi-Fi firmware from a dumped NWM code blob | — |
 | `scan-kuser-tls.py` | manual (SMP workflow, `docs/CM7.md`) | Find leftover legacy kuser-TLS slot users in built libraries | — |
 
-Related shell helpers outside this Python registry: `cleanup-cm7-tree.sh`,
-`cleanup-cm9-tree.sh` and `stage-svox.sh`.
+Related shell helpers outside this Python registry: `cleanup-cm7-tree.sh`
+and `stage-svox.sh`.

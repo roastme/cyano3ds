@@ -72,9 +72,8 @@ way. Details: [CM7.md](CM7.md#camera).
 
 ## Android version ceiling
 
-**Gingerbread (API 10) is the last Android release that works out of the box;
-Ice Cream Sandwich (API 15) is the current porting target (CM9 flavor in this
-tree).**
+**Gingerbread (API 10) is the last Android release that works out of the box.
+Ice Cream Sandwich (API 15) is not part of this tree.**
 
 The older claim that ICS "requires an ARMv7 CPU, a hardware ES2 GPU and
 ≥340 MB" was too strong. The real constraint is narrower:
@@ -85,14 +84,11 @@ The older claim that ICS "requires an ARMv7 CPU, a hardware ES2 GPU and
   content, not bootability.
 - **ARMv7 is not required in practice** — 4.0.4 targets `armv5te`/`armv6j`
   fine; the ARMv6 bionic fork only becomes necessary from 4.1 on.
-- **RAM**: 217 MB is below ICS's flagship assumptions but GPU-less ARMv6
+- **RAM**: 217 MB is below ICS's flagship assumptions, but GPU-less ARMv6
   devices of the same class (HTC Wildfire 384 MB, Tattoo 256 MB) shipped
-  4.0.4, which is why it is worth attempting here and why the kernel needs KSM
-  and a low-memory killer.
+  4.0.4, so memory alone does not rule out booting it.
 
-See [CM9.md](CM9.md).
-So the *stable* app compatibility ceiling is still API 10, with API 15 as the
-port's target.
+So the *stable* app compatibility ceiling is API 10.
 
 ## Not an emulator, not a Horizon app
 
