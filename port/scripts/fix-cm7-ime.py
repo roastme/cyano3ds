@@ -23,11 +23,9 @@
 # loses the extracted-text handshake.  The screen is small, so the space the
 # fullscreen editor would save is not worth a keyboard that cannot type.
 #
-# This is the *source* counterpart of port/scripts/fix-cm7-ime-fullscreen.py,
-# which flips the same return in a prebuilt system.img's framework.jar with
-# baksmali/smali.  apply-cm7-device.sh runs this one, so a full `make
-# droidcore` keeps the fix; the smali script is only needed for images that
-# were built before this patch existed.
+# Source-only fix: apply-cm7-device.sh runs this before `make`, so a
+# from-source framework.jar carries it.  There is no post-build jar or
+# image patching.
 #
 # Usage:
 #   python3 port/scripts/fix-cm7-ime.py [CM7_DIR]   # default ~/p3ds/cm7

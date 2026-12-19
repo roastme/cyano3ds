@@ -2,7 +2,7 @@
 # check-deps.sh - verify host tools before a build stage starts.
 #
 # Usage: check-deps.sh <stage>...
-#   stages: common kernel loader initramfs sd cm7
+#   stages: common kernel loader initramfs sd cm7 cm9
 #
 # Lists every missing tool for the requested stages at once, with the apt
 # package that provides it on Ubuntu 24.04 / Mint 22, then exits non-zero.  The
@@ -88,6 +88,56 @@ check_cm7() {
 	need_cmd e2fsck e2fsprogs
 }
 
+check_space() {	# check_space <directory> <minimum MiB> <label>
+	local dir="$1" min="$2" label="$3" avail
+	if [ ! -d "$dir" ]; then
+		missing+=("$label: directory $dir does not exist")
+		return
+	fi
+	avail="$(df -Pm "$dir" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+	if [ -z "$avail" ]; then
+		missing+=("$label: cannot determine free space on $dir")
+		return
+	fi
+	if [ "$avail" -lt "$min" ]; then
+		missing+=("$label: only ${avail} MiB free on $dir (need $((min / 1024)) GiB)")
+	fi
+}
+
+check_cm9() {
+	# ICS needs the same build tools as CM7, but its ics manifest is synced
+	# by the host repo launcher and its source image is mounted with fuse2fs.
+	need_cmd python3 python3
+	need_cmd git git
+	need_cmd curl curl
+	need_cmd fakeroot fakeroot
+	need_cmd e2fsck e2fsprogs
+	# cm9-rootless.sh's tools stage downloads fuse2fs and proot into
+	# $LOCAL/tools instead of installing them system-wide; absence on PATH is
+	# therefore a note, not a hard failure before that stage has run.
+	for t in fuse2fs proot; do
+		command -v "$t" >/dev/null 2>&1 || \
+			notes+=("$t is not on PATH: the cm9 tools stage unpacks it into \$LOCAL/tools (apt: $t)")
+	done
+	# No separate repo package: stage_sync downloads the launcher and runs it
+	# with the python3 checked above (the chroot's Python 2 is not used).
+
+	local cm9_image="${CM9_IMAGE:-$HOME/cm9/cm9.img}"
+	local cm9_mnt="${CM9_MNT:-$HOME/cm9/cm9-mnt}"
+	local repo_root out_dir
+	repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+	out_dir="$repo_root/out"
+	[ -d "$out_dir" ] || out_dir="$repo_root"
+
+	[ -s "$cm9_image" ] || missing+=("CM9 source image $cm9_image (the cm9 image stage never creates one)")
+	grep -q " $cm9_mnt fuse" /proc/mounts || \
+		notes+=("$cm9_image is not mounted at $cm9_mnt; run the cm9 image stage before sync/build")
+	# ics source + out is ~45-60 GiB; the packaged system/data images need
+	# 640 MiB plus logs before anything is copied to a card.
+	check_space "$(dirname "$cm9_image")" 40960 "CM9 source image filesystem"
+	check_space "$out_dir" 1536 "CM9 packaging output"
+}
+
 for s in $STAGES; do
 	case "$s" in
 		common)    check_common ;;
@@ -96,6 +146,7 @@ for s in $STAGES; do
 		initramfs) check_common; check_initramfs ;;
 		sd)        check_sd ;;
 		cm7)       check_common; check_cm7 ;;
+		cm9)       check_common; check_cm9 ;;
 		*) echo "check-deps.sh: unknown stage '$s'" >&2; exit 2 ;;
 	esac
 done

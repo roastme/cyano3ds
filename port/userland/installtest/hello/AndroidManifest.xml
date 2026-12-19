@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Hello - the payload APK the InstallTest app installs through CM7's
+  PackageInstaller UI.  Tiny on purpose: one activity, no resources, no JNI.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.cyano3ds.hello"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="8" android:targetSdkVersion="10" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+
+    <application android:label="Hello" android:debuggable="true">
+        <activity android:name=".Hello"
+            android:label="Hello"
+            android:screenOrientation="landscape"
+            android:configChanges="keyboardHidden|orientation"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

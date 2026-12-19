@@ -11,8 +11,7 @@
 
   The numbers are the defaults documented in docs/DISPLAY.md.  Keep the zone
   boundaries in sync with light_levels[] in
-  port/userland/device/nintendo3ds/sensors/sensors_nintendo3ds.c and with
-  LEVELS/LCD in port/scripts/patch-framework-res.py (the prebuilt-image path).
+  port/userland/device/nintendo3ds/sensors/sensors_nintendo3ds.c.
 -->
 <resources>
     <!-- Automatic brightness is off in the released builds:

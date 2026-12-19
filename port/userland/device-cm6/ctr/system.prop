@@ -1,0 +1,43 @@
+#
+# system.prop for the Nintendo 3DS (CyanogenMod 6, old 3DS / CTR)
+#
+# This file is merged into /system/build.prop by the build.  It carries every
+# 3DS build.prop override (formerly appended to the built tree by the pack
+# script, now tracked here so a clean source build produces the same file):
+# 120 dpi on a 320x240 landscape panel, software GLES 1.1
+# (ro.opengles.version 0x10000), 32 MB Dalvik heaps for the 128 MB of RAM,
+# and the single /data/dalvik-cache layout (dexopt-data-only).
+#
+# Froyo sends the optimized dex of everything under /system to
+# $ANDROID_CACHE/dalvik-cache unless dalvik.vm.dexopt-data-only=1 (see
+# dalvik/libdex/OptInvocation.c).  The port keeps one /data/dalvik-cache, so
+# the property is set here and in default.prop
+# (ADDITIONAL_DEFAULT_PROPERTIES in ctr.mk).
+#
+# ro.product.name is cyanogen_ctr, matching PRODUCT_NAME in
+# vendor/cm6/products/cyanogen_ctr.mk and the old source-built image's
+# effective value.  Keys the old CM6 image/scripts never set (google
+# location features switches, dalvik.vm.heapgrowthlimit - unused by
+# Froyo) are intentionally absent here.
+#
+
+ro.product.model=Nintendo 3DS
+ro.product.brand=nintendo
+ro.product.name=cyanogen_ctr
+ro.product.device=ctr
+ro.product.board=ctr
+ro.product.manufacturer=Nintendo
+ro.product.locale.language=en
+ro.product.locale.region=US
+ro.sf.lcd_density=120
+qemu.sf.lcd_density=120
+ro.opengles.version=65536
+ro.hardware=ctr
+ro.board.platform=ctr
+ro.telephony.default_network=0
+ro.kernel.android.checkjni=0
+ro.setupwizard.mode=DISABLED
+dalvik.vm.heapsize=32m
+dalvik.vm.dexopt-data-only=1
+dalvik.vm.stack-trace-file=/data/anr/traces.txt
+wifi.interface=wlan0

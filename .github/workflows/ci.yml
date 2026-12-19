@@ -1,8 +1,12 @@
 # Fast host-side checks on every push and pull request.
 #
-# The CM6/CM7 workflows are manual, multi-hour source builds; this workflow
-# covers the pieces that can be verified in seconds before they run:
-# shell/python syntax and the port's host tests (port/tests/run-tests.sh).
+# The CM6/CM7 workflows (cm6.yml / cm7.yml) are the full source builds: they
+# run nightly, on path-filtered pushes to main/patch and on manual dispatch,
+# split into a build job and a verify-only package job. This workflow covers
+# the pieces that can be verified in seconds before they run, on every push
+# and PR: shell/python syntax and the port's host tests
+# (port/tests/run-tests.sh) — including the patch-registry, source-patcher
+# idempotence/refusal, no-binary-mutation and workflow-structure checks.
 
 name: Host checks
 
@@ -28,16 +32,28 @@ jobs:
       - name: Install host test tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq busybox-static dosfstools mtools
+          sudo apt-get install -y -qq \
+            busybox-static dosfstools mtools e2fsprogs fakeroot cpio \
+            python3-yaml
 
       - name: Shell syntax
         run: |
-          bash -n port/scripts/*.sh port/scripts/lib/*.sh
+          bash -n port/scripts/*.sh port/scripts/lib/*.sh \
+            port/userland/terminal/build-ate.sh
           sh -n port/installer/init.sh port/tests/run-tests.sh \
             port/initramfs/init.sh.in port/initramfs/bin/*
 
       - name: Python syntax
         run: python3 -m py_compile port/scripts/*.py port/initramfs/*.py port/tests/*.py
+
+      - name: Workflow YAML syntax
+        run: |
+          python3 - <<'PY'
+          import glob, yaml
+          for f in sorted(glob.glob(".github/workflows/*.yml")):
+              yaml.safe_load(open(f))
+              print(f"{f}: YAML OK")
+          PY
 
       - name: Host tests
         run: bash port/tests/run-tests.sh
@@ -52,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            busybox-static bzip2 cpio dosfstools file gzip mtools \
+            busybox-static bzip2 cpio dosfstools e2fsprogs fakeroot file gzip mtools \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
             libgcc-13-dev-armel-cross qemu-user-static
 
@@ -70,7 +86,7 @@ jobs:
           head -c 4096 /dev/zero > firmware/ath6k/AR6002/nwm/main_type4.bin
 
           # Minimal Android boot stage so mkinitramfs packs the full /init
-          # path without a multi-hour CM7 source build.
+          # path without a full CM7 source build.
           cat > out/cm7-init/init <<'EOF'
           #!/bin/sh
           echo fake android init

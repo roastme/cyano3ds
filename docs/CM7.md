@@ -61,12 +61,29 @@ creates them once and resumes them. It needs no root: the chroot runs under
 
 ```bash
 bash port/scripts/cm7-rootless.sh                 # tools, bootstrap, chroot, sync
-bash port/scripts/cm7-rootless.sh port            # device tree, svox staging
+bash port/scripts/cm7-rootless.sh port            # device tree + source fixes (apply-cm7-device.sh), svox staging
 bash port/scripts/cm7-rootless.sh build           # lunch + make droidcore -j2 (inside the chroot)
 bash port/scripts/cm7-rootless.sh package         # out/android/*.img, out/cm7-init/
 bash port/scripts/mkinitramfs.sh
 bash port/scripts/mksd.sh --with-android
 ```
+
+The `port` stage is where every fix lands, *before* `make`:
+`apply-cm7-device.sh` installs the device/product trees (build.prop and
+default.prop additions, `qwerty.kl`, the source-build stamp, the in-tree
+camera/lights/sensors HALs) and applies the source patches (`fix-su-sdk.py`,
+`fix-cm7-ime.py`, the init `/dev`-mount and `init.rc` patches, installd,
+ThrottleService, theme gid, Wi-Fi, ARMv6K SMP), asserting the `[3ds]`
+markers. CI then re-checks them with `scan-cm-source.py`, which fails fast
+before the compile. Packaging (`build-cm7-source.sh`) only scans, packs the
+built tree unchanged, stages the built `init`/`init.rc`/`default.prop` and
+runs the read-only `verify-system-img.py`; `mksd.sh` verifies again before
+staging and refuses any image without the source-build stamp/markers with a
+rebuild-from-source message. There is no post-build image patching any
+more — a prebuilt image from before this change must be rebuilt from
+source, and the GitHub Actions workflows (nightly/push/manual, split
+build/package jobs) are the standard way to produce one; see
+[BUILD.md](BUILD.md#ci-builds-github-actions).
 
 The CM fork of `external/svox` was removed from GitHub, so the manifest drops
 that project and the AOSP `android-2.3.7_r1` source is staged in its place.
@@ -152,10 +169,10 @@ enabling SMP. The rest of this section is the analysis behind that summary.
 **Status (merged into this tree from the former `all-cores` branch):
 compiled by CI (kernel-loader workflow) and installed on the New 3DS card;
 the first all-core hardware boot reached Android handover and froze.
-The card was updated with the rebuilt 5.11.22 kernel that adds the missing
-Octoblimp real-hardware fixes below; hardware retest pending.** (3Beans
-CM7 and CM6 SMP boots reach the launcher; the emulator does not exercise
-these hardware paths.)
+The card was updated with the rebuilt 5.11.22 kernel that
+adds the missing Octoblimp real-hardware fixes below; hardware retest
+pending.** (3Beans CM7 and CM6 SMP boots reach the launcher; the emulator
+does not exercise these hardware paths.)
 `port/scripts/patch-firm-loader-smp-eoi.py` adds the CPU1 SGI EOI to the
 loader (applied by `build-loader.sh` and to the installer FIRM copy);
 `fix-tls-slot.py`/`fix-vectors-rw.py` now *remove* the shared
@@ -181,7 +198,8 @@ all-core today: its FIRM loads `installer/nintendo3ds_{ktr,ctr}.dtb`
 ext4 images in parallel (`blocked-gzip.py` + index, `installer/init.sh`).
 **Hardware check:** boot `Cyano3DS.firm`, verify `Brought up 2/4 CPUs`,
 launcher, `CYANO3DS/selftest.txt`, lid cycles; the `maxcpus=1` DTB and the
-previous single-core kernel are the rollback pair if anything still wedges.
+`zImage.bak-20261218-smp-broken` kernel on the card are the rollback pair
+if anything still wedges.
 
 The hardware really is multi-core: 3dbrew lists the Old 3DS as **2x ARM11
 MPCore + 2x VFPv2 at 268 MHz** and the New 3DS as **4x MPCore/VFPv2, up to
@@ -300,24 +318,32 @@ stream, which `AndroidCapture` in `asound.conf` already points at.
 ## Camera
 
 **Bottom line:** a source-built image has a working camera — the real HAL
-is baked into `system.img` (first paragraph below). The
+is built into `system.img` in-tree (first paragraph below). The
 `CYANO3DS/libcameraservice.so` card file mentioned later is a test
 override for trying a new HAL without rebuilding the image; the release
 zip does not contain it and does not need to.
 
 `ctr_cam.c` is Android3DS/Octoblimp's MT9V113 capture driver (`/dev/ctr_cam`,
-one YUYV frame per `read()`). The released image is built with the **stub**
-camera (`USE_CAMERA_STUB`), so `port/userland/camera/build-camera-hal.sh`
-rebuilds CM7's own `libcameraservice.so` with Octoblimp's HAL
-(`CameraHardwareN3ds`, moved to Gingerbread) in place of the stub, against
-CM7's headers and libraries.  `build-cm7-source.sh` runs it and
-`install-system-hals.sh` right after the image is built, so
-`android/system.img` — and therefore a freshly installed card — carries the
-real HAL, `media_profiles.xml` (without it `CamcorderProfile` is null and
-video mode force-closes) and no longer needs a card file.
+one YUYV frame per `read()`). The real HAL is built **in-tree**:
+`port/scripts/fix-cm7-camera.py` (run by `apply-cm7-device.sh` before
+`make`) installs Octoblimp's `CameraHardwareN3ds.{cpp,h}` (tracked under
+`port/userland/camera/`, moved to Gingerbread) into
+`frameworks/base/services/camera/libcameraservice`, makes that module
+build `CameraService.cpp` + `CameraHardwareN3ds.cpp` instead of the stub
+(`CameraHardwareStub.cpp`/`FakeCamera.cpp`, with `USE_CAMERA_STUB` kept
+consistent so only one `libcameraservice.so` module exists) and applies the
+RGB565 preview patch to `CameraService.cpp`. So `make droidcore` produces
+the real `libcameraservice.so` as a product module, `build-cm7-source.sh`
+packs it unchanged (verifying the `/dev/ctr_cam`, `N3DS_CAMERA_HAL` and
+`rgb565` markers read-only), and `android/system.img` — therefore a freshly
+installed card — carries the real HAL and `media_profiles.xml` (without it
+`CamcorderProfile` is null and video mode force-closes) with no card file
+and no post-build insertion.
 
-`media_profiles.xml` is installed twice on purpose: `install-system-hals.sh`
-puts it at `/etc/media_profiles.xml` in the image, and `mkinitramfs.sh` puts
+`media_profiles.xml` is installed twice on purpose: the device product
+copies it to `/etc/media_profiles.xml` in the image
+(`device/nintendo/nintendo3ds/media_profiles.xml` via
+`PRODUCT_COPY_FILES`), and `mkinitramfs.sh` puts
 the same file at `/etc/media_profiles.xml` in the **initramfs**.  CM7's
 `MediaProfiles::getInstance()` opens the absolute path `/etc/media_profiles.xml`,
 and on this port `/` is the initramfs root (the image is only bind-mounted at
@@ -382,10 +408,9 @@ bottom screen is always landscape, so every such field got the fullscreen
 keyboard appeared, typing into the Wi-Fi password field did nothing, and
 pasting worked. `onEvaluateFullscreenMode()` now always returns `false`.
 `port/scripts/fix-cm7-ime.py` patches the framework source and is run by
-`apply-cm7-device.sh`, so a full `droidcore` keeps it;
-`port/scripts/fix-cm7-ime-fullscreen.py` flips the same return in an
-already-built image's `framework.jar` with baksmali/smali (only
-`classes.dex` is replaced; the jar is unsigned).
+`apply-cm7-device.sh`, so a full `droidcore` keeps it. (The former script
+that flipped the same return inside a prebuilt image's `framework.jar` is
+deleted; rebuild from source instead.)
 
 ## Motion sensors
 
@@ -497,22 +522,22 @@ The sensors also need their two feature files
 (`android.hardware.sensor.accelerometer.xml`, `...gyroscope.xml`) in
 `/system/etc/permissions`, or PackageManager reports the hardware as absent
 even though the HAL streams are there: a source build copies them from
-`device/nintendo/nintendo3ds/` through `device_nintendo3ds.mk`, and
-`install-system-hals.sh` writes them into a prebuilt `system.img`.
+`device/nintendo/nintendo3ds/` through `device_nintendo3ds.mk` into every
+built image, and packaging verifies them read-only (a tree missing them
+fails the package step). There is no route that writes them into a
+prebuilt `system.img`.
 `CYANO3DS/selftest.txt` checks both files. There is no magnetometer,
 calibration data or `rotation vector` sensor; games that need those still see
 only the raw accelerometer/gyroscope streams.
 
 `make droidcore` puts the HAL in the build tree as
-`system/lib/hw/sensors.nintendo3ds.so`. When the tree's `out/` is not available
-the library can be built on its own against the same headers and toolchain:
-`bash port/scripts/build-sensors-hal.sh` compiles it with
-`prebuilt/linux-x86/toolchain/arm-eabi-4.4.3`, links it against the bionic
-libraries taken from a `system.img`, and checks that `HMI` is exported and that
-every undefined symbol is one the image's libraries define — a missing
-`sensors.nintendo3ds.so` is otherwise only visible as
-`SensorService: couldn't load sensors module` in logcat, with no sensor and no
-reason given.
+`system/lib/hw/sensors.nintendo3ds.so`: it is a device-product module
+(`device/nintendo/nintendo3ds/sensors`, listed in `PRODUCT_PACKAGES`), so a
+full build always produces it together with the bionic libraries it links
+against. There is no standalone HAL build or image-insertion step any
+more; if the packed image lacks `sensors.nintendo3ds.so` the package step
+fails closed (`verify-system-img.py`) instead of booting to a silent
+`SensorService: couldn't load sensors module` in logcat.
 
 The boot selftest (`CYANO3DS/selftest.txt`) reports both IIO devices, the HAL
 and feature files, and scans bus 2 with `i2cdetect`/`i2cget` — it prints what

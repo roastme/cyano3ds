@@ -38,7 +38,12 @@ TARGET_NO_RADIOIMAGE       := true
 BOARD_NO_RGBX_8888         := true
 BOARD_NO_NATIVE_COPYBIT    := true
 
-USE_CAMERA_STUB            := true
+# The framework libcameraservice is built in-tree from CameraHardwareN3ds
+# (port/scripts/apply-cm6-device.sh installs the tracked
+# CameraHardwareN3ds.{cpp,h} + the RGB565 CameraService patch into
+# frameworks/base/camera/libcameraservice), so the stub must stay off:
+# exactly one libcameraservice.so module is produced.
+USE_CAMERA_STUB            := false
 # Sound: Froyo has no ALSA HAL, so the generic HAL is patched to play through
 # the kernel's /dev/snd/pcmC0D0p (port/scripts/fix-cm6-audio.py).
 BOARD_USES_GENERIC_AUDIO   := true

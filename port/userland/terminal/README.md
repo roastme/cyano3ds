@@ -1,9 +1,20 @@
 # Terminal: the landscape soft keyboard (AndroidTerm patch)
 
-`build-ate.sh` patches the baked-in AndroidTerm (`/system/app/AndroidTerm.apk`)
-so tapping the terminal in the port's landscape-only 320x240 display brings up
-LatinIME, and bakes the result back into a system image with the **same**
-signing certificate as the original APK.
+`build-ate.sh` is an **output-only development tool**: it reads an
+explicitly given AndroidTerm APK, patches its smali so tapping the terminal
+in the port's landscape-only 320x240 display brings up LatinIME, signs the
+result with an explicitly given key, and writes one standalone APK to
+`--out`. It never reads from or writes to any disk image, has no
+image-bake mode, and never extracts a signing key from an image. It is not part of the
+release image path (packaging never calls it).
+
+For a normal card you do not need this tool at all: the framework source
+fix (`port/scripts/fix-cm7-ime.py` on CM7, `fix-cm6-ime.py` on CM6, both
+applied by `apply-cm*-device.sh` before `make`) makes
+`InputMethodService.onEvaluateFullscreenMode()` return false, so the stock
+AndroidTerm from the product build shows the inline keyboard. This tool
+exists only for experimenting with the app-level patch
+(`IME_FLAG_NO_FULLSCREEN` in `EmulatorView`) on a standalone APK.
 
 ## Fullscreen IME
 
@@ -25,19 +36,33 @@ flag into the `EditorInfo` in
 
 ## Usage
 
+All inputs are explicit files — nothing is read from an image:
+
 ```bash
-port/scripts/build-smali-jar.sh        # tools/smali.jar (odd: kept out of git)
-port/scripts/build-baksmali-jar.sh     # tools/baksmali.jar
-port/userland/terminal/build-ate.sh    # -> out/AndroidTerm.apk from out/android/system.img
-port/userland/terminal/build-ate.sh --bake   # ...and replace /app/AndroidTerm.apk in it
+port/scripts/build-smali-jar.sh        # tools/smali.jar (dev-only)
+port/scripts/build-baksmali-jar.sh     # tools/baksmali.jar (dev-only)
+port/userland/terminal/build-ate.sh \
+    --source-apk path/to/AndroidTerm.apk \
+    --key  $CM7_DIR/build/target/product/security/testkey.pem \
+    --cert $CM7_DIR/build/target/product/security/testkey.x509.pem \
+    -o out/AndroidTerm.apk
 ```
 
-`--system-img IMG`, `--source-apk APK`, `-o OUT.apk`, `--key PEM --cert PEM`
-override the defaults. The signing key defaults to CM7's **testkey** dumped
-out of `$CM7_IMAGE` (`~/p3ds/cm7.img` by default), because
-`PackageManager` compares the certificate of the replacement with the installed
-package: a different key is ignored ("signatures do not match") and the
-package's data is wiped.
+`--source-apk APK` (the stock APK from your own product build, e.g.
+`out/target/product/nintendo3ds/system/app/AndroidTerm.apk`),
+`--key PEM` and `--cert PEM` are required; `-o/--out` defaults to
+`<repo>/out/AndroidTerm.apk`. The signing key/cert must match the source
+APK's own signing certificate (for a CM7 product build, that tree's
+`build/target/product/security/testkey.*`), because `PackageManager`
+compares the certificate of a replacement with the installed package: a
+different key is ignored ("signatures do not match") and the package's data
+is wiped. The script refuses a key whose fingerprint differs from the
+source APK's.
+
+The output APK is a plain file: install/copy it like any other APK (e.g.
+drop it in `CYANO3DS/` on the card). Nothing is baked into `system.img`;
+the release images get their keyboard behaviour from the framework source
+fix instead.
 
 ## Signing requirements
 

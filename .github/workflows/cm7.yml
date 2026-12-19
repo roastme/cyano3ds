@@ -1,45 +1,75 @@
 # CM7.2 (CyanogenMod 7.2, Android 2.3) source build on GitHub Actions.
 #
-# This runs the same stages a local build runs, by calling the port's own
-# script: port/scripts/cm7-rootless.sh.  Nothing here reimplements the build.
+# This is a normal, frequent build path (not a rare manual event): it runs on
+# a nightly schedule, on pushes to main/patch that touch port/** or the
+# workflows, and on manual workflow_dispatch.  It calls the port's own script,
+# port/scripts/cm7-rootless.sh, so CI runs exactly what a local build runs:
 #
 #   tools bootstrap chroot   Ubuntu 12.04 (amd64 + i386 multilib, gcc 4.6,
 #                            OpenJDK 6) in a proot chroot, ~30-45 min the first
 #                            time.  Cached (see below), so later runs skip it.
 #   sync                     repo sync of CyanogenMod 7.2 gb-release-7.2 (~7 GB)
-#   port                     device tree + vendor product + svox staging
+#   port                     device tree + source patches via
+#                            apply-cm7-device.sh + svox staging; immediately
+#                            afterwards scan-cm-source.py asserts every
+#                            [3ds] source marker and fails fast, before make
 #   build                    lunch cyanogen_nintendo3ds-userdebug && make droidcore
 #
-# Known limits of a hosted runner (public repo => free, 4 vCPU / 16 GB / ~14 GB
-# disk, 6 h per job):
+# The workflow is split into two jobs:
+#
+#   build    sync + port + fail-fast marker scan + droidcore.  Uploads a
+#            build artifact (raw AOSP product images, product-trees.tar with
+#            system/ + root/, source-markers.tar from the scan, and logs).
+#   package  needs: build.  A fresh runner downloads the build artifact,
+#            reconstructs the product tree and the source-marker files,
+#            runs the verify-only packager (build-cm7-source.sh) and the
+#            read-only verify-system-img.py check, then uploads the packaged
+#            android/{system.img,data.img}, cm7-init/ boot files, the
+#            verification log and SHA256SUMS.
+#
+# Known limits of a hosted runner (public repo => free, 4 vCPU / 16 GB,
+# 6 h per job):
 #   * disk: the default image is too small, so the "Free disk space" step
-#     deletes the preinstalled Android SDK/.NET/ghc before anything is built.
-#     The source tree (~11 GB with .repo), the chroot (~2 GB) and out/ need it.
-#   * time: the 6 h job limit cannot be raised.  If droidcore does not finish,
-#     the build log shows where it stopped; a larger runner (paid) is the only
-#     way to get more time.  `timeout-minutes` is set just under the hard limit
-#     so the failure is a clean timeout instead of a lost step.
+#     deletes the preinstalled Android SDK/.NET/ghc before anything is built
+#     and asserts at least 25 GB free.  The source tree (~11 GB with .repo),
+#     the chroot (~2 GB) and out/ need it.
+#   * time: recent full runs took roughly 45-50 minutes.  Timeouts below are
+#     calibrated to that with margin and stay within the 6 h hard limit; the
+#     6 h limit itself cannot be raised.
+#
+# Cache: only the 12.04 chroot is cached, keyed ONLY on
+# port/scripts/cm7-rootless.sh.  The source tree and out/ are never cached:
+# every run is a clean repo sync + full build, so a restored out/ would be
+# older than the freshly synced tree and make would rebuild everything anyway.
 #
 # Manual trigger:
 #   gh workflow run cm7.yml --ref main
-# or Actions -> CM7.2 -> Run workflow.  Uncomment `schedule` for a nightly run,
-# which is the sane mode for a multi-hour build: one full build per run, no
-# incrementality (a restored out/ is older than the freshly synced tree, so
-# make would rebuild everything anyway).
+# or Actions -> CM7.2 -> Run workflow.
+#
+# These workflows produce the Android side only (packaged images + the
+# cm7-init/ boot stage).  A complete card tree still needs the kernel, DTB,
+# FIRM, ARM9 firmware and initramfs from the local/other build stages.
 
 name: CM7.2
 
 on:
   workflow_dispatch:
-  # schedule:
-  #   - cron: "0 2 * * *"   # 02:00 UTC nightly
+  schedule:
+    - cron: "0 2 * * *"   # 02:00 UTC nightly
+  push:
+    branches:
+      - main
+      - patch
+    paths:
+      - 'port/**'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
 
 concurrency:
-  group: cm7
-  cancel-in-progress: false
+  group: cm7-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   # Outside the checkout so the tree survives without dirtying the work tree.
@@ -48,7 +78,7 @@ env:
   BUILD_J: "4"
 
 jobs:
-  droidcore:
+  build:
     # Pin the image: the chroot cache holds proot/debootstrap binaries built
     # from this image's apt, and 24.04 is what the local build is proven on.
     runs-on: ubuntu-24.04
@@ -88,6 +118,7 @@ jobs:
 
       - name: Build 12.04 chroot
         if: steps.chroot.outputs.cache-hit != 'true'
+        timeout-minutes: 120
         env:
           LOCAL: ${{ github.workspace }}/.ci-cache/cm7
         run: bash port/scripts/cm7-rootless.sh tools bootstrap chroot
@@ -99,16 +130,40 @@ jobs:
           path: ${{ github.workspace }}/.ci-cache/cm7
           key: cm7-chroot-${{ hashFiles('port/scripts/cm7-rootless.sh') }}
 
-      - name: Sync 7.2, apply port, droidcore
-        timeout-minutes: 330
+      - name: Sync 7.2
+        timeout-minutes: 180
         env:
           LOCAL: ${{ github.workspace }}/.ci-cache/cm7
         run: |
           date -u
-          bash port/scripts/cm7-rootless.sh sync port build
+          bash port/scripts/cm7-rootless.sh sync
           date -u
 
-      - name: Collect
+      - name: Apply port (device tree + source patches)
+        timeout-minutes: 60
+        env:
+          LOCAL: ${{ github.workspace }}/.ci-cache/cm7
+        run: |
+          date -u
+          bash port/scripts/cm7-rootless.sh port
+          date -u
+
+      - name: Assert source markers (fail fast, before build)
+        timeout-minutes: 10
+        run: |
+          mkdir -p artifacts
+          python3 port/scripts/scan-cm-source.py --tar artifacts/source-markers.tar "$CM7_DIR" cm7
+
+      - name: Build droidcore
+        timeout-minutes: 240
+        env:
+          LOCAL: ${{ github.workspace }}/.ci-cache/cm7
+        run: |
+          date -u
+          bash port/scripts/cm7-rootless.sh build
+          date -u
+
+      - name: Collect build artifact
         if: always()
         run: |
           mkdir -p artifacts
@@ -116,16 +171,98 @@ jobs:
           for f in system.img ramdisk.img userdata.img boot.img recovery.img; do
             [ -f "$P/$f" ] && cp -v "$P/$f" artifacts/
           done
-          # build-cm7-source.sh consumes the tree, so ship it too (no gzip: it is
-          # the uploader's job to compress, and this keeps the step cheap).
-          tar -C "$P" -cf artifacts/system-tree.tar system 2>/dev/null || true
+          # The package job packs from the tree, so ship system/ + root/
+          # (no gzip: it is the uploader's job to compress).
+          if [ -d "$P/system" ] && [ -d "$P/root" ]; then
+            tar -C "$P" -cf artifacts/product-trees.tar system root
+          elif [ -d "$P/system" ]; then
+            tar -C "$P" -cf artifacts/product-trees.tar system
+          elif [ -d "$P/root" ]; then
+            tar -C "$P" -cf artifacts/product-trees.tar root
+          fi
           cp -v out/cm7-logs/*.log artifacts/ 2>/dev/null || true
-          du -sh artifacts/* 2>/dev/null || true
+          ls -lh artifacts/ || true
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cm7-${{ github.run_number }}
+          name: cm7-build-${{ github.sha }}-${{ github.run_number }}
           path: artifacts/
+          retention-days: 7
+          if-no-files-found: warn
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h /
+          avail=$(df --output=avail -BG /home/runner | tail -1 | tr -dc 0-9)
+          echo "free on /home/runner: ${avail}G"
+          test "$avail" -ge 25
+
+      - name: Host packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fakeroot e2fsprogs cpio
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cm7-build-${{ github.sha }}-${{ github.run_number }}
+          path: build-artifact
+
+      - name: Reconstruct product tree and source markers
+        run: |
+          mkdir -p "$CM7_DIR/out/target/product/nintendo3ds"
+          tar -xf build-artifact/product-trees.tar \
+            -C "$CM7_DIR/out/target/product/nintendo3ds"
+          tar -xf build-artifact/source-markers.tar -C "$CM7_DIR"
+          ls "$CM7_DIR/out/target/product/nintendo3ds"
+          ls "$CM7_DIR/out/target/product/nintendo3ds/system" | head
+
+      - name: Package (build-cm7-source.sh, verify-only)
+        timeout-minutes: 30
+        run: |
+          CM7_DIR="$CM7_DIR" bash port/scripts/build-cm7-source.sh
+
+      - name: Verify packaged system image (read-only)
+        run: |
+          set -o pipefail
+          python3 port/scripts/verify-system-img.py cm7 out/android/system.img 2>&1 \
+            | tee verification.log
+
+      - name: Collect packaged artifact
+        if: always()
+        run: |
+          mkdir -p packaged/android packaged/cm7-init
+          cp -v out/android/system.img packaged/android/system.img 2>/dev/null || true
+          cp -v out/android/data.img packaged/android/data.img 2>/dev/null || true
+          cp -v out/cm7-init/init out/cm7-init/init.rc out/cm7-init/default.prop \
+            packaged/cm7-init/ 2>/dev/null || true
+          cp -v verification.log packaged/verification.log 2>/dev/null || true
+          ( cd packaged && find . -type f ! -name SHA256SUMS -print0 \
+              | sort -z | xargs -0 -r sha256sum > SHA256SUMS )
+          cat packaged/SHA256SUMS || true
+          du -sh packaged/* 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cm7-package-${{ github.sha }}-${{ github.run_number }}
+          path: packaged/
           retention-days: 14
           if-no-files-found: warn

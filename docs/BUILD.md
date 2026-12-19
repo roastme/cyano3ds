@@ -3,7 +3,7 @@
 Cyano3DS is assembled from four pieces: the Linux kernel, the ARM9/ARM11
 firmware, the CyanogenMod 7.2 userspace and the initramfs/boot stage. The
 scripts live in `port/scripts/` (the patch-helper index is
-[`port/scripts/PATCHES.md`](../port/scripts/PATCHES.md); the CM6/CM7
+[`port/scripts/PATCHES.md`](../port/scripts/PATCHES.md); the CM6/CM7/CM9
 rootless build drivers share their common proot/fetch helpers from
 `port/scripts/lib/rootless-common.sh`).
 
@@ -237,10 +237,10 @@ poll) expire on the 1 ms tick.  That is deliberate, not an oversight:
   them does not return data.
 - A driver based on the MPCore watchdog timer existed (`ctr_time.c`,
   the `ctr-mpcore-wdt` clocksource) and was measured to saturate the
-  single ARM11 core with precise 1 ms hrtimers under Android.  It was
-  first parked unregistered, then removed entirely (it probed the counter
-  for 10 ms at every boot and then unmapped it again); the code is
-  recoverable from git history.
+  single ARM11 core with precise 1 ms hrtimers under Android.
+  It was first parked unregistered, then removed entirely (it probed the
+  counter for 10 ms at every boot and then unmapped it again); the code
+  is recoverable from git history.
   `apply-kernel-port.sh` §11 removes any leftovers from older applies.
 - At HZ=1000 a tick-mode hrtimer still expires every 1 ms, inside the
   MIC FIFO's ~3.9 ms window; that is what makes tick expiry usable.
@@ -308,6 +308,13 @@ how the chip boots from these blobs are explained in [WIFI.md](WIFI.md).
 
 ## 5. CyanogenMod 7.2 userspace
 
+> **CyanogenMod 9.1 (Android 4.0.4)** is the current porting target (merged
+> into this tree): same host toolchain (the 12.04 chroot), a separate cache
+> (`~/.cache/cm9-rootless`) and a source tree inside an ext4 image. Use
+> `port/scripts/cm9-rootless.sh` with the same stage names, and see
+> [docs/CM9.md](CM9.md) for the device tree, packaging and the 4.0-specific
+> differences. The CM7 recipe below still applies to the shipping CM7 image.
+
 CM7.2 does not build on a modern host (make 4.x, Python 3 and JDK 17 all break
 it). The working setup is a **Ubuntu 12.04 chroot** with the `repo` tool,
 OpenJDK 6, GNU make 3.81, Python 2.7 and gcc 4.6, plus the CM7.2 tree synced
@@ -326,7 +333,16 @@ bash port/scripts/cm7-rootless.sh run 'cmd'        # any command inside the 12.0
 ```
 
 - `port` and `build` are idempotent: re-run `port` after pulling any port
-  update, or the build may pick up a stale device tree.
+  update, or the build may pick up a stale device tree. `port` runs
+  `apply-cm7-device.sh` (device/product trees plus every source fix, with
+  `[3ds]` marker assertions) *before* `make` — all Android fixes are source
+  patches or tracked device files now, never post-build image edits.
+- `package` is verify-only: `build-cm7-source.sh` re-scans the source
+  markers (`scan-cm-source.py`), packs the built tree unchanged, stages the
+  built `init`/`init.rc`/`default.prop` as-is, and runs the read-only
+  `verify-system-img.py` on the packed image. `mksd.sh` verifies again
+  before staging and refuses old/unmarked images with a
+  rebuild-from-source message.
 - Run `build` in the foreground of a long-running shell. On some systems a
   background build is killed when its terminal closes.
 - The target is `droidcore` with `lunch cyanogen_nintendo3ds-userdebug`
@@ -345,8 +361,53 @@ bash port/scripts/cm7-rootless.sh run 'cmd'        # any command inside the 12.0
 
 `build-cm7-source.sh` always writes into `<repo>/out` (that is also where
 `mkinitramfs.sh` looks for `cm7-init/` in the next step, so no path argument
-is needed here). Dropping APKs into `sd-staging/CYANO3DS/` before running it
-bakes them into `/system`; the directory is optional and may not exist.
+is needed here). Extra card APKs are no longer baked into `/system` by
+default: set `APPS_DIR=/path/to/apks` explicitly and the packager overlays
+those APKs/libs into the tree being packed (refusing to overwrite a file
+the build produced); unset (the default, and what CI uses) it overlays
+nothing. Nothing in the build/package path requires a local staging
+directory, a prebuilt image, or a local smali jar.
+
+## CI builds (GitHub Actions)
+
+GitHub Actions is the standard, frequent build path for the Android side —
+a full CM6/CM7 compile takes ~45–50 minutes there, so builds run regularly
+instead of as rare one-off local events:
+
+- **Host checks** (`.github/workflows/ci.yml`) run on every push and pull
+  request: shell/python/YAML syntax plus `port/tests/run-tests.sh`
+  (patch registry, source-patcher idempotence/refusal, no-binary-mutation
+  and workflow-structure checks), and a stub-initramfs job.
+- **CM7.2** (`.github/workflows/cm7.yml`) and **CM6**
+  (`.github/workflows/cm6.yml`) each run on a nightly schedule (02:00 and
+  02:30 UTC), on pushes to `main`/`patch` touching `port/**` or
+  `.github/workflows/**`, and on manual dispatch
+  (`gh workflow run cm7.yml --ref main`, or Actions → *Run workflow*).
+  A newer run cancels the superseded one per flavor/ref.
+- Each is split into a **`build`** job (fresh `repo sync` → `port` →
+  fail-fast `scan-cm-source.py` marker check → `make`) and a **`package`**
+  job (`needs: build`, fresh runner: downloads the product tree,
+  reconstructs `out/target/product/<device>/{system,root}`, runs the
+  verify-only `build-cm{6,7}-source.sh` and the read-only
+  `verify-system-img.py`). Only the 12.04 chroot is cached (keyed on the
+  `cm{6,7}-rootless.sh` driver); the source tree and `out/` are never
+  cached, so every run is a clean full build from a fresh checkout.
+- Artifacts are named `cm6-build-<github.sha>-<run_number>` /
+  `cm7-build-<github.sha>-<run_number>` (build job, 7 days: raw AOSP product
+  images, `product-trees.tar` with `system/` + `root/`,
+  `source-markers.tar` from the scan, stage logs) and
+  `cm6-package-<github.sha>-<run_number>` /
+  `cm7-package-<github.sha>-<run_number>` (package job, 14 days: the
+  ready-to-consume Android side — `android/{system.img,data.img}`,
+  `cm{6,7}-init/{init,init.rc,default.prop}`, `verification.log` and
+  `SHA256SUMS`).
+
+CI therefore supplies the packaged Android images and boot stage that
+`mkinitramfs.sh` and `mksd.sh` consume, but **not** a complete card tree:
+the kernel, DTB, ARM9 firmware, FIRM payload and initramfs still come from
+steps 2–4 and 6 below (run locally, or in a future kernel/loader workflow).
+No CM9 workflow exists — CM9 remains parked and is only kept compiling at
+the host-test level.
 
 ## 6. Initramfs
 
@@ -380,7 +441,13 @@ bash port/scripts/mksd.sh --with-android     # -> out/sd/
 
 `mksd.sh` reads the artifacts from `<repo>/out` by default; the build scripts
 default there too, so pass `"$OUT"` / `--dist=` only when using another
-directory. `out/sd/` is a directory tree; copy its contents to the root of the
+directory. It is verify-only: it runs the read-only `verify-system-img.py`
+before staging and fails closed (`mksd.sh: refusing to stage an unverified
+system image` — rebuild from source after `apply-cm*-device.sh`) on any
+image without the source-build stamp/markers; it never modifies an image.
+`ALLOW_EMPTY_ANDROID=1` writes an intentionally empty placeholder image —
+test-only, for checking the card layout, never for a real card.
+`out/sd/` is a directory tree; copy its contents to the root of the
 SD card. See [docs/INSTALL.md](INSTALL.md).
 
 ### One-shot ext4 installer (required for 0.3.0)
@@ -423,6 +490,7 @@ ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 | `could not build porthelper.jar` warning | Java/smali/zip missing — install `default-jre-headless` + `zip`, fetch `tools/smali.jar` (step 0). The build still completes, but the screen will time out on device. |
 | `mkinitramfs.sh` stops: no NWM Wi-Fi blobs | Step 4 not done. Dump and carve the blobs, then put `stub_data.bin`, `stub_code.bin`, `main_type4.bin` and `database.bin` in `firmware/ath6k/AR6002/nwm/` (or set `NWM_DIR`). `ALLOW_NO_WIFI_FW=1` builds an initramfs without Wi-Fi, for bring-up only. |
 | `mksd.sh: missing ... (run the build scripts first)` | The artifacts are not in the directory `mksd.sh` reads. The build scripts default to `<repo>/out`; check that steps 2, 3 and 6 wrote there (`"$OUT"` in the commands above), or pass the same directory with `--dist=`. |
+| `mksd.sh: refusing to stage an unverified system image` | The `system.img` lacks the source-build stamp/markers (a prebuilt or pre-source-patch image). Image patching no longer exists: re-run `apply-cm{6,7}-device.sh` on a freshly synced tree, rebuild with `make`, and repackage (`cm{6,7}-rootless.sh package`) — or take the packaged images from the CI workflows above. |
 | Kernel checkout on `/mnt/c` fails with odd filename errors | NTFS limitation — move the checkout and `$KDIR` onto a Linux filesystem (step 0). |
 | `debootstrap`: `Release signed by unknown key (key id 40976EAF437D05B5)` | The host's `ubuntu-archive-keyring` no longer trusts the 2012-era precise signing key. Re-add the old key to `/usr/share/keyrings/ubuntu-archive-keyring.gpg` (or use `debootstrap --no-check-gpg`). |
 | `repo: error: Python 2 is no longer supported` | The sync must run on the host with Python 3 (`cm7-rootless.sh sync`). Do not run `repo` inside the Python 2 chroot. |

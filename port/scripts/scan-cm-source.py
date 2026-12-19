@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+# scan-cm-source.py - assert every [3ds] source marker is present
+#
+# Fail-fast companion to the fix-*.py source patchers: apply-cm*-device.sh
+# runs this after patching (before any compile) and the packaging scripts
+# can run it again, so an unpatched or half-patched tree fails in seconds
+# instead of producing an image that misbehaves on the console.  Prints
+# each missing marker and exits non-zero if any expected marker is absent
+# (or a forbidden leftover, e.g. a stub-camera link, is present).
+#
+# With --tar OUT.tar it also writes a tarball of exactly the checked
+# source files (paths relative to CM_DIR) - the CI split package job
+# reconstructs the patched source files from that tar without needing
+# the port scripts' other inputs.
+#
+# Usage:
+#   python3 port/scripts/scan-cm-source.py [--tar OUT.tar] <CM_DIR> <cm6|cm7|cm9>
+
+import argparse
+import pathlib
+import sys
+import tarfile
+
+# Each check: (relative path, all-of markers, any-of markers).
+# A check passes when every `all` marker is present and (if `any` is
+# non-empty) at least one `any` marker is present.  `any` covers the
+# manually hand-edited variants the patchers deliberately recognise
+# and leave untouched (su sdk clamp, inline IME).
+def _check(rel, all_of=(), any_of=()):
+    return (rel, tuple(all_of), tuple(any_of))
+
+
+SU = _check("system/extras/su/activity.cpp",
+            all_of=("if (sdk_version < 7) sdk_version = 10;",))
+IME = _check("frameworks/base/core/java/android/inputmethodservice/"
+             "InputMethodService.java",
+             any_of=("// [3ds] always inline",
+                     "IME_FLAG_NO_FULLSCREEN) != 0) {\n"
+                     "            return false;\n"
+                     "        }\n"
+                     "        return false;\n"))
+INIT_DEV_MOUNT = _check("system/core/init/init.c",
+                        all_of=("[3ds] initramfs already owns /dev",))
+WIFI = _check("hardware/libhardware_legacy/wifi/wifi.c",
+              all_of=("wifi_builtin_driver_present", "[3ds]"))
+WPA = _check("external/wpa_supplicant_6/wpa_supplicant/src/drivers/"
+             "driver_wext.c",
+             all_of=("[3ds] cfg80211 wext-compat",))
+INSTALLD = _check("frameworks/base/cmds/installd/commands.c",
+                  all_of=("[3ds] dexopt child keeps root",))
+SMP = _check("bionic/libc/private/bionic_tls.h",
+             all_of=("[3ds-smp-armv6k]",))
+
+INIT_RC = {
+    "cm6": _check("system/core/rootdir/init.rc",
+                 all_of=("Android-3DS port additions (Froyo)",
+                         "export ANDROID_CACHE /data",
+                         "service wpa_supplicant "
+                         "/system/bin/wpa_supplicant -Dwext")),
+    "cm7": _check("system/core/rootdir/init.rc",
+                 all_of=("Android-3DS port additions (CyanogenMod 7.2, "
+                         "source build)",
+                         "export ANDROID_CACHE /data",
+                         "service media_mounted")),
+    "cm9": _check("system/core/rootdir/init.rc",
+                 all_of=("Android-3DS port additions (CyanogenMod 9.1 / "
+                         "ICS, source build)",)),
+}
+
+CAMERA_HW = ("N3DS_CAMERA_HAL", "/dev/ctr_cam")
+
+CHECKS_CM6 = [
+    SU,
+    IME,
+    INIT_DEV_MOUNT,
+    INIT_RC["cm6"],
+    _check("frameworks/base/libs/audioflinger/AudioHardwareGeneric.cpp",
+           all_of=("[3ds] ALSA playback",)),
+    WIFI,
+    WPA,
+    _check("frameworks/base/core/jni/android_util_Process.cpp",
+           all_of=('open("/dev/oomadj"',)),
+    _check("frameworks/base/services/java/com/android/server/am/"
+           "ActivityManagerService.java",
+           all_of=("MAX_HIDDEN_APPS = 3; // [3ds]",)),
+    SMP,
+    INSTALLD,
+    _check("frameworks/base/services/java/com/android/server/"
+           "PackageManagerService.java",
+           all_of=("[3ds] package settings from another Android version",)),
+    _check("frameworks/base/camera/libcameraservice/CameraHardwareN3ds.cpp",
+           all_of=CAMERA_HW),
+    _check("frameworks/base/camera/libcameraservice/CameraService.cpp",
+           all_of=("N3DS_CAMERA_RGB565",)),
+    _check("frameworks/base/camera/libcameraservice/Android.mk",
+           all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
+                   "-DN3DS_FROYO", "libjpeg")),
+]
+
+CHECKS_CM7 = [
+    SU,
+    IME,
+    INIT_DEV_MOUNT,
+    INIT_RC["cm7"],
+    WIFI,
+    WPA,
+    INSTALLD,
+    _check("frameworks/base/services/java/com/android/server/"
+           "ThrottleService.java",
+           all_of=("[3ds] getSubscriberId() may throw SecurityException",)),
+    _check("frameworks/base/data/etc/platform.xml",
+           all_of=('<group gid="1300" />',)),
+    SMP,
+    _check("frameworks/base/services/camera/libcameraservice/"
+           "CameraHardwareN3ds.cpp",
+           all_of=CAMERA_HW),
+    _check("frameworks/base/services/camera/libcameraservice/"
+           "CameraService.cpp",
+           all_of=("N3DS_CAMERA_RGB565",)),
+    _check("frameworks/base/services/camera/libcameraservice/Android.mk",
+           all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
+                   "libjpeg")),
+]
+
+# CM9 is parked: mechanical cleanup only - the init source patches.
+CHECKS_CM9 = [
+    INIT_DEV_MOUNT,
+    INIT_RC["cm9"],
+]
+
+CHECKS = {"cm6": CHECKS_CM6, "cm7": CHECKS_CM7, "cm9": CHECKS_CM9}
+
+# Strings that must NOT be present any more (the patch removed them).
+FORBIDDEN = {
+    "cm6": [("frameworks/base/camera/libcameraservice/Android.mk",
+             "LOCAL_STATIC_LIBRARIES += libcamerastub")],
+    "cm7": [("frameworks/base/services/camera/libcameraservice/Android.mk",
+             "LOCAL_STATIC_LIBRARIES += libcamerastub")],
+    "cm9": [],
+}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="assert all [3ds] source markers for a CM tree")
+    ap.add_argument("--tar", metavar="OUT.tar", default=None,
+                    help="also write a tar of the checked source files")
+    ap.add_argument("cm_dir")
+    ap.add_argument("flavor", choices=("cm6", "cm7", "cm9"))
+    args = ap.parse_args()
+
+    cm_dir = pathlib.Path(args.cm_dir)
+    checks = CHECKS[args.flavor]
+    missing = []
+    checked_files = []
+    for rel, all_of, any_of in checks:
+        if rel not in checked_files:
+            checked_files.append(rel)
+        path = cm_dir / rel
+        if not path.is_file():
+            missing.append("missing: %s: file not found" % rel)
+            continue
+        text = path.read_text(errors="replace")
+        for marker in all_of:
+            if marker not in text:
+                missing.append("missing: %s: %s" % (rel, marker))
+        if any_of and not any(m in text for m in any_of):
+            missing.append("missing: %s: one of: %s"
+                           % (rel, " | ".join(m.replace("\n", "\\n")
+                                               for m in any_of)))
+    for rel, forbidden in FORBIDDEN[args.flavor]:
+        path = cm_dir / rel
+        if path.is_file() and forbidden in path.read_text(errors="replace"):
+            missing.append("FORBIDDEN: %s: %s (stub camera must not be "
+                           "linked)" % (rel, forbidden))
+
+    if args.tar:
+        tar_path = pathlib.Path(args.tar)
+        tar_path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(tar_path, "w") as tf:
+            for rel in sorted(set(checked_files)):
+                path = cm_dir / rel
+                if path.is_file():
+                    tf.add(path, arcname=rel)
+        print("scan-cm-source: wrote %s (%d files)"
+              % (tar_path, len([r for r in set(checked_files)
+                                if (cm_dir / r).is_file()])))
+
+    if missing:
+        for line in missing:
+            print(line)
+        print("scan-cm-source: FAIL (%s, %d problem(s)) - run the "
+              "matching apply-cm*-device.sh / fix-*.py source patchers "
+              "before building" % (args.flavor, len(missing)))
+        return 1
+    print("scan-cm-source: OK (%s, %d checks passed)"
+          % (args.flavor, len(checks)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

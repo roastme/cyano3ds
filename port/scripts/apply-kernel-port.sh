@@ -886,7 +886,7 @@ say "11/12  kernel: remove ctr_time (dead clocksource probe)"
 # ---------------------------------------------------------------------------
 # ctr_time.c probed the MPCore watchdog for 10 ms at every boot, then
 # deliberately never registered it (precise 1 ms hrtimers saturate the
-# core under Android; see docs/BUILD.md) and unmapped it
+# core under Android) and unmapped it
 # again.  Dead code costing boot time and a misleading log line, so it
 # is gone (recoverable from git history); timekeeping stays on jiffies
 # at HZ=1000 by design (see docs/BUILD.md).  This section actively

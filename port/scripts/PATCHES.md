@@ -2,10 +2,27 @@
 
 `port/scripts/` contains the build drivers plus a set of small, single-purpose
 Python scripts that patch the kernel, firmware or CyanogenMod trees in place.
-Each one takes the target tree (or image) as its first argument, is safe to
-run more than once (idempotent), and prints what it changed.  The build
-drivers call them from `apply-*.sh` / `build-*.sh`; the table below is the
-index so a new script is never left undocumented.
+Each one takes the target tree as its first argument, is safe to run more than
+once (idempotent), refuses source it does not recognise, and prints what it
+changed. The build drivers call them from `apply-*.sh` / `build-*.sh`; the
+table below is the index so a new script is never left undocumented.
+
+Two rules keep the Android builds honest:
+
+* **Every Android fix is a source patch or a tracked device-tree/product
+  file, applied before `make`.** The apply drivers
+  (`apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh`) copy
+  the device/product trees in, run these patchers in place, and assert the
+  `[3ds]` markers landed — CI fails in seconds, not after a compile, when a
+  fresh upstream sync moved an anchor.
+* **Packaging is verify-only.** `build-cm6-source.sh` / `build-cm7-source.sh`
+  / `build-cm9-source.sh` and `mksd.sh` only copy/pack/verify: they run
+  `scan-cm-source.py` before packing and the read-only
+  `verify-system-img.py` after packing (and `mksd.sh` verifies before
+  staging). They never modify a compiled binary, jar, APK, `build.prop`,
+  `init.rc` or ext4 image. The former post-build image patchers are deleted;
+  an image built before this change must be rebuilt from source — `mksd.sh`
+  refuses it (missing source-build stamp/markers) instead of patching it.
 
 Run the registry check with:
 
@@ -59,36 +76,51 @@ python3 port/tests/test_patch_idempotence.py
 | `patch-firm-loader-old3ds.py` | firm_linux_loader | Build the Old 3DS/CTR loader variant | — |
 | `patch-firm-loader-smp-eoi.py` | firm_linux_loader | EOI CPU1's boot-ROM SGI for SMP | `test_patch_idempotence.py` |
 
-## CyanogenMod scripts
+## CyanogenMod source scripts
+
+Applied to the freshly synced source tree by the `apply-cm*-device.sh`
+driver, before `make`. Config that used to be rewritten at pack time
+(`build.prop` overrides, `default.prop` additions, `qwerty.kl`, the source-
+build stamp) now lives in the tracked device trees / product files these
+drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
+`PRODUCT_COPY_FILES`), so the built `root/` is already correct.
 
 | Script | Applied by | Purpose | Tests |
 | --- | --- | --- | --- |
+| `fix-cm-init-dev-mount.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh` | Disable Android init's `mount("tmpfs", "/dev", ...)`: the port's initramfs already owns `/dev` | `test_patch_idempotence.py` |
+| `fix-cm-init-rc.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh` | Apply the 3DS `init.rc` deltas (`ANDROID_CACHE=/data`, storage mounts and apanic/LMK writes commented out, unusable services dropped, 3DS on init/boot/post-fs + Wi-Fi additions) to the source `init.rc` for cm6/cm7/cm9 | `test_patch_idempotence.py` |
 | `fix-cm6-audio.py` | `apply-cm6-device.sh` | Audio HAL routing for Froyo | — |
-| `fix-cm6-ime-fullscreen.py` | `mksd.sh` | Let Froyo's IME accept implicit keyboard requests in landscape | — |
+| `fix-cm6-camera.py` | `apply-cm6-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Froyo's `libcameraservice` in-tree | `test_patch_idempotence.py` |
+| `fix-cm6-ime.py` | `apply-cm6-device.sh` | Always use the inline IME (framework source; landscape fullscreen-extract eats keystrokes) | `test_patch_idempotence.py` |
 | `fix-cm6-installd-dexopt-root.py` | `apply-cm6-device.sh` | Keep the dexopt child as root | — |
 | `fix-cm6-lowmem.py` | `apply-cm6-device.sh` | Cap cached background processes on 128 MB | `test_patch_idempotence.py` |
 | `fix-cm6-oomadj.py` | `apply-cm6-device.sh` | Relay ActivityManager oom_adj to a root helper | `test_patch_idempotence.py` |
 | `fix-cm6-packages-timestamp.py` | `apply-cm6-device.sh` | Keep PackageManager alive on packages.xml from another Android version (missing `ts=`) | `test_patch_idempotence.py` |
+| `fix-cm7-camera.py` | `apply-cm7-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Gingerbread's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm7-ime.py` | `apply-cm7-device.sh` | Always use the inline IME | — |
-| `fix-cm7-ime-fullscreen.py` | manual (prebuilt `system.img`) | Patch IME behaviour in an existing image | — |
 | `fix-cm7-installd-dexopt-root.py` | `apply-cm7-device.sh` | Keep the dexopt child as root | — |
 | `fix-cm7-theme-manager-gid.py` | `apply-cm7-device.sh` | Set the DRM theme permission gid | — |
 | `fix-cm7-throttle.py` | `apply-cm7-device.sh` | Stop ThrottleService killing `system_server` | — |
 | `fix-cm7-wifi.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | In-tree ath6kl WEXT Wi-Fi HAL | — |
 | `fix-cm7-wpa-wext.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | `wpa_supplicant_6` WEXT compatibility | — |
 | `fix-smp-armv6k.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | ARMv6K SMP userspace: Thumb-1 TLS kuser helper, CP15 barriers/mterp | — |
+| `fix-su-sdk.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Force `su`'s sdk parcel to 10 outside zygote (Superuser prompt) in `system/extras/su/activity.cpp`; recognises the manual CM6 edit | `test_patch_idempotence.py` |
 
-## Image / packaging / investigation helpers
+## Packaging / verification / investigation helpers
+
+These never modify the tree or an image's contents. `scan-cm-source.py`
+(read-only marker scan; `--tar OUT.tar` also writes a tar of the scanned
+tree) runs right after the apply stage in CI and again before packing;
+`verify-system-img.py` (read-only `debugfs`, fails closed) runs after
+packing and again in `mksd.sh` before staging.
 
 | Script | Used by | Purpose | Tests |
 | --- | --- | --- | --- |
-| `fix-platform-xml-gid.py` | `mksd.sh` | Rewrite `platform.xml` permission gid in an existing image | — |
-| `fix-throttle-services.py` | `mksd.sh` | Patch `services.jar` in an existing image | — |
-| `patch-framework-res.py` | manual (documented in `docs/DISPLAY.md`) | Toggle CM7 software auto-brightness in `framework-res.apk` | — |
+| `scan-cm-source.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh`, `apply-cm9-device.sh`, `build-cm6-source.sh`, `build-cm7-source.sh`, `build-cm9-source.sh` | Assert every expected `[3ds]` source marker for cm6/cm7/cm9 is present; exit non-zero on any missing marker (also called by `.github/workflows/cm6.yml`/`cm7.yml` right after the port stage) | `test_p0_failclosed.py` `test_workflows.py` |
+| `verify-system-img.py` | `build-cm6-source.sh`, `build-cm7-source.sh`, `build-cm9-source.sh`, `mksd.sh` | Read-only release gate on a packed `system.img`: source-build stamp, `su` mode/owner, installd marker, platform gid, HALs/feature files/media profiles | `test_p0_failclosed.py` |
 | `blocked-gzip.py` | `build-installer.sh` | Multi-member gzip + index for parallel installer inflate | — |
 | `nwm-extract.py` | manual (documented in `docs/BUILD.md`, `docs/WIFI.md`) | Carve Wi-Fi firmware from a dumped NWM code blob | — |
 | `scan-kuser-tls.py` | manual (SMP workflow, `docs/CM7.md`) | Find leftover legacy kuser-TLS slot users in built libraries | — |
 
-Related shell helpers outside this Python registry: `fix-installd.sh`,
-`fix-su.sh`, `install-system-hals.sh`, `cleanup-cm7-tree.sh` and
-`stage-svox.sh`.
+Related shell helpers outside this Python registry: `cleanup-cm7-tree.sh`,
+`cleanup-cm9-tree.sh` and `stage-svox.sh`.

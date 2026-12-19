@@ -19,9 +19,9 @@
 # The odex file is created and chown()ed to system:<uid> by the parent *before*
 # the fork, so the resulting odex is still readable by the app.
 #
-# The already-built /system/bin/installd is patched offline by
-# port/scripts/fix-installd.sh; this script is what makes a from-source build
-# carry the change (and the marker below) in the first place.
+# Source-only fix: apply-cm6-device.sh runs this before `make`, so a
+# from-source installd carries the change (and the marker below) in the
+# first place.  There is no post-build binary patching.
 #
 # Usage:
 #   python3 port/scripts/fix-cm6-installd-dexopt-root.py [CM6_DIR]
@@ -58,7 +58,7 @@ REPLACEMENT = """    pid = fork();
          * dies with SIGSEGV (status 0x000b), so every install from inside
          * Android failed.  The odex file itself is created and chown()ed to
          * system:<uid> by the parent before this fork, so the app can still
-         * read it.  See port/scripts/fix-installd.sh. */
+         * read it.  Source fix: fix-cm6-installd-dexopt-root.py. */
         if (setgid(0) != 0) {
             LOGE("setgid(0) failed during dexopt\\n");
             exit(64);

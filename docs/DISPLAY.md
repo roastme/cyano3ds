@@ -235,8 +235,10 @@ Given that, there are only three ways to get an upright landscape UI:
 
 Consequences:
 
-* Android needs **no source patches** to be correct — it can run from a
-  prebuilt system image.
+* Android needs **no display source patches** to be correct: the rotation
+  is hidden in the driver, below the framework. (Images are still rebuilt
+  from source and verified read-only at packaging — `mksd.sh` refuses
+  prebuilt/unmarked images.)
 * Rendering happens in cached DRAM at full speed; the LCD never scans those
   buffers, so no cache maintenance is needed on the render side.
 * The transpose is one pass over 76800 pixels per frame, tiled 16x16 to keep
@@ -377,18 +379,12 @@ opens both class files to system_server).  The other light ids are no-ops
 still applied before Android starts, then Android's stored brightness sets
 both panels.
 
-Building and installing the HAL without a full CM7 build:
-
-```bash
-bash port/scripts/build-lights-hal.sh              # -> out/lights-hal/
-cp system.img system.work.img                      # never edit out/android/system.img
-debugfs -w -R "write out/lights-hal/lights.nintendo3ds.so /lib/hw/lights.nintendo3ds.so" system.work.img
-debugfs -w -R "sif /lib/hw/lights.nintendo3ds.so mode 0100775" system.work.img
-e2fsck -fn system.work.img
-```
-
-A full build picks it up through `PRODUCT_PACKAGES += lights.nintendo3ds`
-(`device_nintendo3ds.mk`), exactly like the sensors HAL.
+The lights HAL is a device-product module, built by the full build like the
+sensors HAL (`PRODUCT_PACKAGES += lights.nintendo3ds` in
+`device_nintendo3ds.mk`); change it in
+`port/userland/device/nintendo3ds/lights/` and rebuild from source.
+Packaging verifies it read-only in the packed image — there is no
+standalone build-and-insert into an existing `system.img` any more.
 
 Hardware test: boot, Settings > Display > Brightness, move the slider; both
 the top and bottom panels must get brighter/darker together and both
@@ -408,17 +404,12 @@ seeds `light_decrease`.  The HAL and its `CYANO3DS/auto_brightness` flag are
 still there for experiments; the rest of this section describes what they do
 and how to turn it back on.
 
-To re-enable without a source rebuild:
-
-```bash
-debugfs -R "dump /framework/framework-res.apk fr.apk" system.img
-python3 port/scripts/patch-framework-res.py fr.apk fr-auto.apk   # sets the bool + arrays
-# sign if the image's platform key is available, then put it back with fuse2fs
-```
-
-`patch-framework-res.py --disable` is the inverse.  A source build follows
-`config.xml` in the resource overlay, where the same bool is `false` and the
-arrays are kept.
+To re-enable, flip the bool (and keep the arrays) in the resource overlay
+under `port/userland/device/nintendo3ds/overlay/` — where the same bool is
+`false` in the released builds — then rebuild from source
+(`apply-cm7-device.sh` + `make droidcore`). There is no longer a script
+that patches a prebuilt `framework-res.apk`; the overlay is the only
+supported route, and packaging verifies the resulting image read-only.
 
 **There is no ambient-light sensor this kernel can read**, so automatic
 brightness here is a **time-of-day policy**, not a light loop:
@@ -502,42 +493,17 @@ which the framework prefers over the resources when enabled.
 
 #### Building and installing
 
-The prebuilt card image's `framework-res.apk` came from a different CM7 tree
-than this repository (its drawable set differs), so it must be patched rather
-than rebuilt from source.  `patch-framework-res.py` edits only the four
-resource entries in `resources.arsc`, keeps every resource ID and string pool
-intact, and signs the result with the platform key:
-
-```bash
-# get the image's framework-res.apk, then patch it
-debugfs -R "dump /system/framework/framework-res.apk framework-res.apk" system.img
-python3 port/scripts/patch-framework-res.py framework-res.apk framework-res-patched.apk
-
-# edit the ext4 /system.  fuse2fs handles ext4's directory checksums; debugfs'
-# "rm" + "write" can leave a zero-inode dirent on an htree image (the kernel
-# then reports the file as missing), so use the filesystem, not debugfs.
-fuse2fs -o fakeroot system.img mnt
-cp framework-res-patched.apk mnt/system/framework/framework-res.apk
-cp out/sensors-hal/sensors.nintendo3ds.so mnt/system/lib/hw/sensors.nintendo3ds.so
-chmod 0644 mnt/system/framework/framework-res.apk
-chmod 0755 mnt/system/lib/hw/sensors.nintendo3ds.so
-chown 1001:1001 mnt/system/framework/framework-res.apk mnt/system/lib/hw/sensors.nintendo3ds.so
-sync
-fusermount -u mnt
-e2fsck -fy system.img
-```
-
-(On the release card the ext4 `/system` is a partition; extract it, or mount
-the partition directly rather than a `system.img`.  The card installer's
-layout is described in INSTALL.md.)
-
-A full CM7 build gets the same values from the resource overlay in
-`port/userland/device/nintendo3ds/overlay/` (`DEVICE_PACKAGE_OVERLAYS` in
-`device_nintendo3ds.mk`).  Rebuild the sensors HAL with
-`build-sensors-hal.sh` and install it at
-`/system/lib/hw/sensors.nintendo3ds.so` the same way as the lights HAL.  The
-initramfs change is automatic in `mkinitramfs.sh`; no new kernel code is
-needed (`ctr_backlight` already exists).
+All of this is source-built now. A full CM7 build gets the values from the
+resource overlay in `port/userland/device/nintendo3ds/overlay/`
+(`DEVICE_PACKAGE_OVERLAYS` in `device_nintendo3ds.mk`), installed by
+`apply-cm7-device.sh` before `make`; edit the overlay there to change the
+bool/arrays and rebuild `framework-res` from source. The sensors and
+lights HALs are likewise product modules built by `droidcore` and verified
+read-only in the packed image (`verify-system-img.py`). Nothing is patched
+into a prebuilt `system.img`/`framework-res.apk` any more — `mksd.sh`
+refuses unverified images, so hand-edited images are a dead end anyway.
+The initramfs change is automatic in `mkinitramfs.sh`; no new kernel code
+is needed (`ctr_backlight` already exists).
 
 #### Hardware test
 

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """The patch-script registry (port/scripts/PATCHES.md) stays in sync.
 
-Every add-/fix-/patch-/scan- Python helper and the packaging/investigation
-helpers must be documented once, every applied-by/test-script reference must
-exist, and every helper must be referenced from the build scripts or docs so
-it is not left as dead code.
+Every add-/fix-/patch-/scan- Python helper (plus the explicit packaging
+helpers verify-system-img.py, nwm-extract.py and blocked-gzip.py) must be
+documented once, every applied-by/test-script reference must exist, every
+helper must be referenced from the build scripts or docs so it is not left
+as dead code, and the deleted post-build image patchers must stay deleted:
+Android fixes are source patches applied before `make`, and packaging is
+verify-only (scan-cm-source.py / verify-system-img.py).
 """
 from t3ds import *
 
@@ -34,8 +37,31 @@ for p in SCRIPTS.iterdir():
     if p.suffix != ".py":
         continue
     if (p.name.startswith(("add-", "fix-", "patch-", "scan-"))
-            or p.name in ("nwm-extract.py", "blocked-gzip.py")):
+            or p.name in ("nwm-extract.py", "blocked-gzip.py",
+                          "verify-system-img.py")):
         expected.add(p.name)
+
+# The new source-side patch/verifier helpers are part of the contract: the CM
+# rows need them so a fresh `repo sync` + apply-cm*-device.sh is complete.
+for needed in ("fix-su-sdk.py", "fix-cm6-ime.py", "fix-cm-init-dev-mount.py",
+               "fix-cm-init-rc.py", "fix-cm6-camera.py", "fix-cm7-camera.py",
+               "scan-cm-source.py", "verify-system-img.py"):
+    check((SCRIPTS / needed).is_file(), f"expected source helper {needed} is missing")
+    check(needed in raw, f"{needed} is missing from port/scripts/PATCHES.md")
+
+# Deleted post-build image patchers/helpers: packaging must never need them
+# again, and no registry row may resurrect them.
+DELETED = [
+    SCRIPTS / n for n in (
+        "fix-su.sh", "fix-installd.sh", "fix-throttle-services.py",
+        "fix-platform-xml-gid.py", "fix-cm6-ime-fullscreen.py",
+        "fix-cm7-ime-fullscreen.py", "patch-framework-res.py",
+        "install-system-hals.sh", "build-cm6-hals.sh",
+        "build-sensors-hal.sh", "build-lights-hal.sh")
+] + [PORT / "userland/camera/build-camera-hal.sh"]
+for gone in DELETED:
+    rel = gone.relative_to(REPO)
+    check(not gone.exists(), f"deleted image helper {rel} is back")
 for name in sorted(expected - set(raw)):
     check(False, f"{name} is missing from port/scripts/PATCHES.md")
 for name in sorted(set(raw) - expected):
@@ -109,8 +135,8 @@ import re
 driver_files = list(SCRIPTS.glob("apply-*.sh")) + [
     SCRIPTS / n for n in (
         "build-loader.sh", "build-kernel.sh", "build-cm6-source.sh",
-        "build-cm7-source.sh", "build-installer.sh", "mksd.sh",
-        "mkinitramfs.sh")]
+        "build-cm7-source.sh", "build-cm9-source.sh", "build-installer.sh",
+        "mksd.sh", "mkinitramfs.sh")]
 for drv in driver_files:
     if not drv.is_file():
         continue

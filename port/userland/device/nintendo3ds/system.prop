@@ -1,19 +1,33 @@
 #
 # system.prop for the Nintendo 3DS (CyanogenMod 7.2)
 #
-# This file is merged into /system/build.prop by the build.  The values match
-# the tested CM7.2 bring-up: 120 dpi on a 320x240 landscape panel,
-# software GLES 1.1 (ro.opengles.version 0x10000), 64 MB Dalvik heaps so the
-# framework fits in RAM.
+# This file is merged into /system/build.prop by the build.  It carries every
+# 3DS build.prop override (formerly applied to the built tree by the pack
+# script, now tracked here so a clean source build produces the same file):
+# 120 dpi on a 320x240 landscape panel, software GLES 1.1
+# (ro.opengles.version 0x10000), 64 MB Dalvik heaps so the framework fits in
+# RAM, and the single /data/dalvik-cache layout (dexopt-data-only).
+#
+# CM7 sends the optimized dex of everything under /system to
+# $ANDROID_CACHE/dalvik-cache unless dalvik.vm.dexopt-data-only=1 (see
+# dalvik/libdex/OptInvocation.c and frameworks/base/cmds/installd/commands.c).
+# The port keeps one /data/dalvik-cache, so the property is set here and in
+# default.prop (ADDITIONAL_DEFAULT_PROPERTIES in device_nintendo3ds.mk).
 #
 
+ro.product.model=Nintendo 3DS
+ro.product.brand=nintendo
+ro.product.name=nintendo3ds
+ro.product.device=nintendo3ds
+ro.product.board=nintendo3ds
+ro.product.manufacturer=nintendo
+ro.product.locale.language=en
+ro.product.locale.region=US
 ro.sf.lcd_density=120
 qemu.sf.lcd_density=120
 ro.opengles.version=65536
 ro.hardware=nintendo3ds
 ro.board.platform=nintendo3ds
-ro.product.device=nintendo3ds
-ro.product.board=nintendo3ds
 ro.telephony.default_network=0
 ro.carrier=wifi-only
 ro.com.google.locationfeatures=0
@@ -22,4 +36,6 @@ ro.kernel.android.checkjni=0
 ro.setupwizard.mode=DISABLED
 dalvik.vm.heapsize=64m
 dalvik.vm.heapgrowthlimit=64m
+dalvik.vm.dexopt-data-only=1
 dalvik.vm.stack-trace-file=/data/anr/traces.txt
+wifi.interface=wlan0

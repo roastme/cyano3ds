@@ -62,10 +62,10 @@ into the root of the SD card.
 | Audio | CSND + TSC2117/AIC3010 codec through CM7's ALSA HAL (mono playback). Microphone capture is unreliable |
 | Storage | `/system` is read-only. Since 0.3.0, `/data` lives on an ext4 partition created by the bundled installer, so apps and settings survive a power cut. The old FAT-only layout (RAM `/data`, restored from a tar snapshot) exists for bring-up only |
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
-| CPU | 804 MHz, **one core** on the New 3DS in the shipped release build (`maxcpus=1` in the release boot args). Multi-core (4 on New 3DS, 2 on Old 3DS) is implemented in this tree — loader SGI-EOI fix, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild flags. CM7 (4 CPUs) and CM6 (2 CPUs) boot to the launcher in 3Beans; the first all-core hardware boot reached Android handover and froze, with rebuilt-kernel retest pending. See [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
+| CPU | 804 MHz, **one core** on the New 3DS in the shipped release build (`maxcpus=1` in the release boot args). Multi-core (4 on New 3DS, 2 on Old 3DS) is implemented in this tree — loader SGI-EOI fix, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild flags — and awaits its build + hardware verification; see [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
 | Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware. WPA2 association and DHCP work; long-term link stability on hardware is unverified |
 | Sleep | closing the lid suspends; Android wakelocks block it (screens off, CPU stays up); opening the lid resumes. Verified in the 3Beans emulator, not yet on physical hardware |
-| Camera | the MT9V113 kernel driver plus a real HAL. A source-built CM7 image bakes the HAL into `system.img`, so a freshly installed card has a working camera; the optional `CYANO3DS/libcameraservice.so` card file is a test override only and is not in the release zip (it is not needed). See [docs/CM7.md](docs/CM7.md#camera) |
+| Camera | the MT9V113 kernel driver plus a real HAL. A source-built CM7 image builds the HAL in-tree as part of the product, so a freshly installed card has a working camera; the optional `CYANO3DS/libcameraservice.so` card file is a test override only and is not in the release zip (it is not needed). See [docs/CM7.md](docs/CM7.md#camera) |
 
 ## What does not work
 
@@ -166,6 +166,23 @@ bash port/scripts/mkinitramfs.sh             # -> out/initramfs.cpio.gz
 # 5. assemble the card staging (needs step 3's system.img and data.img)
 bash port/scripts/mksd.sh --with-android     # -> out/sd/
 ```
+
+Every Android fix is applied to the source tree before `make`
+(`apply-cm*-device.sh` during the `port` stage); packaging and `mksd.sh`
+only pack and verify read-only, and refuse prebuilt/unverified images.
+
+GitHub Actions is the standard frequent build path for CM6/CM7: nightly,
+on pushes to `main`/`patch` (paths `port/**`, `.github/workflows/**`), and
+on manual dispatch (`gh workflow run cm7.yml --ref main` /
+`gh workflow run cm6.yml --ref main`). Each workflow splits into a build
+job (fresh sync → port → fail-fast `scan-cm-source.py` marker check →
+compile; artifact `cm{6,7}-build-<github.sha>-<run_number>`, 7 days) and a
+package job (verify-only packaging + read-only `verify-system-img.py`,
+uploading `android/{system.img,data.img}`, the `cm*-init/` boot stage,
+`verification.log` and `SHA256SUMS` as
+`cm{6,7}-package-<github.sha>-<run_number>`, 14 days). A full card still
+needs the kernel/loader/firmware and initramfs steps above. See
+[docs/BUILD.md](docs/BUILD.md#ci-builds-github-actions).
 
 See [docs/BUILD.md](docs/BUILD.md) for host setup, the CM7 source build and
 the firmware the build needs.

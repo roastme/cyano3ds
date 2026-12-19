@@ -43,7 +43,8 @@ PRODUCT_COPY_FILES += \
     device/nintendo/ctr/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml \
     device/nintendo/ctr/media_profiles.xml:system/etc/media_profiles.xml \
     device/nintendo/ctr/wifi/wpa_supplicant.conf:system/etc/wifi/wpa_supplicant.conf \
-    device/nintendo/ctr/wifi/dhcpcd.conf:system/etc/dhcpcd/dhcpcd.conf
+    device/nintendo/ctr/wifi/dhcpcd.conf:system/etc/dhcpcd/dhcpcd.conf \
+    device/nintendo/ctr/cyano3ds-source-build:system/etc/cyano3ds-source-build
 
 PRODUCT_PROPERTY_OVERRIDES += \
     ro.sf.lcd_density=120 \
@@ -57,7 +58,21 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.setupwizard.mode=DISABLED \
     keyguard.no_require_sim=true \
     dalvik.vm.heapsize=32m \
-    dalvik.vm.stack-trace-file=/data/anr/traces.txt
+    dalvik.vm.stack-trace-file=/data/anr/traces.txt \
+    dalvik.vm.dexopt-data-only=1
+
+# /default.prop is loaded before build.prop, so these early values must be
+# right from the first process.  Exactly the additions the packaging step
+# used to append to the built default.prop (see out/cm6-init/default.prop);
+# product config is parsed before build/core/main.mk's variant default
+# block, and none of these keys collide with the variant defaults.  In
+# particular dalvik.vm.dexopt-data-only=1 keeps the port's single
+# /data/dalvik-cache authoritative instead of the throwaway /cache tmpfs.
+ADDITIONAL_DEFAULT_PROPERTIES += \
+    ro.sf.lcd_density=120 \
+    ro.hardware=ctr \
+    dalvik.vm.heapsize=32m \
+    dalvik.vm.dexopt-data-only=1
 
 PRODUCT_NAME         := ctr
 PRODUCT_DEVICE       := ctr

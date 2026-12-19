@@ -39,9 +39,10 @@ MINIMAL_DIAGNOSTICS="${MINIMAL_DIAGNOSTICS:-0}"
 # Android flavor.  The kernel and the bring-up machinery are shared; only the
 # userspace files (the boot-stage directory, the /data restore tar name and the
 # user-visible log strings) differ.  Default is CM7.2; ANDROID_FLAVOR=cm6 is the
-# CyanogenMod 6 (Froyo) source build for the Old 3DS (out/cm6-init).  The
-# froyo and gingerbread flavors take a prebuilt boot stage from out/froyo-init
-# or out/gingerbread-init.
+# CyanogenMod 6 (Froyo) source build for the Old 3DS (out/cm6-init), and
+# ANDROID_FLAVOR=cm9 is the CyanogenMod 9.1 (Android 4.0.4 / ICS) source build
+# (out/cm9-init, staged by build-cm9-source.sh).  The froyo and gingerbread
+# flavors take a prebuilt boot stage from out/froyo-init or out/gingerbread-init.
 # ---------------------------------------------------------------------------
 ANDROID_FLAVOR="${ANDROID_FLAVOR:-cm7}"
 case "$ANDROID_FLAVOR" in
@@ -49,6 +50,11 @@ case "$ANDROID_FLAVOR" in
 		ANDROID_NAME="Android 2.3.7 (CyanogenMod 7.2)"
 		ADIR="cm7-init"
 		DATATAR="data-cm7.tar"
+		;;
+	cm9)
+		ANDROID_NAME="Android 4.0.4 (CyanogenMod 9.1)"
+		ADIR="cm9-init"
+		DATATAR="data-cm9.tar"
 		;;
 	gingerbread)
 		ANDROID_NAME="Android 2.3.3 (Gingerbread)"
@@ -97,8 +103,9 @@ say "media profiles (camera app: CamcorderProfile)"
 # image: /system is only a bind mount, so /etc/media_profiles.xml must exist in
 # the rootfs or the guest logs "could not find media config xml file" at boot
 # and the Camera app's video mode dies in readVideoPreferences().  The copy in
-# system.img (/etc/media_profiles.xml, installed by install-system-hals.sh) is
-# kept for a chrooted/system-as-root build and is otherwise never read.
+# system.img (/etc/media_profiles.xml, installed by the device product's
+# PRODUCT_COPY_FILES) is kept for a chrooted/system-as-root build and is
+# otherwise never read.
 install -m 644 "$PORT/userland/device/nintendo3ds/media_profiles.xml" \
 	"$ROOT/etc/media_profiles.xml"
 
@@ -398,6 +405,11 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	# port/userland/storage/fakevold.c)
 	sed -i 's|^service vold /system/bin/vold|service vold /bin/fakevold|' "$ROOT/init.rc"
 	grep -q "^service vold /bin/fakevold" "$ROOT/init.rc" && echo "    init.rc: vold -> /bin/fakevold"
+	# TODO(cm9): ICS MountService also sends `cryptfs cryptocomplete`; the 2.3
+	# fakevold answers plain 200 there, which a CRYPT_KEEPER caller parses as
+	# ENCRYPTION_STATE_ERROR_UNKNOWN.  That does not block boot, so keep the
+	# CM7 protocol; check android-log.txt for that message before adding a new
+	# reply.
 	grep -q "^service media /bin/logwrap " "$ROOT/init.rc" && echo "    init.rc: media wrapped in logwrap"
 	# Media scanner: Android indexes the card only when MountService
 	# broadcasts ACTION_MEDIA_MOUNTED, and that broadcast comes from vold's
@@ -421,6 +433,14 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 		cat "$PORT/initramfs/init.rc/media_mounted" >> "$ROOT/init.rc"
 		echo "    init.rc: media_mounted after boot completes"
 	fi
+	# ---------------------------------------------------------------------
+	# N3DS_CM7_DHCP_PROPERTY_PUBLISHER is intentionally kept for cm9: ICS
+	# 4.0.4's DhcpStateMachine still calls NetworkUtils.runDhcp() ->
+	# libnetutils dhcp_do_request(), which waits for dhcp.<iface>.result and
+	# the same lease properties; netd does not replace that contract.  The
+	# staged cm9 init.rc emits the exact dhcpcd_wlan0 service line this
+	# wrapper rewrites (class late_start).
+	# ---------------------------------------------------------------------
 	#
 	# CM7 does not run dhcpcd the way it is documented to be run.  The
 	# framework does not fork it: WifiStateTracker calls
@@ -497,6 +517,10 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	if grep -q "^service dhcpcd /bin/dhcpcd_wlan0.sh" "$ROOT/init.rc"; then
 		echo "    init.rc: dhcpcd -> /bin/dhcpcd_wlan0.sh (property publisher)"
 	fi
+	# TODO(cm9): no memguard for ICS (CM6's userspace oom_adj FIFO / LMK is a
+	# 2.3-era path; ICS relies on the kernel lowmemorykiller driver).  Watch
+	# CYANO3DS/android-log.txt for repeated system_server/launcher OOM kills on
+	# 217 MB before porting it; the CM7/CM6 behaviour is left unchanged.
 	if [ "$ANDROID_FLAVOR" = cm6 ]; then
 		install -m 755 "$PORT/initramfs/bin/memguard" "$ROOT/bin/memguard"
 		# No modem: the radio interface layer daemon is declared but never
@@ -536,8 +560,15 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	# duplicate line does NOT take effect, so replace the line outright.  A
 	# large heap keeps zygote from GC-ing - and therefore allocating the
 	# mark stack - during its framework bootstrap.
-	sed -i 's/^dalvik\.vm\.heapsize=.*/dalvik.vm.heapsize=64m/' "$ROOT/default.prop"
-	sed -i 's/^dalvik\.vm\.heapgrowthlimit=.*/dalvik.vm.heapgrowthlimit=64m/' "$ROOT/default.prop"
+	# cm9 is the exception: build-cm9-source.sh stages the ICS-safe 48m/32m
+	# values (init.rc/default.prop and build.prop agree); overwriting them with
+	# the CM7 64m heaps would waste RAM on a 217 MB device.
+	if [ "$ANDROID_FLAVOR" = cm9 ]; then
+		echo "    default.prop: kept the cm9-staged dalvik.vm.heapsize/heapgrowthlimit (48m/32m)"
+	else
+		sed -i 's/^dalvik\.vm\.heapsize=.*/dalvik.vm.heapsize=64m/' "$ROOT/default.prop"
+		sed -i 's/^dalvik\.vm\.heapgrowthlimit=.*/dalvik.vm.heapgrowthlimit=64m/' "$ROOT/default.prop"
+	fi
 	grep -n 'heapsize\|heapgrowth\|heapstart' "$ROOT/default.prop" | sed 's/^/    default.prop: /'
 	grep -n 'ro.secure\|ro.debuggable\|allow.mock\|adb.enable' "$ROOT/default.prop" | sed 's/^/    default.prop: /'
 	# No boot animation: bootanimation software-renders the logo shine on the
@@ -571,7 +602,16 @@ sed -i \
 	-e "s/@@ANDROID_NAME@@/$ANDROID_NAME/g" \
 	-e "s/@@DATATAR@@/$DATATAR/g" \
 	"$ROOT/init"
-if [ "$ANDROID_FLAVOR" != "froyo" ] && [ "$ANDROID_FLAVOR" != "cm6" ]; then
+if [ "$ANDROID_FLAVOR" = "cm9" ]; then
+	# ICS 4.0.4's init.rc exports a different boot classpath from 2.3's:
+	# core, core-junit, bouncycastle, ext, framework, android.policy,
+	# services, apache-xml and filterfw (system/core/rootdir/init.rc:25).
+	# The generated /init hardcodes the Froyo BCP for the root pre-dexopt and
+	# the PortHelper/svc helper VMs; app_process refuses to start a VM whose
+	# BCP does not match the framework jars, so rewrite all three sites.
+	sed -i 's|/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar|/system/framework/core.jar:/system/framework/core-junit.jar:/system/framework/bouncycastle.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar:/system/framework/apache-xml.jar:/system/framework/filterfw.jar|g' "$ROOT/init"
+	echo "    /init: ICS boot classpath (9 jars) for dexopt + helper VMs"
+elif [ "$ANDROID_FLAVOR" != "froyo" ] && [ "$ANDROID_FLAVOR" != "cm6" ]; then
 	# Gingerbread's boot classpath also carries bouncycastle.jar and
 	# core-junit.jar.  The generated /init hardcodes the Froyo boot classpath
 	# pre-dexopt and for the `svc`/app_process helpers; app_process refuses to

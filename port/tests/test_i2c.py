@@ -64,9 +64,13 @@ check("/dev/i2c-*" in init and "i2c-boot.txt" in init,
       "init.sh.in does not dump the i2c buses at boot")
 
 # Packing a system tree without the HAL must fail loudly, not silently
-# produce an image with no sensors.
+# produce an image with no sensors: the check may live in the pack script
+# and/or in the read-only verify-system-img.py gate it runs.
 bcm = norm(read(SCRIPTS / "build-cm7-source.sh"))
-check("lib/hw/sensors.nintendo3ds.so" in bcm,
-      "build-cm7-source.sh does not check for the sensors HAL")
+verify = norm(read(SCRIPTS / "verify-system-img.py")) \
+    if (SCRIPTS / "verify-system-img.py").is_file() else ""
+check("lib/hw/sensors.nintendo3ds.so" in bcm
+      or "lib/hw/sensors.nintendo3ds.so" in verify,
+      "neither build-cm7-source.sh nor verify-system-img.py checks for the sensors HAL")
 
 done()

@@ -16,7 +16,7 @@ say() { printf '\n==> %s\n' "$*"; }
 	echo "no CyanogenMod tree at $CM6_DIR" >&2
 	exit 1; }
 
-say "1/9  device/nintendo/ctr"
+say "1/12  device/nintendo/ctr"
 mkdir -p "$CM6_DIR/device/nintendo/ctr"
 cp -a "$REPO/port/userland/device-cm6/ctr/." "$CM6_DIR/device/nintendo/ctr/"
 # One lights.c source for both products: CM6's module points at this copy.
@@ -26,7 +26,7 @@ cp "$REPO/port/userland/device/nintendo3ds/media_profiles.xml" \
    "$CM6_DIR/device/nintendo/ctr/media_profiles.xml"
 ls "$CM6_DIR/device/nintendo/ctr/" | sed 's/^/    /'
 
-say "2/9  vendor/cyanogen/products/cyanogen_ctr.mk"
+say "2/12  vendor/cyanogen/products/cyanogen_ctr.mk"
 P="$CM6_DIR/vendor/cyanogen/products"
 cp "$REPO/port/vendor/cm6/products/cyanogen_ctr.mk" "$P/"
 # The manifest drops every other CM6 device tree (device/htc/..., samsung, ...),
@@ -50,7 +50,7 @@ else:
     print("    common.mk: already patched (or nothing to do)")
 PY
 
-say "3/9  register the lunch combo"
+say "3/12  register the lunch combo"
 VS="$CM6_DIR/vendor/cyanogen/vendorsetup.sh"
 if [ -f "$VS" ] && ! grep -q "cyanogen_ctr" "$VS"; then
 	sed -i '1i add_lunch_combo cyanogen_ctr-eng' "$VS"
@@ -59,7 +59,7 @@ else
 	echo "    already registered"
 fi
 
-say "4/9  toolchain name"
+say "4/12  toolchain name"
 # froyo-stable's manifest tracks platform/prebuilt at master, which today only
 # ships arm-eabi-4.4.3; Froyo's combo/TARGET_linux-arm.mk wants arm-eabi-4.4.0.
 # 4.4.3 is a drop-in point release.
@@ -71,7 +71,7 @@ else
 	echo "    ok"
 fi
 
-say "5/9  modules that need projects the manifest drops"
+say "5/12  modules that need projects the manifest drops"
 # Host-side modules that need jars (ddmlib, kxml2, layoutlib_api, ninepatch)
 # from the dropped sdk project: framework host tests, Eclipse layoutlib,
 # development/tools/hosttestlib.  And external/openvpn, which needs the
@@ -83,7 +83,7 @@ for m in frameworks/base/core/tests/hosttests frameworks/base/tools/layoutlib/br
 	fi
 done
 
-say "6/9  kernel notice file"
+say "6/12  kernel notice file"
 # The notice-file rules want the prebuilt kernel's licence even on a
 # TARGET_NO_KERNEL board.  The kernel here is linux-3ds (GPL-2.0).
 K="$CM6_DIR/prebuilt/android-arm/kernel"
@@ -97,14 +97,14 @@ if [ ! -f "$K/LINUX_KERNEL_COPYING" ]; then
 	echo "    created LINUX_KERNEL_COPYING"
 fi
 
-say "7/9  dx heap"
+say "7/12  dx heap"
 # The build's dx call asks for -Xmx1536M.  A 32-bit JVM (the i386 chroot) cannot
 # reserve that much contiguous address space next to proot's mappings
 # ("Could not reserve enough space for object heap").
 sed -i 's/-JXms16M -JXmx1536M/-JXms16M -JXmx768M/' "$CM6_DIR/build/core/definitions.mk"
 grep -n 'JXmx' "$CM6_DIR/build/core/definitions.mk" | sed 's/^/    /'
 
-say "8/9  sound, Wi-Fi and low-memory tuning for the 3DS hardware"
+say "8/12  sound, Wi-Fi and low-memory tuning for the 3DS hardware"
 # Froyo has no ALSA HAL and its Wi-Fi HAL insmods a module; the 3DS kernel has
 # both drivers built in.  Each script is idempotent.
 python3 "$REPO/port/scripts/fix-cm6-audio.py"    "$CM6_DIR"
@@ -117,14 +117,36 @@ python3 "$REPO/port/scripts/fix-cm6-lowmem.py"   "$CM6_DIR"
 # ARMv6K SMP: hardware TLS in Thumb-1 (kuser helper) + mpcore CPU target
 python3 "$REPO/port/scripts/fix-smp-armv6k.py"   "$CM6_DIR"
 
-say "9/10 installd: dexopt child keeps root (ext4 /data pre-dexopt skip)"
+say "9/12 installd: dexopt child keeps root (ext4 /data pre-dexopt skip)"
 # A non-root dexopt SIGSEGVs on this port.  With a persistent ext4 /data the
 # boot init may skip its root pre-dexopt, but only once installd's own dexopt
 # works; the device tree also ships the marker the init looks for.
 python3 "$REPO/port/scripts/fix-cm6-installd-dexopt-root.py" "$CM6_DIR"
 
-say "10/10 packages.xml timestamp compatibility"
+say "10/12 packages.xml timestamp compatibility"
 # A CM7 -> CM6 card keeps /data, and CM7's packages.xml lacks Froyo's ts=
 # attribute: PackageManagerService.writeLP() then NPEs on a null string and
 # system_server never starts.
 python3 "$REPO/port/scripts/fix-cm6-packages-timestamp.py" "$CM6_DIR"
+
+say "11/12 su sdk, IME, init /dev mount, init.rc and camera HAL (source patches)"
+# All source-only, applied before `make`: no post-build binary, jar or
+# image patching anywhere in this port's build/packaging path.
+# su: force a modern SDK level in activity.cpp so the Superuser intent
+# parcel is never built Cupcake-style from a non-zygote process.
+python3 "$REPO/port/scripts/fix-su-sdk.py" "$CM6_DIR"
+# IME: always use the inline keyboard (the bottom screen is always
+# landscape, so the fullscreen extract editor would eat keystrokes).
+python3 "$REPO/port/scripts/fix-cm6-ime.py" "$CM6_DIR"
+# init: do not mount tmpfs over the initramfs-owned /dev.
+python3 "$REPO/port/scripts/fix-cm-init-dev-mount.py" "$CM6_DIR"
+# init.rc: 3DS deltas in the source rootdir/init.rc, so the built
+# ramdisk is already correct and packaging copies it unchanged.
+python3 "$REPO/port/scripts/fix-cm-init-rc.py" "$CM6_DIR" cm6
+# camera: build CameraHardwareN3ds into libcameraservice in-tree
+# (RGB565 preview patch on stock Froyo CameraService.cpp).
+python3 "$REPO/port/scripts/fix-cm6-camera.py" "$CM6_DIR"
+
+say "12/12 verify [3ds] source markers"
+# Fail here, before any compile, if a patcher did not apply.
+python3 "$REPO/port/scripts/scan-cm-source.py" "$CM6_DIR" cm6

@@ -1,0 +1,39 @@
+#
+# system.prop for the Nintendo 3DS (CyanogenMod 9.1 / Android 4.0.4 / ICS,
+# API 15).  Forked from the CM7 values; only the Dalvik heaps shrink to fit
+# ICS's larger framework into the port's ~217 MB usable RAM.
+#
+# This file is merged into /system/build.prop by the build.  It carries every
+# 3DS build.prop override (formerly applied to the built tree by the pack
+# script, now tracked here so a clean source build produces the same file):
+# 120 dpi on a 320x240 landscape panel, software GLES 1.1
+# (ro.opengles.version 0x10000), no RIL and no GPU, and the single
+# /data/dalvik-cache layout: ICS installd reads
+# dalvik.vm.dexopt-data-only (frameworks/base/cmds/installd/commands.c), so
+# the property is set here and in default.prop.
+#
+
+ro.product.model=Nintendo 3DS
+ro.product.brand=nintendo
+ro.product.name=nintendo3ds
+ro.product.device=nintendo3ds
+ro.product.board=nintendo3ds
+ro.product.manufacturer=nintendo
+ro.product.locale.language=en
+ro.product.locale.region=US
+ro.sf.lcd_density=120
+qemu.sf.lcd_density=120
+ro.opengles.version=65536
+ro.hardware=nintendo3ds
+ro.board.platform=nintendo3ds
+ro.telephony.default_network=0
+ro.carrier=wifi-only
+ro.com.google.locationfeatures=0
+ro.com.google.networklocation=0
+ro.kernel.android.checkjni=0
+ro.setupwizard.mode=DISABLED
+dalvik.vm.heapsize=48m
+dalvik.vm.heapgrowthlimit=32m
+dalvik.vm.dexopt-data-only=1
+dalvik.vm.stack-trace-file=/data/anr/traces.txt
+wifi.interface=wlan0

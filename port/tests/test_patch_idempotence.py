@@ -7,6 +7,7 @@ node.  Each fixture here is the minimal pre-patch tree the script expects; the
 second run must succeed and leave the touched files byte-identical.
 """
 import hashlib
+import tarfile
 import tempfile
 from t3ds import *
 
@@ -29,6 +30,34 @@ def run_twice(script, root):
     if len(out) == 2:
         check(out[0] == out[1], f"{script} changed files on its second run")
     return out[-1]
+
+
+def run_twice_args(script, root, *args):
+    out = []
+    for attempt in (1, 2):
+        r = run(["python3", str(SCRIPTS / script), str(root), *args],
+                timeout=30)
+        check(r.returncode == 0,
+              f"{script} {' '.join(args)} failed on run {attempt}: "
+              f"{r.stderr.strip() or r.stdout.strip()}")
+        out.append(digest(root))
+    if len(out) == 2:
+        check(out[0] == out[1],
+              f"{script} {' '.join(args)} changed files on its second run")
+    return out[-1]
+
+
+def run_refused(script, root, *args):
+    r = run(["python3", str(SCRIPTS / script), str(root), *args], timeout=30)
+    check(r.returncode != 0,
+          f"{script} {' '.join(args)} unexpectedly accepted unknown source")
+    return r
+
+
+def run_expect_failure(argv):
+    r = run(argv, timeout=30)
+    check(r.returncode != 0, f"expected failure but succeeded: {argv}")
+    return r
 
 
 def write(root, rel, text):
@@ -182,5 +211,511 @@ with tempfile.TemporaryDirectory() as td:
     check(s.count("PXI_WAIT_TIMEOUT") >= 2, "fix-arm9-pxi-timeout.py did not bound both waits")
     check("while(pxi_is_tx_full());" not in s and "while(pxi_is_rx_empty());" not in s,
           "fix-arm9-pxi-timeout.py left an unbounded wait")
+
+# --- fix-su-sdk.py (stock, manual CM6 variant, unknown source) --------------
+SU_STOCK = (
+    "int send_intent(struct su_initiator *from, struct su_request *to,\n"
+    "                const char *socket_path, int type)\n"
+    "{\n"
+    "    char sdk_version_prop[PROPERTY_VALUE_MAX] = \"0\";\n"
+    "    property_get(\"ro.build.version.sdk\", sdk_version_prop, \"0\");\n"
+    "\n"
+    "    int sdk_version = atoi(sdk_version_prop); \n"
+    "\n"
+    "    sp<IServiceManager> sm = defaultServiceManager();\n"
+    "}\n")
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    act = write(root, "system/extras/su/activity.cpp", SU_STOCK)
+    run_twice("fix-su-sdk.py", root)
+    s = read(act)
+    check(s.count("[3ds] force modern sdk") == 1,
+          "fix-su-sdk.py duplicated its marker")
+    check(s.count("if (sdk_version < 7) sdk_version = 10;") == 1,
+          "fix-su-sdk.py did not insert the sdk clamp exactly once")
+
+SU_MANUAL = SU_STOCK.replace(
+    "    int sdk_version = atoi(sdk_version_prop); \n",
+    "    int sdk_version = atoi(sdk_version_prop); \n"
+    "\n"
+    "    /* Cyano3DS: manual edit, force a modern value */\n"
+    "    if (sdk_version < 7) sdk_version = 10;\n")
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    act = write(root, "system/extras/su/activity.cpp", SU_MANUAL)
+    run_twice("fix-su-sdk.py", root)
+    check(read(act) == SU_MANUAL,
+          "fix-su-sdk.py rewrote the manual CM6 su edit")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    bad = SU_STOCK.replace("atoi(sdk_version_prop)", "atoi(other_prop)")
+    act = write(root, "system/extras/su/activity.cpp", bad)
+    run_refused("fix-su-sdk.py", root)
+    check(read(act) == bad, "fix-su-sdk.py modified unknown su source")
+
+# --- fix-cm6-ime.py -----------------------------------------------------------
+IME_STOCK = (
+    "    public boolean onEvaluateFullscreenMode() {\n"
+    "        if (mInputEditorInfo != null\n"
+    "                && (mInputEditorInfo.imeOptions & EditorInfo.IME_FLAG_NO_FULLSCREEN) != 0) {\n"
+    "            return false;\n"
+    "        }\n"
+    "        return true;\n"
+    "    }\n")
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    ims = write(root, "frameworks/base/core/java/android/inputmethodservice/"
+                      "InputMethodService.java", IME_STOCK)
+    run_twice("fix-cm6-ime.py", root)
+    s = read(ims)
+    check(s.count("// [3ds] always inline") == 1,
+          "fix-cm6-ime.py duplicated its marker")
+    check("        return false;\n    }\n" in s,
+          "fix-cm6-ime.py did not make the landscape path return false")
+    check("        return true;\n" not in s,
+          "fix-cm6-ime.py left the landscape return true in place")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    bad = IME_STOCK.replace("        return true;\n", "        return 1;\n")
+    ims = write(root, "frameworks/base/core/java/android/inputmethodservice/"
+                      "InputMethodService.java", bad)
+    run_refused("fix-cm6-ime.py", root)
+    check(read(ims) == bad, "fix-cm6-ime.py modified unknown IME source")
+
+# --- fix-cm-init-dev-mount.py -------------------------------------------------
+INIT_C_STOCK = (
+    "    mkdir(\"/dev\", 0755);\n"
+    "    mount(\"tmpfs\", \"/dev\", \"tmpfs\", 0, \"mode=0755\");\n"
+    "    mkdir(\"/dev/pts\", 0755);\n")
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    init_c = write(root, "system/core/init/init.c", INIT_C_STOCK)
+    run_twice("fix-cm-init-dev-mount.py", root)
+    s = read(init_c)
+    check(s.count("[3ds] initramfs already owns /dev") == 1,
+          "fix-cm-init-dev-mount.py duplicated its marker")
+    check('mount("tmpfs", "/dev", "tmpfs", 0, "mode=0755"); */' in s,
+          "fix-cm-init-dev-mount.py did not comment out the /dev mount")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    bad = INIT_C_STOCK.replace('"mode=0755"', '"mode=0777"')
+    init_c = write(root, "system/core/init/init.c", bad)
+    run_refused("fix-cm-init-dev-mount.py", root)
+    check(read(init_c) == bad,
+          "fix-cm-init-dev-mount.py modified unknown init.c")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    init_c = write(root, "system/core/init/init.c",
+                   "int main(void) { return 0; }\n")
+    before = read(init_c)
+    run_refused("fix-cm-init-dev-mount.py", root)
+    check(read(init_c) == before,
+          "fix-cm-init-dev-mount.py wrote to unknown source on refusal")
+
+# --- fix-cm-init-rc.py (cm6 / cm7 / cm9) --------------------------------------
+CM6_INITRC = (
+    "on init\n"
+    "    export ANDROID_CACHE /cache\n"
+    "\n"
+    "    mkdir /sd-ext 0771 system system\n"
+    "\n"
+    "    mount rootfs rootfs / ro remount\n"
+    "    copy /proc/apanic_console /data/dontpanic/apanic_console\n"
+    "    copy /proc/apanic_threads /data/dontpanic/apanic_threads\n"
+    "    mount yaffs2 mtd@system /system\n"
+    "    mount yaffs2 mtd@userdata /data nosuid nodev\n"
+    "\n"
+    "service servicemanager /system/bin/servicemanager\n"
+    "    user system\n"
+    "    critical\n"
+    "    onrestart restart zygote\n")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    rc = write(root, "system/core/rootdir/init.rc", CM6_INITRC)
+    run_twice_args("fix-cm-init-rc.py", root, "cm6")
+    s = read(rc)
+    check(s.count("Android-3DS port additions (Froyo)") == 1,
+          "fix-cm-init-rc.py cm6 duplicated its additions")
+    check(s.count("# Android-3DS port additions (Froyo)") == 1
+          and "service wpa_supplicant /system/bin/wpa_supplicant -Dwext" in s,
+          "fix-cm-init-rc.py cm6 did not append the 3DS section")
+    check(s.count("export ANDROID_CACHE /data") == 1
+          and "export ANDROID_CACHE /cache" not in s,
+          "fix-cm-init-rc.py cm6 did not move ANDROID_CACHE to /data")
+    check(s.count("# [3ds]     mount rootfs rootfs / ro remount") == 1,
+          "fix-cm-init-rc.py cm6 did not comment the rootfs remount")
+    check(s.count("# [3ds]     mount yaffs2 mtd@system /system") == 1,
+          "fix-cm-init-rc.py cm6 did not comment the yaffs2 mounts")
+    check(s.count("# [3ds]     copy /proc/apanic_console") == 1
+          and s.count("# [3ds]     copy /proc/apanic_threads") == 1,
+          "fix-cm-init-rc.py cm6 did not comment the apanic copies")
+    check(s.count("# [3ds]     user system") == 1
+          and s.count("# [3ds]     critical") == 1,
+          "fix-cm-init-rc.py cm6 did not fix servicemanager")
+    check(s.count("service wpa_supplicant ") == 1
+          and s.count("service dhcpcd ") == 1,
+          "fix-cm-init-rc.py cm6 did not add the Wi-Fi services once")
+
+CM7_INITRC = (
+    "on early-init\n"
+    "    start ueventd\n"
+    "\n"
+    "on init\n"
+    "    export ANDROID_CACHE /cache\n"
+    "    mount yaffs2 mtd@system /system\n"
+    "    mount ext4 /dev/block/mmcblk0p2 /system ro\n"
+    "    mount rootfs rootfs / ro remount\n"
+    "    write /proc/sys/kernel/hung_task_timeout_secs 0\n"
+    "    write /sys/module/lowmemorykiller/parameters/adj 0,1,2,4,7,15\n"
+    "    copy /proc/apanic_console /data/dontpanic/apanic_console\n"
+    "\n"
+    "service ueventd /sbin/ueventd\n"
+    "    critical\n"
+    "\n"
+    "service servicemanager /system/bin/servicemanager\n"
+    "    user system\n"
+    "    critical\n"
+    "\n"
+    "service media /system/bin/mediaserver\n"
+    "    user media\n"
+    "\n"
+    "service dbus /system/bin/dbus-daemon --system --nofork\n"
+    "    user bluetooth\n"
+    "\n"
+    "on boot\n"
+    "    start dbus\n"
+    "    write /proc/sys/kernel/panic_on_oops 1\n")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    rc = write(root, "system/core/rootdir/init.rc", CM7_INITRC)
+    run_twice_args("fix-cm-init-rc.py", root, "cm7")
+    s = read(rc)
+    check(s.count("Android-3DS port additions (CyanogenMod 7.2, source build)") == 1,
+          "fix-cm-init-rc.py cm7 duplicated its additions")
+    check(s.count("export ANDROID_CACHE /data") == 1
+          and "export ANDROID_CACHE /cache" not in s,
+          "fix-cm-init-rc.py cm7 did not move ANDROID_CACHE to /data")
+    check("# [3ds] dropped empty action: on early-init" in s,
+          "fix-cm-init-rc.py cm7 did not drop the emptied on early-init")
+    check("# [3ds] service ueventd /sbin/ueventd" in s
+          and "# [3ds] service dbus " in s,
+          "fix-cm-init-rc.py cm7 did not drop ueventd/dbus services")
+    check(s.count("# [3ds]     user media") == 1
+          and s.count("# [3ds]     user system") == 1,
+          "fix-cm-init-rc.py cm7 did not fix servicemanager/media users")
+    check(s.count("# [3ds]     mount yaffs2 mtd@system /system") == 1
+          and s.count("# [3ds]     mount ext4 /dev/block/mmcblk0p2 /system ro") == 1
+          and s.count("# [3ds]     mount rootfs rootfs / ro remount") == 1,
+          "fix-cm-init-rc.py cm7 did not comment the stock mounts")
+    check(s.count("# [3ds]     write /proc/sys/kernel/hung_task_timeout_secs 0") == 1
+          and s.count("# [3ds]     copy /proc/apanic_console") == 1
+          and s.count("# [3ds]     write /sys/module/lowmemorykiller/parameters/adj 0,1,2,4,7,15") == 1,
+          "fix-cm-init-rc.py cm7 did not comment apanic/hung_task/LMK writes")
+    check(s.count("# [3ds]     start dbus") == 1,
+          "fix-cm-init-rc.py cm7 did not comment the dbus start")
+    check(s.count("service media_mounted ") == 1,
+          "fix-cm-init-rc.py cm7 did not add media_mounted exactly once")
+
+CM9_INITRC = (
+    "on init\n"
+    "    mount yaffs2 mtd@system /system\n"
+    "    write /proc/apanic_console 1\n"
+    "    write /sys/module/lowmemorykiller/parameters/adj 0,1,2\n"
+    "\n"
+    "service servicemanager /system/bin/servicemanager\n"
+    "    user system\n"
+    "    critical\n"
+    "\n"
+    "service ril-daemon /system/bin/rild\n"
+    "    class main\n"
+    "    user radio\n")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    rc = write(root, "system/core/rootdir/init.rc", CM9_INITRC)
+    run_twice_args("fix-cm-init-rc.py", root, "cm9")
+    s = read(rc)
+    check(s.count("Android-3DS port additions (CyanogenMod 9.1 / ICS, source build)") == 1,
+          "fix-cm-init-rc.py cm9 duplicated its additions")
+    check("# [3ds] service ril-daemon /system/bin/rild" in s,
+          "fix-cm-init-rc.py cm9 did not drop ril-daemon")
+    check(s.count("service wpa_supplicant ") == 1
+          and s.count("service dhcpcd_wlan0 ") == 1,
+          "fix-cm-init-rc.py cm9 did not add the ICS Wi-Fi services once")
+    check("service wpa_supplicant /system/bin/wpa_supplicant -Dwext "
+          "-iwlan0" in s and "    class late_start" in s,
+          "fix-cm-init-rc.py cm9 Wi-Fi services lack -iwlan0/class late_start")
+    # The fixture's on init block holds only mounts/writes that get
+    # commented out, so the emptied action is dropped with them.
+    check(s.count("# [3ds] dropped empty action: on init") == 1
+          and "\n    mount yaffs2 mtd@system /system" not in s
+          and "\n    write /proc/apanic_console 1" not in s
+          and "\n    write /sys/module/lowmemorykiller/parameters/adj 0,1,2" not in s,
+          "fix-cm-init-rc.py cm9 did not comment/drop the stock mounts/writes")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    rc = write(root, "system/core/rootdir/init.rc", "hello world\n")
+    before = read(rc)
+    run_refused("fix-cm-init-rc.py", root, "cm7")
+    check(read(rc) == before,
+          "fix-cm-init-rc.py wrote to unknown source on refusal")
+    run_refused("fix-cm-init-rc.py", root, "cm9")
+    run_expect_failure(["python3", str(SCRIPTS / "fix-cm-init-rc.py"),
+                        str(root), "cm5"])
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    bad = CM6_INITRC.replace("export ANDROID_CACHE /cache",
+                             "export ANDROID_CACHE /other")
+    rc = write(root, "system/core/rootdir/init.rc", bad)
+    run_refused("fix-cm-init-rc.py", root, "cm6")
+    check(read(rc) == bad, "fix-cm-init-rc.py modified unknown init.rc")
+
+# --- fix-cm6-camera.py ---------------------------------------------------------
+CM6_CAM_MK = (
+    "LOCAL_PATH:= $(call my-dir)\n"
+    "\n"
+    "ifeq ($(USE_CAMERA_STUB),)\n"
+    "USE_CAMERA_STUB:=false\n"
+    "endif\n"
+    "\n"
+    "ifeq ($(USE_CAMERA_STUB),true)\n"
+    "include $(CLEAR_VARS)\n"
+    "LOCAL_SRC_FILES:= stub.cpp\n"
+    "LOCAL_MODULE:= libcamerastub\n"
+    "include $(BUILD_STATIC_LIBRARY)\n"
+    "endif\n"
+    "\n"
+    "include $(CLEAR_VARS)\n"
+    "\n"
+    "LOCAL_SRC_FILES:=               \\\n"
+    "    CameraService.cpp\n"
+    "\n"
+    "LOCAL_SHARED_LIBRARIES:= \\\n"
+    "    libui \\\n"
+    "    libutils \\\n"
+    "    libbinder \\\n"
+    "    libcutils \\\n"
+    "    libmedia\n"
+    "\n"
+    "LOCAL_MODULE:= libcameraservice\n"
+    "\n"
+    "LOCAL_CFLAGS += -DLOG_TAG=\\\"CameraService\\\"\n"
+    "\n"
+    "ifeq ($(USE_CAMERA_STUB), true)\n"
+    "LOCAL_STATIC_LIBRARIES += libcamerastub\n"
+    "LOCAL_CFLAGS += -include CameraHardwareStub.h\n"
+    "else\n"
+    "LOCAL_SHARED_LIBRARIES += libcamera \n"
+    "endif\n"
+    "\n"
+    "include $(BUILD_SHARED_LIBRARY)\n")
+
+CM6_CAM_SVC = (
+    "status_t CameraService::Client::registerPreviewBuffers() {\n"
+    "    // don't use a hardcoded format here\n"
+    "    ISurface::BufferHeap buffers(w, h, w, h,\n"
+    + " " * 33 + "HAL_PIXEL_FORMAT_YCrCb_420_SP,\n"
+    "                                 mOrientation,\n"
+    "                                 0,\n"
+    "                                 mHardware->getPreviewHeap());\n"
+    "    return 0;\n"
+    "}\n")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    camdir = "frameworks/base/camera/libcameraservice"
+    svc = write(root, camdir + "/CameraService.cpp", CM6_CAM_SVC)
+    hdr = write(root, camdir + "/CameraService.h", "// stock Froyo header\n")
+    mk = write(root, camdir + "/Android.mk", CM6_CAM_MK)
+    write(root, "bionic/libstdc++/include/new",
+          "#ifndef __NEW__\n#define __NEW__\n"
+          "void* operator new(std::size_t);\n#endif // __NEW__\n")
+    run_twice("fix-cm6-camera.py", root)
+    s = read(svc)
+    check(s.count("N3DS_CAMERA_RGB565") == 1
+          and "n3dsFormat" in s and "HAL_PIXEL_FORMAT_RGB_565" in s,
+          "fix-cm6-camera.py did not apply the RGB565 preview patch")
+    hw = root / camdir / "CameraHardwareN3ds.cpp"
+    check(hw.is_file() and "/dev/ctr_cam" in read(hw)
+          and "N3DS_CAMERA_HAL" in read(hw),
+          "fix-cm6-camera.py did not copy CameraHardwareN3ds.cpp in")
+    check(read(hdr) == "// stock Froyo header\n",
+          "fix-cm6-camera.py overwrote the Froyo CameraService.h")
+    m = read(mk)
+    check("[3ds] N3DS camera HAL" in m
+          and m.count("    CameraHardwareN3ds.cpp\n") == 1,
+          "fix-cm6-camera.py did not build CameraHardwareN3ds.cpp in-tree")
+    check("LOCAL_STATIC_LIBRARIES += libcamerastub" not in m
+          and "-include CameraHardwareStub.h" not in m,
+          "fix-cm6-camera.py left the stub camera linked")
+    check("-DN3DS_FROYO" in m and "libjpeg" in m,
+          "fix-cm6-camera.py missed the Froyo flags/libjpeg")
+    shim = root / camdir / "n3ds-froyo-shim" / "new"
+    check(shim.is_file() and 'extern "C++"' in read(shim)
+          and "[3ds] Froyo <new> shim" in read(shim),
+          "fix-cm6-camera.py did not write the Froyo <new> shim")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    camdir = "frameworks/base/camera/libcameraservice"
+    write(root, camdir + "/CameraService.cpp", CM6_CAM_SVC)
+    write(root, camdir + "/CameraService.h", "// stock Froyo header\n")
+    mk = write(root, camdir + "/Android.mk", "garbage\n")
+    run_refused("fix-cm6-camera.py", root)
+    check(read(mk) == "garbage\n"
+          and not (root / camdir / "CameraHardwareN3ds.cpp").exists(),
+          "fix-cm6-camera.py wrote anything despite unknown Android.mk")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    camdir = "frameworks/base/camera/libcameraservice"
+    bad_svc = CM6_CAM_SVC.replace("HAL_PIXEL_FORMAT_YCrCb_420_SP",
+                                  "HAL_PIXEL_FORMAT_YCbCr_420_SP")
+    write(root, camdir + "/CameraService.cpp", bad_svc)
+    write(root, camdir + "/CameraService.h", "// stock Froyo header\n")
+    mk = write(root, camdir + "/Android.mk", CM6_CAM_MK)
+    run_refused("fix-cm6-camera.py", root)
+    check(read(mk) == CM6_CAM_MK
+          and not (root / camdir / "CameraHardwareN3ds.cpp").exists(),
+          "fix-cm6-camera.py copied sources despite unknown CameraService.cpp")
+
+# --- fix-cm7-camera.py ---------------------------------------------------------
+CM7_CAM_MK = (
+    "LOCAL_PATH:= $(call my-dir)\n"
+    "\n"
+    "ifeq ($(USE_CAMERA_STUB),true)\n"
+    "#\n"
+    "# libcamerastub\n"
+    "#\n"
+    "include $(CLEAR_VARS)\n"
+    "LOCAL_SRC_FILES:= stub.cpp\n"
+    "LOCAL_MODULE:= libcamerastub\n"
+    "include $(BUILD_STATIC_LIBRARY)\n"
+    "endif # USE_CAMERA_STUB\n"
+    "\n"
+    "include $(CLEAR_VARS)\n"
+    "\n"
+    "LOCAL_SRC_FILES:=               \\\n"
+    "    CameraService.cpp\n"
+    "\n"
+    "LOCAL_SHARED_LIBRARIES:= \\\n"
+    "    libui \\\n"
+    "    libutils \\\n"
+    "    libbinder \\\n"
+    "    libcutils \\\n"
+    "    libmedia \\\n"
+    "    libcamera_client \\\n"
+    "    libsurfaceflinger_client\n"
+    "\n"
+    "LOCAL_MODULE:= libcameraservice\n"
+    "\n"
+    "ifeq ($(USE_CAMERA_STUB), true)\n"
+    "LOCAL_STATIC_LIBRARIES += libcamerastub\n"
+    "else\n"
+    "LOCAL_SHARED_LIBRARIES += libcamera \n"
+    "endif\n"
+    "\n"
+    "include $(BUILD_SHARED_LIBRARY)\n")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    camdir = "frameworks/base/services/camera/libcameraservice"
+    write(root, camdir + "/CameraService.cpp", "// stock CM7 service\n")
+    write(root, camdir + "/CameraService.h", "// stock CM7 header\n")
+    mk = write(root, camdir + "/Android.mk", CM7_CAM_MK)
+    run_twice("fix-cm7-camera.py", root)
+    svc_s = read(root / camdir / "CameraService.cpp")
+    check(svc_s.count("N3DS_CAMERA_RGB565") == 1,
+          "fix-cm7-camera.py did not copy in the tracked CameraService.cpp")
+    hw = root / camdir / "CameraHardwareN3ds.cpp"
+    check(hw.is_file() and "/dev/ctr_cam" in read(hw)
+          and "N3DS_CAMERA_HAL" in read(hw),
+          "fix-cm7-camera.py did not copy in CameraHardwareN3ds.cpp")
+    m = read(mk)
+    check("[3ds] N3DS camera HAL" in m
+          and m.count("    CameraHardwareN3ds.cpp\n") == 1,
+          "fix-cm7-camera.py did not build CameraHardwareN3ds.cpp in-tree")
+    check("LOCAL_STATIC_LIBRARIES += libcamerastub" not in m,
+          "fix-cm7-camera.py left the stub camera linked")
+    check("USE_CAMERA_STUB:=false" in m and "libjpeg" in m,
+          "fix-cm7-camera.py missed the stub override/libjpeg")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    camdir = "frameworks/base/services/camera/libcameraservice"
+    svc = write(root, camdir + "/CameraService.cpp", "// stock CM7 service\n")
+    write(root, camdir + "/CameraService.h", "// stock CM7 header\n")
+    bad_mk = CM7_CAM_MK.replace("    CameraService.cpp\n",
+                                "    CameraService2.cpp\n")
+    write(root, camdir + "/Android.mk", bad_mk)
+    run_refused("fix-cm7-camera.py", root)
+    check(read(svc) == "// stock CM7 service\n",
+          "fix-cm7-camera.py copied sources despite unknown Android.mk")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    camdir = "frameworks/base/services/camera/libcameraservice"
+    write(root, camdir + "/Android.mk", "garbage\n")
+    run_refused("fix-cm7-camera.py", root)
+
+# --- scan-cm-source.py: refusal, success and --tar round-trip ------------------
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    r = run_refused("scan-cm-source.py", root, "cm7")
+    out = r.stdout + r.stderr
+    check("missing" in out.lower()
+          and "system/core/rootdir/init.rc" in out,
+          "scan-cm-source.py refusal did not list the missing markers")
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td) / "tree"
+    write(root, "system/core/init/init.c",
+          "int main(void) {\n"
+          "    mount(\"tmpfs\", \"/dev\", \"tmpfs\", 0, \"mode=0755\");\n"
+          "}\n")
+    write(root, "system/core/rootdir/init.rc", CM9_INITRC)
+    for argv in (["python3", str(SCRIPTS / "fix-cm-init-dev-mount.py"),
+                  str(root)],
+                 ["python3", str(SCRIPTS / "fix-cm-init-rc.py"),
+                  str(root), "cm9"]):
+        r = run(argv, timeout=30)
+        check(r.returncode == 0,
+              f"scan fixture setup failed: {argv}: "
+              f"{r.stderr.strip() or r.stdout.strip()}")
+    r = run(["python3", str(SCRIPTS / "scan-cm-source.py"),
+             str(root), "cm9"], timeout=30)
+    check(r.returncode == 0,
+          f"scan-cm-source.py cm9 failed on a patched tree: "
+          f"{r.stderr.strip() or r.stdout.strip()}")
+    tarball = pathlib.Path(td) / "nested" / "checked.tar"
+    r = run(["python3", str(SCRIPTS / "scan-cm-source.py"),
+             "--tar", str(tarball), str(root), "cm9"], timeout=30)
+    check(r.returncode == 0 and tarball.is_file(),
+          "scan-cm-source.py --tar did not write its tarball")
+    fresh = pathlib.Path(td) / "fresh"
+    fresh.mkdir()
+    with tarfile.open(str(tarball)) as tf:
+        check(sorted(tf.getnames()) == ["system/core/init/init.c",
+                                        "system/core/rootdir/init.rc"],
+              "scan-cm-source.py --tar packed the wrong files")
+        tf.extractall(str(fresh))
+    r = run(["python3", str(SCRIPTS / "scan-cm-source.py"),
+             str(fresh), "cm9"], timeout=30)
+    check(r.returncode == 0,
+          f"scan-cm-source.py failed on the tar-extracted tree: "
+          f"{r.stderr.strip() or r.stdout.strip()}")
+    r = run_refused("scan-cm-source.py", fresh, "cm7")
+    check("missing:" in r.stdout,
+          "scan-cm-source.py cm7 accepted a cm9-only tree")
+    run_expect_failure(["python3", str(SCRIPTS / "scan-cm-source.py"),
+                        str(fresh), "cm5"])
 
 done()

@@ -1,0 +1,5 @@
+Cyano3DS source build: cm9
+Built from a CyanogenMod 9.1 source tree patched by apply-cm9-device.sh.
+This stamp is installed by the device product (PRODUCT_COPY_FILES); its
+presence in /system/etc marks a source-built image. Images without it are
+pre-source-build images and must be rebuilt from source.

@@ -2,7 +2,7 @@
 # proot build drivers.
 #
 # Each driver sources port/pins.sh and this file, then sets:
-#   ROOTLESS_FLAVOR   cm6 / cm7 (used for stage markers and log names)
+#   ROOTLESS_FLAVOR   cm6 / cm7 / cm9 (used for stage markers and log names)
 #   ROOTLESS_ARCH     amd64 / i386 (initscripts .deb architecture)
 #   ROOTLESS_LINUX32  set to 1 for the i386 CM6 chroot (linux32 wrapper)
 # The caller also provides REPO, PORT_SCRIPTS, LOCAL, TOOLS, CHROOT, TMP_DIR,

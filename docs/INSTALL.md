@@ -49,6 +49,20 @@ android/system.img                   CM7.2 /system seed (copied into the ext4 pa
 android/data.img                     /data seed (optional)
 ```
 
+`mksd.sh` is verify-only: before staging it runs the read-only
+`verify-system-img.py` on the system image and **refuses** any image
+without the Cyano3DS source-build stamp/markers (su, installd marker,
+HALs, …), printing a rebuild-from-source message. There is no supported
+way to patch an old/prebuilt image into shape any more — rebuild it from
+patched source (`apply-cm*-device.sh` before `make`, then the package
+step), or use the packaged images from the GitHub Actions CM6/CM7
+workflows ([BUILD.md](BUILD.md#ci-builds-github-actions)). Those
+workflows supply `system.img`/`data.img` + the `cm*-init/` boot stage;
+the kernel, DTB, firmware, FIRM and initramfs above still come from the
+local build steps in [BUILD.md](BUILD.md). (`ALLOW_EMPTY_ANDROID=1` stages
+an intentionally empty placeholder instead of a real image — test-only, for
+checking the card layout, never for a card you boot.)
+
 ## 2. Copy it to the card
 
 Copy the **contents of `out/sd/` to the root of the SD card's FAT32
@@ -152,9 +166,10 @@ If it stops after writing the partition table but before creating
 `/dev/vda2`, reboot and run it again: the second run skips the partitioning
 step.
 
-**Installing APKs.**  The image ships a patched `installd` whose dexopt child
-keeps root, so an APK opened in the file manager or PackageInstaller installs
-normally.  On an ext4 card the app and its odex survive reboots; on a FAT-only
+**Installing APKs.**  The image is built from source with a patched
+`installd` whose dexopt child keeps root (applied by
+`apply-cm*-device.sh` before the build), so an APK opened in the file
+manager or PackageInstaller installs normally.  On an ext4 card the app and its odex survive reboots; on a FAT-only
 bring-up card `/data` is the RAM snapshot.  Dropping APKs in `CYANO3DS/` and
 rebooting still works.
 

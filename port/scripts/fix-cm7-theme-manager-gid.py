@@ -19,11 +19,11 @@
 # getGidForName("1300") returns 1300.  gids={1300} is redundant next to the
 # primary gid but harmless, and keeps the permission's intent.
 #
-# An already-built image is patched by fix-platform-xml-gid.py (debugfs);
-# this is the source counterpart so a from-source build keeps the fix.
-# No /data wipe is needed for either: packages.xml does not persist gids
-# for system shared-users, they are recomputed from platform.xml at every
-# boot's package scan.
+# Source-only fix: apply-cm7-device.sh runs this before `make`, so a
+# from-source build keeps the fix.  There is no post-build image
+# patching.  No /data wipe is needed: packages.xml does not persist
+# gids for system shared-users, they are recomputed from platform.xml
+# at every boot's package scan.
 #
 # Usage:
 #   python3 port/scripts/fix-cm7-theme-manager-gid.py [CM7_DIR]

@@ -800,6 +800,10 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				# boot-loops.  The root pre-dexopt
 				# below does not SIGSEGV, so delete the app caches here and let
 				# it rebuild them against the new signature.
+				# TODO(cm9): a CM7-built services.jar overlay must not be used
+				# on 4.0.4 (framework boot loop / ClassNotFoundException in
+				# android-log.txt).  The card file is opt-in and this is the
+				# disabled tmpfs fallback; keep the CM7 behaviour for now.
 				if [ -f /mnt/sd/CYANO3DS/services.jar ]; then
 					if cp -f /mnt/sd/CYANO3DS/services.jar \
 							/system/framework/services.jar; then
@@ -1263,6 +1267,11 @@ done
 if [ $# -gt 0 ]; then
 	save "$STATE" "$RUN/dataflush-state.stamp" "$@" || rc=1
 fi
+# TODO(cm9): /data/app-private is 2.3-only; ICS keeps native libs in
+# /data/app-lib and secured APKs in /data/app-asec.  Those dirs still land in
+# the state tar (wildcard loop above), so leave the CM7 set unchanged; if
+# installed apps lose libs after a reboot, read dataflush.log to see which tar
+# was saved before moving them into the APPS set.
 set --
 for d in app app-private; do
 	[ -e "$d" ] && set -- "$@" "$d"
@@ -1417,6 +1426,11 @@ SD
 		# directory, with or without dalvik.vm.dexopt-data-only.  Android's init
 		# later mkdir()s /cache/dalvik-cache; that EEXISTs on the symlink and
 		# leaves it in place (its chown/chmod follow the link to /data).
+		# TODO(cm9): AOSP 4.0.4 installd always writes /data/dalvik-cache;
+		# only CM's dexopt-data-only patch can route system dex to /cache.
+		# Keep the CM7 alias (build-cm9-source.sh sets the property).  On the
+		# real CM9 image, look in android-log.txt/dexopt.log for dexopt errors
+		# naming /cache/dalvik-cache before changing this.
 		rm -rf /cache/dalvik-cache 2>/dev/null
 		ln -s /data/dalvik-cache /cache/dalvik-cache 2>/dev/null
 		# Persist the root pre-dexopt result across boots.  /data is a tmpfs, so
@@ -1450,10 +1464,10 @@ SD
 		fi
 		# ---- boot pre-dexopt decision ------------------------------------
 		# The pass below (root VMs running /system/bin/dexopt) is a workaround
-		# for installd's non-root dexopt SIGSEGV.  fix-installd.sh patches that
-		# child to stay root and writes /system/etc/cyano3ds-installd-dexopt-root
-		# into the image; a from-source CM7 gets the same file from the device
-		# tree.  With the patch and a persistent ext4 /data, PackageManager can
+		# for installd's non-root dexopt SIGSEGV.  The source patches built by
+		# apply-cm7-device.sh keep that child root and install
+		# /system/etc/cyano3ds-installd-dexopt-root from the device tree.
+		# With the patch and a persistent ext4 /data, PackageManager can
 		# dexopt only the apps that changed, through installd, so the boot no
 		# longer has to re-dexopt the whole system after a card APK swap (the
 		# ~20-35 min pass on a cold /data).  Keep the pass when /data is
@@ -1972,6 +1986,9 @@ GBCXML
 				sleep 75
 				timeout 25 /system/bin/dumpsys window         > "$LOGDIR/dumpsys-window.txt"   2>&1
 				timeout 25 /system/bin/dumpsys activity       > "$LOGDIR/dumpsys-activity.txt" 2>&1
+				# TODO(cm9): confirm SurfaceFlinger is still registered under
+				# that binder name on the real CM9 image; "Can't find service"
+				# in dumpsys-sf.txt means the probe needs the 4.0 service name.
 				timeout 25 /system/bin/dumpsys SurfaceFlinger > "$LOGDIR/dumpsys-sf.txt"       2>&1
 				# Power state: mPowerState shows whether the screen timed out
 				# (SCREEN_ON_BIT / SCREEN_BRIGHT_BIT), which gates wake-key and
@@ -2092,6 +2109,11 @@ GBCXML
 		# fixed wait is too early on CM7), so wait for the service itself, and
 		# retry while svc exits on its own: when it works it never exits (CM6:
 		# ppid 1, 5.7 MB private, for the whole boot).
+		# TODO(cm9): ICS PowerManagerService may treat `svc power stayon`
+		# differently (STAY_ON_WHILE_PLUGGED_IN is not the wake lock that keeps
+		# this panel on).  Keep the CM7 retry logic; if svc-stayon.log shows
+		# repeated early exits or the panel still blacks out, diagnose with
+		# `dumpsys power` before changing it.
 		if [ -x /system/bin/svc ]; then
 			(
 				BCP=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar
@@ -2350,7 +2372,10 @@ GBCXML
 			# later glob entries then skip the BCP jars as "already valid".
 			# Derive the list from the exported BCP: dexopt cuts the child VM's
 			# classpath just before the jar being optimized, so every earlier
-			# BCP jar must already have a valid odex.
+			# BCP jar must already have a valid odex.  On ICS the old hardcoded
+			# list skipped core-junit (and apache-xml/filterfw), leaving it with
+			# no cache while later jars were optimized; the child VM then tried
+			# to optimize core-junit recursively and Dalvik refused it.
 			BCP_FIRST=""
 			for b in $(echo "$BOOTCLASSPATH" | tr ':' ' '); do
 				[ -f "$b" ] || continue

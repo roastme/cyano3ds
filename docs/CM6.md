@@ -32,9 +32,20 @@ In short: sync the trimmed CM6 manifest, build inside a rootless Ubuntu
    ```
 
    This produces `out/cm6/android/system.img` and the matching `/data`
-   seed. The build also applies two fixes described under *Two build-time
-   fixes* below (the `installd` dexopt patch and the Dalvik cache
-   location); you do not need to run them by hand.
+   seed. The `port` stage runs `port/scripts/apply-cm6-device.sh` *before*
+   `make`: it installs the device/product trees (`build.prop` and
+   `default.prop` additions, `qwerty.kl`, the source-build stamp, the
+   in-tree camera/lights/sensors HALs) and applies every source fix (su
+   sdk, framework IME, init `/dev` mount, `init.rc`, installd, Wi-Fi,
+   low-memory) to the freshly synced tree, asserting the `[3ds]` markers.
+   Packaging (`build-cm6-source.sh`) is verify-only: it re-scans the source
+   markers, packs the built tree unchanged, stages the built
+   `init`/`init.rc`/`default.prop`, and runs the read-only
+   `verify-system-img.py`. There is no post-build image patching — an image
+   built before these source patches must be rebuilt from source. See
+   *Build-time fixes* below. The same stages run in GitHub Actions
+   (`.github/workflows/cm6.yml`, nightly + pushes + manual dispatch; see
+   [BUILD.md](BUILD.md#ci-builds-github-actions)).
 
 3. **Build the initramfs and stage the card.** The flavour is baked into
    `/init`, so CM6 gets its own initramfs directory:
@@ -69,8 +80,22 @@ In short: sync the trimmed CM6 manifest, build inside a rootless Ubuntu
    instead of booting the old FAT-only layout. `CYANO3DS/allow-fat-boot`
    keeps that layout for bring-up only.
 
-### Two build-time fixes (applied by the CM6 source build)
+### Build-time fixes (applied by `apply-cm6-device.sh`, before `make`)
 
+Every fix is either a tracked device/product file or an idempotent source
+patch from `port/scripts/PATCHES.md`; packaging never edits a built binary.
+
+- **`su` asks Superuser.** `fix-su-sdk.py` patches `system/extras/su/activity.cpp`
+  in the source tree (forcing the sdk parcel to 10 outside zygote), so the
+  Superuser prompt works in a from-source build — no image patch needed.
+- **The landscape keyboard opens.** `fix-cm6-ime.py` flips
+  `InputMethodService.onEvaluateFullscreenMode()`'s landscape return to
+  `false` in the framework source (see *Fixed in-tree: the landscape
+  keyboard* below).
+- **Android `init` leaves `/dev` alone.** `fix-cm-init-dev-mount.py` disables
+  init's `mount("tmpfs", "/dev", ...)` in `system/core/init/init.c`: the
+  port's initramfs already built `/dev`, and the old same-length binary
+  patch of the packed `init` is gone.
 - **`installd` keeps root for its dexopt child.** The build ships the
   dexopt-child-keeps-root patch (marker `cyano3ds-installd-dexopt-root`), so
   on an ext4 card the boot stage skips its root pre-dexopt and Android only
@@ -81,15 +106,17 @@ In short: sync the trimmed CM6 manifest, build inside a rootless Ubuntu
   `ANDROID_CACHE=/cache` and optimises every `/system` dex into
   `/cache/dalvik-cache` — a tmpfs here, so every boot would re-optimise all
   55 jars and apps into RAM (on the 128 MiB consoles the duplicate cache
-  pushed `system_server` into a SIGBUS loop). The build sets
-  `dalvik.vm.dexopt-data-only=1` in `default.prop` and rewrites the export
-  to `/data`, matching the CM7 setup.
+  pushed `system_server` into a SIGBUS loop). The device product sets
+  `dalvik.vm.dexopt-data-only=1` in `default.prop`
+  (`ADDITIONAL_DEFAULT_PROPERTIES`) and `fix-cm-init-rc.py` rewrites the
+  export to `/data` in the source `init.rc`, matching the CM7 setup.
 
 ## Hardware HALs
 
-The source build produces the three Froyo HALs this hardware needs.
-`build-cm6-source.sh` runs `build-cm6-hals.sh` and
-`install-system-hals.sh` after `droid`:
+The source build produces the three Froyo HALs this hardware needs, all as
+product/device modules installed by `apply-cm6-device.sh` before `make`
+(the camera via the `fix-cm6-camera.py` source patch to Froyo's
+`libcameraservice`); packaging only verifies they are in the packed image:
 
 | Library | Source | What it does |
 | --- | --- | --- |
@@ -108,29 +135,24 @@ on the small New 3DS (2:0x6B). The driver probes all three addresses, so
 the same kernel runs on every console; `/bin/gyrocal` stores the measured
 zero-rate offset in `in_anglvel_*_calibbias`.
 
-**For an already-built `system.img`** (no full source build),
-`build-cm6-hals.sh` builds the same three libraries standalone against the
-CM6 headers and toolchain, and this writes them into the image:
-
-```bash
-FLAVOR=cm6 bash port/scripts/install-system-hals.sh out/cm6/android/system.img
-```
+There is no standalone route into an already-built image any more: the
+HALs are built by `make` from the patched source, `build-cm6-source.sh`
+packs them unchanged and `verify-system-img.py` fails the package step if
+any is missing. Rebuild from source (re-running `apply-cm6-device.sh` on a
+freshly synced tree) instead of editing an image.
 
 ## Fixed in-tree: the landscape keyboard
 
 This was a known issue and is fixed since v0.3.0-beta3; it is listed here
 because the fix is easy to lose in a rebuild. Froyo treats an implicit
 soft-keyboard request in fullscreen landscape as denied, so the IME never
-started in Term or Contacts (the CM7 `build-ate.sh` patch only covers
-CM7's AndroidTerm). `port/scripts/fix-cm6-ime-fullscreen.py` flips
+started in Term or Contacts. `port/scripts/fix-cm6-ime.py` (run by
+`apply-cm6-device.sh` before `make`, like CM7's `fix-cm7-ime.py`) flips
 `InputMethodService.onEvaluateFullscreenMode()`'s landscape return from
-true to false in the prebuilt `framework.jar`, so implicit show requests
-are accepted for every app. It patches a CM6 `system.img` in place and is
-idempotent:
-
-```bash
-python3 port/scripts/fix-cm6-ime-fullscreen.py out/cm6/android/system.img
-```
+true to false in the framework *source*, so implicit show requests are
+accepted for every app in a rebuilt image. The old script that flipped the
+same return inside a prebuilt `framework.jar` is deleted; rebuild from
+source instead.
 
 Verified in 3Beans: stock `Term.apk` opens LatinIME after the patch.
 

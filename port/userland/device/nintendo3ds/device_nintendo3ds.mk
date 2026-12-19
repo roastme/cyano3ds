@@ -8,11 +8,13 @@
 #  * There is no boot.img/ramdisk: the kernel + initramfs are on the SD card
 #    and loaded by firm_linux_loader, so PRODUCT_COPY_FILES must not put
 #    init.rc into "root/...": port/scripts/mkinitramfs.sh installs the boot
-#    stage into the initramfs instead, and the build script patches the
-#    source-built root/init.rc for the 3DS (same patch set as the port's
-#    established init.rc patch set).
+#    stage into the initramfs instead.  The 3DS init.rc/default.prop deltas
+#    are applied to the source tree before the build by
+#    port/scripts/apply-cm7-device.sh (fix-cm-init-rc.py), not to the built
+#    artifacts at packaging time.
 #  * /system and /data live in ext4 image files on the SD card, loop mounted by
-#    the initramfs; the build script packs them from the build's system/ tree.
+#    the initramfs; port/scripts/build-cm7-source.sh only packs (and verifies)
+#    the build's system/ tree into those images.
 
 $(call inherit-product, build/target/product/full_base.mk)
 $(call inherit-product, build/target/product/languages_full.mk)
@@ -64,7 +66,9 @@ PRODUCT_COPY_FILES += \
     frameworks/base/data/etc/android.hardware.wifi.xml:system/etc/permissions/android.hardware.wifi.xml \
     device/nintendo/nintendo3ds/android.hardware.sensor.accelerometer.xml:system/etc/permissions/android.hardware.sensor.accelerometer.xml \
     device/nintendo/nintendo3ds/android.hardware.sensor.gyroscope.xml:system/etc/permissions/android.hardware.sensor.gyroscope.xml \
-    device/nintendo/nintendo3ds/media_profiles.xml:system/etc/media_profiles.xml
+    device/nintendo/nintendo3ds/media_profiles.xml:system/etc/media_profiles.xml \
+    device/nintendo/nintendo3ds/qwerty.kl:system/usr/keylayout/qwerty.kl \
+    device/nintendo/nintendo3ds/cyano3ds-source-build:system/etc/cyano3ds-source-build
 
 # Wi-Fi: Atheros AR6014G via the in-kernel ath6kl (cfg80211 + CFG80211_WEXT).
 # wpa_supplicant (0.6.x, WEXT) is only built when WPA_SUPPLICANT_VERSION and
@@ -82,14 +86,25 @@ PRODUCT_COPY_FILES += \
 PRODUCT_COPY_FILES += \
     device/nintendo/nintendo3ds/asound.conf:system/etc/asound.conf
 
+# Effective build.prop values (mirrored in system.prop).  These are the exact
+# values the packaging step used to rewrite into the built build.prop; now
+# the source build produces them itself.
+# Note: ro.product.model is intentionally not listed here - its value
+# ("Nintendo 3DS") contains a space, which make would split into two
+# words.  PRODUCT_MODEL below (and system.prop) supplies it in full.
 PRODUCT_PROPERTY_OVERRIDES += \
+    ro.product.brand=nintendo \
+    ro.product.name=nintendo3ds \
+    ro.product.device=nintendo3ds \
+    ro.product.board=nintendo3ds \
+    ro.product.manufacturer=nintendo \
+    ro.product.locale.language=en \
+    ro.product.locale.region=US \
     ro.sf.lcd_density=120 \
     qemu.sf.lcd_density=120 \
     ro.opengles.version=65536 \
     ro.hardware=nintendo3ds \
     ro.board.platform=nintendo3ds \
-    ro.product.device=nintendo3ds \
-    ro.product.board=nintendo3ds \
     ro.telephony.default_network=0 \
     ro.carrier=wifi-only \
     ro.com.google.locationfeatures=0 \
@@ -98,7 +113,24 @@ PRODUCT_PROPERTY_OVERRIDES += \
     ro.setupwizard.mode=DISABLED \
     dalvik.vm.heapsize=64m \
     dalvik.vm.heapgrowthlimit=64m \
-    dalvik.vm.stack-trace-file=/data/anr/traces.txt
+    dalvik.vm.stack-trace-file=/data/anr/traces.txt \
+    dalvik.vm.dexopt-data-only=1 \
+    wifi.interface=wlan0
+
+# /default.prop is loaded before build.prop, so these early values must be
+# right from the first process.  Exactly the additions the packaging step
+# used to append to the built default.prop (see out/cm7-init/default.prop);
+# product config is parsed before build/core/main.mk's variant default block,
+# and none of these keys collide with the variant defaults.  In particular
+# dalvik.vm.dexopt-data-only=1 makes CM7 dexopt everything into the port's
+# single /data/dalvik-cache instead of $ANDROID_CACHE/dalvik-cache.
+ADDITIONAL_DEFAULT_PROPERTIES += \
+    ro.sf.lcd_density=120 \
+    ro.hardware=nintendo3ds \
+    ro.board.platform=nintendo3ds \
+    dalvik.vm.heapsize=64m \
+    dalvik.vm.heapgrowthlimit=64m \
+    dalvik.vm.dexopt-data-only=1
 
 PRODUCT_NAME       := nintendo3ds
 PRODUCT_DEVICE     := nintendo3ds

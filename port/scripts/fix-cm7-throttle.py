@@ -10,11 +10,9 @@
 # Wrap both getSubscriberId() calls (getDataFile and
 # checkForSubscriberId) in catch (SecurityException) and treat it as
 # "no IMSI yet" (the MRU data file / early return the code already has
-# for a null IMSI).  Identical change to the one living in the cm7.mp
-# image tree's cm7-src; this script is the repo counterpart so a fresh
-# CM7 tree keeps it.  The already-built /system/framework/services.jar
-# is patched offline by fix-throttle-services.py (baksmali/smali);
-# this is the source side.
+# for a null IMSI).  Source-only fix: apply-cm7-device.sh runs this
+# before `make`, so a fresh CM7 tree keeps it in services.jar itself.
+# There is no post-build jar or image patching.
 #
 # Usage:
 #   python3 port/scripts/fix-cm7-throttle.py [CM7_DIR]

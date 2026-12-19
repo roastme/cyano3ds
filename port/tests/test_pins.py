@@ -29,10 +29,11 @@ check(hashlib.md5(data).hexdigest() == pin("LINUX3DS_DELTA_PATCH_MD5"),
 
 # Fetches must go through the pinned variables, not literal upstream URLs.
 # The common rootless helpers (tools stage + download retry) live in
-# lib/rootless-common.sh, sourced by cm7/cm6-rootless.sh.
+# lib/rootless-common.sh, sourced by cm7/cm9/cm6-rootless.sh.
 ROOTLESS_COMMON = read(SCRIPTS / "lib/rootless-common.sh")
 expected = {
     "cm7-rootless.sh": ["REPO_LAUNCHER_SHA256", "REPO_TOOL_REV"],
+    "cm9-rootless.sh": ["REPO_LAUNCHER_SHA256", "REPO_TOOL_REV"],
     "cm6-rootless.sh": ["pins.sh"],
     "build-loader.sh": ["FIRM_LINUX_LOADER_COMMIT", "ARM9LINUXFW_COMMIT",
                         "FIRMTOOL_COMMIT"],
@@ -47,14 +48,14 @@ for script, names in expected.items():
     for name in names:
         check(name in text, f"{script} does not use the pinned {name}")
 
-for script in ("cm7-rootless.sh",):
+for script in ("cm7-rootless.sh", "cm9-rootless.sh"):
     text = read(SCRIPTS / script)
     check("rootless-common.sh" in text, f"{script} does not source lib/rootless-common.sh")
     for name in ("DEBOOTSTRAP_DEB_SHA256", "UBUNTU_KEYRING_DEB_SHA256"):
         check(name in ROOTLESS_COMMON,
               f"lib/rootless-common.sh does not use the pinned {name}")
 
-for script in ("cm7-rootless.sh",):
+for script in ("cm7-rootless.sh", "cm9-rootless.sh"):
     text = read(SCRIPTS / script)
     check("http://old-releases" not in text and "https://storage.googleapis.com" not in text,
           f"{script} still embeds an unpinned download URL")

@@ -22,7 +22,7 @@ say() { printf '\n==> %s\n' "$*"; }
 	echo "no CyanogenMod tree at $CM7_DIR" >&2
 	exit 1; }
 
-say "1/4  device/nintendo/nintendo3ds"
+say "1/5  device/nintendo/nintendo3ds"
 # AOSP/CM7 resolves TARGET_DEVICE with the glob `device/*/$(TARGET_DEVICE)/
 # BoardConfig.mk`, i.e. it needs device/<vendor>/<device>/.  The port's tree
 # lives one level flatter, so install it at device/nintendo/nintendo3ds/.
@@ -32,7 +32,7 @@ cp -a "$REPO/port/userland/device/nintendo3ds/." "$CM7_DIR/device/nintendo/ninte
 [ -d "$CM7_DIR/device/nintendo3ds" ] && rm -rf "$CM7_DIR/device/nintendo3ds"
 ls "$CM7_DIR/device/nintendo/nintendo3ds/" | sed 's/^/    /'
 
-say "2/4  vendor/cyanogen/products/cyanogen_nintendo3ds.mk"
+say "2/5  vendor/cyanogen/products/cyanogen_nintendo3ds.mk"
 mkdir -p "$CM7_DIR/vendor/cyanogen/products"
 cp "$REPO/port/vendor/cyanogen/products/cyanogen_nintendo3ds.mk" \
    "$CM7_DIR/vendor/cyanogen/products/"
@@ -60,7 +60,7 @@ else:
     print("    common.mk: already patched")
 PY
 
-say "3/4  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid)"
+say "3/5  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid, su, init, camera)"
 # --- Wi-Fi HAL -------------------------------------------------------------
 # The 3DS driver is built into zImage, so the stock HAL's insmod() always fails
 # and WifiService reports "Failed to load Wi-Fi driver" (Settings -> "Error").
@@ -75,40 +75,51 @@ python3 "$REPO/port/scripts/fix-cm7-wpa-wext.py" "$CM7_DIR"
 # The bottom screen is always landscape, so Gingerbread's InputMethodService
 # would run every text field in fullscreen "extract" mode; its extraction
 # fails on this port and the extract editor eats the keystrokes (that is why
-# typing a Wi-Fi password did nothing).  Always use the inline keyboard.  An
-# already-built image is patched by fix-cm7-ime-fullscreen.py (baksmali/smali
-# on framework.jar); this is the source counterpart, so a full droidcore keeps
-# the fix.
+# typing a Wi-Fi password did nothing).  Always use the inline keyboard.
+# Source-only: applied here before the build, so a full droidcore
+# (including CI's fresh sync) carries the fix; no post-build jar patching.
 python3 "$REPO/port/scripts/fix-cm7-ime.py" "$CM7_DIR"
 
 # --- installd --------------------------------------------------------------
 # installd's dexopt child must keep root: a non-root dexopt SIGSEGVs on this
 # port (status 0x000b), so installing an APK from inside Android failed even
-# though the boot init's root pre-dexopt worked.  An already-built image is
-# patched by fix-installd.sh (see mksd.sh); this is the source counterpart.
+# though the boot init's root pre-dexopt worked.  Source-only: applied here
+# before the build; no post-build binary patching.
 python3 "$REPO/port/scripts/fix-cm7-installd-dexopt-root.py" "$CM7_DIR"
 
 # --- ThrottleService -------------------------------------------------------
 # getSubscriberId() in DataRecorder throws SecurityException while the phone
 # process is starting after a system_server restart, crash-looping
-# system_server in its own init.  An already-built image is patched by
-# fix-throttle-services.py (baksmali/smali on services.jar); this is the
-# source counterpart, so a full rebuild keeps the fix.
+# system_server in its own init.  Source-only: applied here before the
+# build, so a full rebuild keeps the fix; no post-build jar patching.
 python3 "$REPO/port/scripts/fix-cm7-throttle.py" "$CM7_DIR"
 
 # --- ThemeManager gid ------------------------------------------------------
 # platform.xml maps ACCESS_DRM_THEME to the nonexistent AID group
 # "theme_manager"; getGidForName() returns -1 and every thememanager
 # zygote child aborts in setgroups() (deadd00d) -- on every APK install.
-# An already-built image is patched by fix-platform-xml-gid.py; this is
-# the source counterpart.
+# Source-only: applied here before the build; no post-build image patching.
 python3 "$REPO/port/scripts/fix-cm7-theme-manager-gid.py" "$CM7_DIR"
 
 # --- ARMv6K SMP (hardware TLS in Thumb-1, CP15 memory barriers) -----------
 # BoardConfig sets ARCH_ARM_HAVE_TLS_REGISTER/TARGET_CPU_SMP and -mcpu=mpcore.
 python3 "$REPO/port/scripts/fix-smp-armv6k.py" "$CM7_DIR"
 
-say "4/4  register the lunch combo"
+# --- su / init /dev mount / init.rc / camera HAL ---------------------------
+# All source-only, applied before `make` (no post-build binary, jar or
+# image patching anywhere in this port's build/packaging path).
+# su: force a modern SDK level in activity.cpp so the Superuser intent
+# parcel is never built Cupcake-style from a non-zygote process.
+python3 "$REPO/port/scripts/fix-su-sdk.py" "$CM7_DIR"
+# init: do not mount tmpfs over the initramfs-owned /dev.
+python3 "$REPO/port/scripts/fix-cm-init-dev-mount.py" "$CM7_DIR"
+# init.rc: 3DS deltas in the source rootdir/init.rc, so the built
+# ramdisk is already correct and packaging copies it unchanged.
+python3 "$REPO/port/scripts/fix-cm-init-rc.py" "$CM7_DIR" cm7
+# camera: build CameraHardwareN3ds into libcameraservice in-tree.
+python3 "$REPO/port/scripts/fix-cm7-camera.py" "$CM7_DIR"
+
+say "4/5  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"
 if [ -f "$VS" ] && ! grep -q "cyanogen_nintendo3ds" "$VS"; then
 	printf 'add_lunch_combo cyanogen_nintendo3ds-eng\n' >> "$VS"
@@ -116,6 +127,10 @@ if [ -f "$VS" ] && ! grep -q "cyanogen_nintendo3ds" "$VS"; then
 else
 	echo "    already registered (or vendorsetup.sh absent)"
 fi
+
+say "5/5  verify [3ds] source markers"
+# Fail here, before any compile, if a patcher did not apply.
+python3 "$REPO/port/scripts/scan-cm-source.py" "$CM7_DIR" cm7
 
 echo
 echo "==> done.  Build with:"

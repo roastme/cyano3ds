@@ -1,8 +1,10 @@
 # CM6 (CyanogenMod 6 / Android 2.2 "Froyo") source build on GitHub Actions,
 # for the Old 3DS / 2DS.
 #
-# Same shape as cm7.yml: it calls the port's own script, port/scripts/cm6-rootless.sh,
-# so CI runs exactly what a local build runs.
+# This is a normal, frequent build path (not a rare manual event): it runs on
+# a nightly schedule, on pushes to main/patch that touch port/** or the
+# workflows, and on manual workflow_dispatch.  It calls the port's own script,
+# port/scripts/cm6-rootless.sh, so CI runs exactly what a local build runs.
 #
 # Differences from CM7 that matter here:
 #   * the chroot is i386 Ubuntu 12.04 (Froyo's host tools are 32-bit only), so the
@@ -12,26 +14,51 @@
 #     port/cm6-manifest/default.xml, so the job creates a tiny local manifest
 #     repo and runs `repo init -u file://...` against it (the same thing the
 #     local tree was made with);
-#   * it is much cheaper than CM7: docs/CM6.md says "about an hour" on a laptop.
+#   * it is cheaper than CM7: recent runs took roughly 45-50 minutes.
 #
-# This workflow has its own concurrency group, so it can run at the same time
-# as CM7.2 without waiting (public repo: up to 20 concurrent jobs, free).
+# The workflow is split into two jobs:
+#
+#   build    manifest sync + apply-cm6-device.sh source patches + fail-fast
+#            scan-cm-source.py marker check + make.  Uploads a build artifact
+#            (raw AOSP product images, product-trees.tar with system/ + root/,
+#            source-markers.tar from the scan, and logs).
+#   package  needs: build.  A fresh runner downloads the build artifact,
+#            reconstructs the product tree and the source-marker files,
+#            runs the verify-only packager (build-cm6-source.sh) and the
+#            read-only verify-system-img.py check, then uploads the packaged
+#            android/{system.img,data.img}, cm6-init/ boot files, the
+#            verification log and SHA256SUMS.
+#
+# Cache: only the i386 chroot is cached, keyed ONLY on
+# port/scripts/cm6-rootless.sh.  The source tree and out/ are never cached:
+# every run is a clean manifest sync + full build.
 #
 # Manual trigger:  gh workflow run cm6.yml --ref main
+#
+# These workflows produce the Android side only (packaged images + the
+# cm6-init/ boot stage).  A complete card tree still needs the kernel, DTB,
+# FIRM, ARM9 firmware and initramfs from the local/other build stages.
 
 name: CM6
 
 on:
   workflow_dispatch:
-  # schedule:
-  #   - cron: "30 2 * * *"   # 02:30 UTC nightly
+  schedule:
+    - cron: "30 2 * * *"   # 02:30 UTC nightly
+  push:
+    branches:
+      - main
+      - patch
+    paths:
+      - 'port/**'
+      - '.github/workflows/**'
 
 permissions:
   contents: read
 
 concurrency:
-  group: cm6
-  cancel-in-progress: false
+  group: cm6-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   BASE: ${{ github.workspace }}/../cm6
@@ -44,7 +71,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
 
@@ -84,6 +111,7 @@ jobs:
 
       - name: Build i386 chroot
         if: steps.chroot.outputs.cache-hit != 'true'
+        timeout-minutes: 120
         run: |
           # the shared proot/debootstrap/keyring tools come from the CM7 stage
           LOCAL="${{ github.workspace }}/.ci-cache/cm7tools" \
@@ -99,8 +127,8 @@ jobs:
             ${{ github.workspace }}/.ci-cache/cm7tools
           key: cm6-chroot-${{ hashFiles('port/scripts/cm6-rootless.sh') }}
 
-      - name: Sync froyo-stable
-        timeout-minutes: 45
+      - name: Sync froyo-stable (manifest)
+        timeout-minutes: 180
         run: |
           # A manifest repo from the checked-in trimmed manifest (repo init -u
           # wants a git URL, not a file path).
@@ -125,14 +153,27 @@ jobs:
           done
           [ -d build ] || { echo "sync did not produce a tree" >&2; exit 1; }
 
-      - name: Apply port and build
+      - name: Apply port (device tree + source patches)
+        timeout-minutes: 60
+        run: |
+          date -u
+          bash port/scripts/cm6-rootless.sh port
+          date -u
+
+      - name: Assert source markers (fail fast, before build)
+        timeout-minutes: 10
+        run: |
+          mkdir -p artifacts
+          python3 port/scripts/scan-cm-source.py --tar artifacts/source-markers.tar "$CM6_DIR" cm6
+
+      - name: Build
         timeout-minutes: 240
         run: |
           date -u
-          bash port/scripts/cm6-rootless.sh port build
+          bash port/scripts/cm6-rootless.sh build
           date -u
 
-      - name: Collect
+      - name: Collect build artifact
         if: always()
         run: |
           mkdir -p artifacts
@@ -140,14 +181,98 @@ jobs:
           for f in system.img ramdisk.img userdata.img boot.img recovery.img; do
             [ -f "$P/$f" ] && cp -v "$P/$f" artifacts/
           done
-          tar -C "$P" -cf artifacts/system-tree.tar system 2>/dev/null || true
+          # The package job packs from the tree, so ship system/ + root/
+          # (no gzip: it is the uploader's job to compress).
+          if [ -d "$P/system" ] && [ -d "$P/root" ]; then
+            tar -C "$P" -cf artifacts/product-trees.tar system root
+          elif [ -d "$P/system" ]; then
+            tar -C "$P" -cf artifacts/product-trees.tar system
+          elif [ -d "$P/root" ]; then
+            tar -C "$P" -cf artifacts/product-trees.tar root
+          fi
           cp -v out/cm6-logs/*.log artifacts/ 2>/dev/null || true
-          du -sh artifacts/* 2>/dev/null || true
+          ls -lh artifacts/ || true
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: cm6-${{ github.run_number }}
+          name: cm6-build-${{ github.sha }}-${{ github.run_number }}
           path: artifacts/
+          retention-days: 7
+          if-no-files-found: warn
+
+  package:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h /
+          avail=$(df --output=avail -BG /home/runner | tail -1 | tr -dc 0-9)
+          echo "free on /home/runner: ${avail}G"
+          test "$avail" -ge 25
+
+      - name: Host packaging tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fakeroot e2fsprogs cpio
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cm6-build-${{ github.sha }}-${{ github.run_number }}
+          path: build-artifact
+
+      - name: Reconstruct product tree and source markers
+        run: |
+          mkdir -p "$CM6_DIR/out/target/product/ctr"
+          tar -xf build-artifact/product-trees.tar \
+            -C "$CM6_DIR/out/target/product/ctr"
+          tar -xf build-artifact/source-markers.tar -C "$CM6_DIR"
+          ls "$CM6_DIR/out/target/product/ctr"
+          ls "$CM6_DIR/out/target/product/ctr/system" | head
+
+      - name: Package (build-cm6-source.sh, verify-only)
+        timeout-minutes: 30
+        run: |
+          CM6_DIR="$CM6_DIR" bash port/scripts/build-cm6-source.sh
+
+      - name: Verify packaged system image (read-only)
+        run: |
+          set -o pipefail
+          python3 port/scripts/verify-system-img.py cm6 out/cm6/android/system.img 2>&1 \
+            | tee verification.log
+
+      - name: Collect packaged artifact
+        if: always()
+        run: |
+          mkdir -p packaged/android packaged/cm6-init
+          cp -v out/cm6/android/system.img packaged/android/system.img 2>/dev/null || true
+          cp -v out/cm6/android/data.img packaged/android/data.img 2>/dev/null || true
+          cp -v out/cm6-init/init out/cm6-init/init.rc out/cm6-init/default.prop \
+            packaged/cm6-init/ 2>/dev/null || true
+          cp -v verification.log packaged/verification.log 2>/dev/null || true
+          ( cd packaged && find . -type f ! -name SHA256SUMS -print0 \
+              | sort -z | xargs -0 -r sha256sum > SHA256SUMS )
+          cat packaged/SHA256SUMS || true
+          du -sh packaged/* 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cm6-package-${{ github.sha }}-${{ github.run_number }}
+          path: packaged/
           retention-days: 14
           if-no-files-found: warn

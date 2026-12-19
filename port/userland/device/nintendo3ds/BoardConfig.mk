@@ -61,7 +61,12 @@ BOARD_NO_NATIVE_COPYBIT     := true
 BOARD_NO_ALLOW_DEQUEUE_CURRENT_BUFFER := true
 
 # --- HALs ------------------------------------------------------------------
-USE_CAMERA_STUB             := true
+# The framework libcameraservice is built in-tree from
+# CameraHardwareN3ds (port/scripts/apply-cm7-device.sh installs the tracked
+# CameraHardwareN3ds.{cpp,h} + the RGB565 CameraService patch into
+# frameworks/base/services/camera/libcameraservice), so the stub must stay
+# off: exactly one libcameraservice.so module is produced.
+USE_CAMERA_STUB             := false
 # Audio: the port's kernel driver (ctr_snd.c) initialises the TSC2117/AIC3010
 # codec and exposes a normal ALSA PCM playback card fed by the CSND hardware
 # (I2S2), with no XpertTeak DSP firmware needed.  Use CyanogenMod's ALSA HAL
