@@ -123,6 +123,31 @@ if [ -n "$missing" ]; then
 fi
 echo "    HALs, feature XMLs, media_profiles, stamp and marker present; no graphics leftovers"
 
+# Froyo's MediaProfiles keeps all <ImageEncoding> tags in one global vector
+# and requires exactly 3; the introspected CameraProfile throws
+# "Unexpected Jpeg encoding quality levels" otherwise.  Froyo's CameraService
+# here exposes one camera, so the built image must carry the CM6 file (one
+# CamcorderProfiles block), not the two-camera CM7 file.
+if ! python3 - "$SYSDIR/etc/media_profiles.xml" <<'PY'
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text(errors="replace")
+n_cam = len(re.findall(r"<CamcorderProfiles\b", s))
+n_enc = len(re.findall(r"<ImageEncoding\b", s))
+if n_cam != 1 or n_enc != 3:
+    print("error: %s: CM6/Froyo needs exactly 1 CamcorderProfiles and 3 "
+          "ImageEncoding tags, found %d/%d (CM7's two-camera file breaks "
+          "Froyo's global ImageEncoding check)" % (p, n_cam, n_enc),
+          file=sys.stderr)
+    sys.exit(1)
+PY
+then
+	echo "  re-run apply-cm6-device.sh on the CM6 tree and rebuild" >&2
+	apply_hint
+	exit 1
+fi
+echo "    media_profiles.xml: 1 camera, 3 ImageEncoding levels (Froyo-compatible)"
+
 for marker in /dev/ctr_cam N3DS_CAMERA_HAL rgb565; do
 	grep -a -q -F "$marker" "$SYSDIR/lib/libcameraservice.so" || {
 		echo "error: lib/libcameraservice.so lacks the '$marker' marker (stub camera service?)" >&2

@@ -1,21 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-     Media profiles for the Nintendo 3DS camera.
+     Media profiles for the Nintendo 3DS camera (CM7/Gingerbread).
      The CM7/CM6 images were built without /system/etc/media_profiles.xml;
      CamcorderProfile then returns null for every quality and the Camera
      app's video mode dies in CameraSettings.setVideoMode().  The camera HAL
      captures 640x480 stills and 320x240 preview, so the camcorder profiles
      below use the closest 4:3 sizes the H.263 encoder supports.  One
      CamcorderProfiles element per camera id is required, or get() throws for
-     that camera (0 = outer right/back, 1 = inner/front).  Exactly three
-     ImageEncoding levels are required per camera: GB CameraProfile throws
-     "Unexpected Jpeg encoding quality levels <n>" for any other count
-     (the <n> is the count), which killed the Camera app on open when only
+     that camera (0 = outer right/back, 1 = inner/front).  GB's MediaProfiles
+     keys ImageEncoding levels per camera and CameraProfile throws
+     "Unexpected Jpeg encoding quality levels <n>" unless each camera has
+     exactly three levels, which killed the Camera app on open when only
      90/80 were declared.  70/80/90 are AOSP's own defaults.
+
+     This two-camera file is for CM7 (Gingerbread).  CM6 (Froyo) keeps all
+     ImageEncoding tags in one global vector and exposes a single camera, so
+     its media_profiles.xml lives in port/userland/device-cm6/ctr/ and has
+     one camera block with three levels total.
 
      MediaProfiles reads the hard-coded path /etc/media_profiles.xml, and in
      this port / is the initramfs, so mkinitramfs.sh also installs this file
-     into the initramfs' /etc.  Keep the two copies identical.
+     into the initramfs' /etc (selecting the CM6 file for ANDROID_FLAVOR=cm6).
+     Keep the image and initramfs copies identical per flavor.
 -->
 <MediaSettings>
     <CamcorderProfiles cameraId="0">

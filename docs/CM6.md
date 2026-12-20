@@ -133,9 +133,17 @@ product/device modules installed by `apply-cm6-device.sh` before `make`
 | `/system/lib/libcameraservice.so` | `port/userland/camera/CameraHardwareN3ds.cpp` + Froyo `CameraService.cpp` (RGB565 preview patch) | one camera through Froyo's `openCameraHardware()`; 320×240 RGB565 preview, 640×480 JPEG stills |
 
 `device/nintendo/ctr/ctr.mk` also copies `media_profiles.xml` (without it
-`CamcorderProfile` returns null and the Camera app's video mode
-force-closes), a `handheld_core_hardware.xml` with no compass claim, and
-the accelerometer/gyroscope feature files.
+`CamcorderProfile` returns null and the Camera app's video mode force-closes),
+a `handheld_core_hardware.xml` with no compass claim, and the
+accelerometer/gyroscope feature files. CM6 ships its own
+`port/userland/device-cm6/ctr/media_profiles.xml` with one camera block and
+three `ImageEncoding` tags: Froyo's `MediaProfiles.cpp` collects every
+`<ImageEncoding>` tag in the file into one global vector and throws
+`Unexpected Jpeg encoding quality levels 6` on CM7's two-camera profile
+(2 cameras × 3 levels), while Froyo's `CameraService` here exposes one camera.
+`mkinitramfs.sh` with `ANDROID_FLAVOR=cm6` installs that same CM6 file as the
+initramfs `/etc/media_profiles.xml` (the one actually read at boot); the
+shared `device/nintendo3ds/media_profiles.xml` stays the two-camera CM7 file.
 
 **Gyroscope:** `ctr_gyro.c` drives all models — ITG-3200/ITG-3270 on the
 Old 3DS (I2C 2:0x68), ITG-1010 on the New 3DS XL (2:0x69/0x68) and L3GD20H

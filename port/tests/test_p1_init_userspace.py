@@ -52,6 +52,22 @@ hb_start = init.index("nice -n -20 heartbeat")
 check(diag_read < hb_start, "heartbeat still starts before CYANO3DS/diag is read")
 check(init.count("nice -n -20 heartbeat") == 1, "heartbeat started more than once")
 
+# --- FIRST BOOT console heartbeat is gated on a real first boot + BOOT-OK ---
+fb_detect = init.index("FIRST_BOOT=0")
+fb_android = init.index("Android is starting now")
+sysmon = init.index("sysmon: the moment system_server dies")
+check(fb_detect < fb_android < sysmon,
+      "FIRST_BOOT detection is not before sysmon/Android startup")
+check("[ -e /data/system/packages.xml ] || FIRST_BOOT=1" in init,
+      "FIRST_BOOT is not detected from the missing package database")
+hb_block = init[init.index("Visible progress on a real first boot only"):]
+hb_block = hb_block[:hb_block.index("sleep 2")]
+check('[ "$FIRST_BOOT" = 1 ]' in hb_block
+      and '[ ! -e "$LOGDIR/BOOT-OK.txt" ]' in hb_block,
+      "FIRST BOOT heartbeat is not gated on first boot and BOOT-OK")
+check("collecting certs" not in init and "/61 packages scanned" not in init,
+      "FIRST BOOT heartbeat still prints the bogus package count")
+
 # --- single atomic flusher, bounded logs, wider rotation ---------------------
 check(init.count("flush_one() {") == 1, "log flusher is not unique (flush_one defs != 1)")
 check("cmp -s \"$src\" \"$dst\"" in ninit, "flusher does not skip unchanged files (cmp)")

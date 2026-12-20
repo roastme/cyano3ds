@@ -2444,13 +2444,21 @@ GBCXML
 			say "alsaprobe rc=$? (124 = timed out after 30 s)"
 			tail -20 /mnt/probe/alsaprobe.log | tee -a "$LOGF"
 		fi
+		# A first boot has no package database yet: detect it before
+		# Android starts so the "FIRST BOOT" console heartbeat is only
+		# printed on an actual first boot (and stops at BOOT-OK).
+		FIRST_BOOT=0
+		[ -e /data/system/packages.xml ] || FIRST_BOOT=1
+		if [ "$FIRST_BOOT" = 1 ]; then
+			say "first boot: /data/system/packages.xml not present yet"
+		fi
 		# Leave a clear message on the bottom screen: the renderer is about to be
 		# stopped so Android can own the display, and the first boot then spends
 		# minutes in Dalvik/zygote warm-up with a frozen screen.
 		say ""
 		say "Android is starting now - the first boot takes ~2-3 minutes."
-		say "Do NOT power off: watch the TOP screen - it counts the packages"
-		say "as system_server scans them; the BOTTOM screen shows ADW when ready."
+		say "Do NOT power off: watch the TOP screen for first-boot progress;"
+		say "the BOTTOM screen shows ADW when ready."
 		# The pause only lets a diag boot's bottom-screen log renderer put
 		# the lines above on screen; a normal boot does not wait it out.
 		[ -n "$DIAG" ] && sleep 4
@@ -2721,17 +2729,19 @@ GBCXML
 					say "sysmon: BOOT-OK - PowerManagerService system ready"
 					sync
 				fi
-				# Visible progress: the bottom screen is black until the launcher
-				# and the first boot is minutes long, so at least put a heartbeat
-				# on the TOP (kernel console) screen.
+				# Visible progress on a real first boot only: the bottom
+				# screen is black until the launcher and the first boot is
+				# minutes long.  Stop at BOOT-OK, and do not print a made-up
+				# package count (Froyo logs no per-package scan progress).
 				tick=$((tick+1))
 				if [ -n "$ss" ] && [ "$ss" != "$last_ss" ]; then
 					last_ss="$ss"
 					say "sysmon: system_server pid $ss up, PackageManager scanning"
 				fi
-				if [ -n "$ss" ] && [ $((tick % 8)) = 0 ]; then
-					n=$(grep -c 'collecting certs' /mnt/probe/android-log.txt 2>/dev/null)
-					echo "<4>FIRST BOOT: system_server up, ~$n/61 packages scanned, $((tick*2))s - do not power off" > /dev/kmsg 2>/dev/null
+				if [ "$FIRST_BOOT" = 1 ] && \
+				   [ ! -e "$LOGDIR/BOOT-OK.txt" ] && \
+				   [ -n "$ss" ] && [ $((tick % 8)) = 0 ]; then
+					echo "<4>FIRST BOOT: system_server up, scanning packages ($((tick*2))s) - do not power off" > /dev/kmsg 2>/dev/null
 				fi
 				sleep 2
 			done

@@ -14,7 +14,12 @@ Wires up (files installed by apply-kernel-port.sh):
   * drivers/platform/nintendo3ds/ctr_lid.c (CONFIG_CTR_LID): MCU shell
     interrupts -> pm_suspend(), plus the MCU half of the sleep sequence
     (LCD power, power LED, "entering sleep");
-  * nintendo3ds.dtsi: the mcu-lid@f node under the MCU.
+  * nintendo3ds.dtsi: the mcu-lid@f node under the MCU;
+  * arch/arm/kernel/smp.c: reset the idle task's preempt_count to
+    PREEMPT_ENABLED in arch_cpu_idle_dead() before jumping back to
+    secondary_start_kernel(), so a cpu_die() that returns (ctr_cpu_die)
+    does not enter the restart path with preempt_count 2 and trip
+    "BUG: scheduling while atomic" in schedule_idle() on resume.
 
 Idempotent.  Applies to the linux-3ds tree.
 """
@@ -147,3 +152,36 @@ def dt_fn(s):
         "\n")
     return s.replace(old, node + old, 1)
 edit(dtsi, "nintendo,3dsmcu-lid", dt_fn, "nintendo3ds.dtsi: mcu-lid@f")
+
+# --------------------------------------------------------------------------
+# 4. arch/arm/kernel/smp.c: returning cpu_die() restarts the secondary
+#    through secondary_start_kernel() -> cpu_startup_entry()
+# --------------------------------------------------------------------------
+arm_smp = kd / "arch/arm/kernel/smp.c"
+def arm_smp_fn(s):
+    old = (
+        "\tpr_warn(\"CPU%u: smp_ops.cpu_die() returned, trying to resuscitate\\n\",\n"
+        "\t\tcpu);\n"
+        "\n"
+        "\t/*\n"
+        "\t * Do not return to the idle loop - jump back to the secondary\n")
+    need(s, old, arm_smp)
+    new = (
+        "\tpr_warn(\"CPU%u: smp_ops.cpu_die() returned, trying to resuscitate\\n\",\n"
+        "\t\tcpu);\n"
+        "\n"
+        "\t/*\n"
+        "\t * [3ds] A returning cpu_die() re-enters secondary_start_kernel(),\n"
+        "\t * which calls preempt_disable() again.  The offline idle task still\n"
+        "\t * carries the preempt_count from its previous secondary_start_kernel()\n"
+        "\t * entry, so without resetting it here the count reaches 2 and\n"
+        "\t * schedule_idle() reports \"BUG: scheduling while atomic\" on every\n"
+        "\t * resume.  Start from the same state as a fresh secondary boot.\n"
+        "\t */\n"
+        "\tpreempt_count_set(PREEMPT_ENABLED);\n"
+        "\n"
+        "\t/*\n"
+        "\t * Do not return to the idle loop - jump back to the secondary\n")
+    return s.replace(old, new, 1)
+edit(arm_smp, "[3ds] A returning cpu_die()", arm_smp_fn,
+     "arch/arm/kernel/smp.c: reset preempt_count before secondary restart")

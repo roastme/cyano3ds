@@ -38,7 +38,7 @@ python3 port/tests/test_patch_idempotence.py
 | `add-ctr-cam.py` | kernel tree | MT9V113 camera driver wiring: Kconfig/Makefile, cam DT node, capture/CSI clocks | — |
 | `add-ctr-cpufreq.py` | kernel tree | ARM11 CPU clock provider + cpufreq driver and DT cpuclk/twdclk nodes | `test_patch_idempotence.py` |
 | `add-ctr-gyro.py` | kernel tree | Gyroscope driver (all models), Kconfig/Makefile and I2C DT nodes | `test_sensors.py` |
-| `add-ctr-sleep.py` | kernel tree | Lid suspend/resume and CPU hotplug hooks in `pm.c`/`platsmp.c` | — |
+| `add-ctr-sleep.py` | kernel tree | Lid suspend/resume, CPU hotplug hooks in `pm.c`/`platsmp.c`, and idle `preempt_count` reset before a returning `cpu_die()` restarts `secondary_start_kernel()` | `test_patch_idempotence.py` |
 | `add-heartbeat.py` | kernel tree | Early ARM11 zImage-decompressor heartbeat band | — |
 | `add-mcu-poweroff.py` | kernel tree | Power-button reboot notifier through the MCU power-off regulator | — |
 | `add-vfat-android-volume-id.py` | kernel tree | `VFAT_IOCTL_GET_VOLUME_ID` ioctl for Gingerbread MediaProvider | — |

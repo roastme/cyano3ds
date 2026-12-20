@@ -106,8 +106,22 @@ say "media profiles (camera app: CamcorderProfile)"
 # system.img (/etc/media_profiles.xml, installed by the device product's
 # PRODUCT_COPY_FILES) is kept for a chrooted/system-as-root build and is
 # otherwise never read.
-install -m 644 "$PORT/userland/device/nintendo3ds/media_profiles.xml" \
-	"$ROOT/etc/media_profiles.xml"
+#
+# Froyo (CM6) and Gingerbread (CM7) need different files: GB's MediaProfiles
+# keys ImageEncoding levels per camera and exposes two cameras, while Froyo
+# keeps all ImageEncoding tags in one global vector (exactly three) and
+# exposes one camera.  The shared file has two camera blocks (6 tags), which
+# Froyo's CameraProfile rejects with "Unexpected Jpeg encoding quality
+# levels 6".  cm6/froyo use the single-camera, three-level file.
+case "$ANDROID_FLAVOR" in
+	cm6|froyo)
+		MP_SRC="$PORT/userland/device-cm6/ctr/media_profiles.xml"
+		;;
+	*)
+		MP_SRC="$PORT/userland/device/nintendo3ds/media_profiles.xml"
+		;;
+esac
+install -m 644 "$MP_SRC" "$ROOT/etc/media_profiles.xml"
 
 # ---------------------------------------------------------------------------
 say "Wi-Fi firmware (Atheros AR6014G / Octoblimp staging ath6k)"

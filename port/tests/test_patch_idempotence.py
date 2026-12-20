@@ -144,6 +144,47 @@ with tempfile.TemporaryDirectory() as td:
     check(s.count("clocks = <&twdclk>;") == 1, "add-ctr-cpufreq.py did not reparent the timer")
     check("clocks = <&refclk>;" not in s, "add-ctr-cpufreq.py left the timer on refclk")
 
+# --- add-ctr-sleep.py -------------------------------------------------------
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    mkm = write(root, "arch/arm/mach-ctr/Makefile",
+                "obj-$(CONFIG_ARCH_CTR) += bottom_lcd.o\n")
+    hdr = write(root, "arch/arm/mach-ctr/include/mach/platsmp.h",
+                "extern void ctr_secondary_startup(void);\n")
+    smp = write(root, "arch/arm/mach-ctr/platsmp.c",
+                "static int ctr_smp_boot_secondary(unsigned int cpu)\n{\n"
+                "\tvoid __iomem *boot_addr;\n"
+                "\tboot_addr = ioremap(0, 4);\n"
+                "\t\tscu_enable(scu_base);\n"
+                "\t.smp_boot_secondary\t= ctr_smp_boot_secondary,\n}\n")
+    kc = write(root, "drivers/platform/nintendo3ds/Kconfig",
+               "if NINTENDO3DS\n\nendif\n")
+    pmk = write(root, "drivers/platform/nintendo3ds/Makefile", "")
+    dtsi = write(root, "arch/arm/boot/dts/nintendo3ds.dtsi",
+                 "\t\t\t\tmcu-charger@a {\n\t\t\t\t};\n")
+    arm_smp = write(root, "arch/arm/kernel/smp.c",
+                    "\tif (smp_ops.cpu_die)\n"
+                    "\t\tsmp_ops.cpu_die(cpu);\n\n"
+                    "\tpr_warn(\"CPU%u: smp_ops.cpu_die() returned, trying to resuscitate\\n\",\n"
+                    "\t\tcpu);\n\n"
+                    "\t/*\n"
+                    "\t * Do not return to the idle loop - jump back to the secondary\n"
+                    "\t * cpu initialisation.\n"
+                    "\t */\n"
+                    "\t__asm__(\"b secondary_start_kernel\");\n")
+    run_twice("add-ctr-sleep.py", root)
+    s = read(arm_smp)
+    check(s.count("[3ds] A returning cpu_die()") == 1
+          and s.count("preempt_count_set(PREEMPT_ENABLED);") == 1,
+          "add-ctr-sleep.py did not reset preempt_count exactly once")
+    check(s.index("smp_ops.cpu_die(cpu)") < s.index("preempt_count_set")
+          < s.index('__asm__("b secondary_start_kernel")'),
+          "preempt_count reset is not before the secondary restart jump")
+    check("ctr_cpu_unpark" in read(smp) and "CTR_LID" in read(kc)
+          and "ctr_lid.o" in read(pmk) and "mcu-lid@f" in read(dtsi)
+          and "pm.o" in read(mkm) and "ctr_cpu_die" in read(hdr),
+          "add-ctr-sleep.py did not apply its other patches idempotently")
+
 # --- fix-cm6-lowmem.py / fix-cm6-oomadj.py ---------------------------------
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)

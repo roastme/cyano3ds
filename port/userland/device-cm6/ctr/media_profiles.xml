@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     Media profiles for the CM6 (Froyo) Nintendo 3DS camera.
+
+     Froyo's MediaProfiles.cpp collects every ImageEncoding tag in the
+     file into ONE global vector (not per camera) and CameraProfile throws
+     "Unexpected Jpeg encoding quality levels <n>" unless that count is
+     exactly 3.  Froyo's CameraService in this port exposes one camera
+     (openCameraHardware(), the outer right sensor), so this file must have
+     exactly one CamcorderProfiles element and three ImageEncoding levels
+     total.  The shared CM7 file has two camera blocks (6 encoding tags)
+     and is rejected by Froyo's check.
+
+     The camera HAL captures 640x480 stills and 320x240 preview, so the
+     camcorder profiles below use the closest 4:3 sizes the H.263 encoder
+     supports.  70/80/90 are AOSP's own defaults.
+
+     Installed in the image by device/nintendo/ctr/ctr.mk and in the
+     initramfs by mkinitramfs.sh (ANDROID_FLAVOR=cm6), because MediaProfiles
+     opens the hard-coded /etc/media_profiles.xml and / is the initramfs.
+     Keep the tracked file, the image copy and the initramfs copy identical.
+-->
+<MediaSettings>
+    <CamcorderProfiles cameraId="0">
+        <EncoderProfile quality="high" fileFormat="3gp" duration="60">
+            <Video codec="h263"
+                   bitRate="360000"
+                   width="352"
+                   height="288"
+                   frameRate="15" />
+            <Audio codec="aac"
+                   bitRate="64000"
+                   sampleRate="16000"
+                   channels="1" />
+        </EncoderProfile>
+
+        <EncoderProfile quality="low" fileFormat="3gp" duration="60">
+            <Video codec="h263"
+                   bitRate="192000"
+                   width="176"
+                   height="144"
+                   frameRate="15" />
+            <Audio codec="amrnb"
+                   bitRate="12200"
+                   sampleRate="8000"
+                   channels="1" />
+        </EncoderProfile>
+
+        <ImageEncoding quality="90" />
+        <ImageEncoding quality="80" />
+        <ImageEncoding quality="70" />
+        <ImageDecoding memCap="20000000" />
+        <Camera previewFrameRate="15" />
+    </CamcorderProfiles>
+
+    <EncoderOutputFileFormat name="3gp" />
+    <EncoderOutputFileFormat name="mp4" />
+
+    <VideoEncoderCap name="h263" enabled="true"
+        minBitRate="192000" maxBitRate="420000"
+        minFrameWidth="176" maxFrameWidth="352"
+        minFrameHeight="144" maxFrameHeight="288"
+        minFrameRate="1" maxFrameRate="20" />
+    <VideoEncoderCap name="m4v" enabled="true"
+        minBitRate="192000" maxBitRate="420000"
+        minFrameWidth="176" maxFrameWidth="352"
+        minFrameHeight="144" maxFrameHeight="288"
+        minFrameRate="1" maxFrameRate="20" />
+
+    <AudioEncoderCap name="amrnb" enabled="true"
+        minBitRate="5525" maxBitRate="12200"
+        minSampleRate="8000" maxSampleRate="8000"
+        minChannels="1" maxChannels="1" />
+    <AudioEncoderCap name="aac" enabled="true"
+        minBitRate="8192" maxBitRate="96000"
+        minSampleRate="8000" maxSampleRate="16000"
+        minChannels="1" maxChannels="1" />
+
+    <VideoDecoderCap name="wmv" enabled="true"/>
+    <AudioDecoderCap name="wma" enabled="true"/>
+</MediaSettings>

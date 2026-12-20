@@ -368,6 +368,17 @@ def main(argv):
         if flavor in ("cm6", "cm7"):
             if not img.exists("/etc/media_profiles.xml"):
                 fail("/etc/media_profiles.xml: missing")
+            mp = img.dump("/etc/media_profiles.xml")
+            if mp is not None and flavor == "cm6":
+                n_cam = len(re.findall(rb"<CamcorderProfiles\b", mp))
+                n_enc = len(re.findall(rb"<ImageEncoding\b", mp))
+                if n_cam != 1 or n_enc != 3:
+                    fail(
+                        "/etc/media_profiles.xml: CM6/Froyo needs 1 "
+                        "CamcorderProfiles and 3 ImageEncoding tags, found "
+                        "%d/%d (CM7's two-camera profile makes Froyo's "
+                        "CameraProfile throw)" % (n_cam, n_enc)
+                    )
             cam = img.dump("/lib/libcameraservice.so")
             if cam is None:
                 fail(

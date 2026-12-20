@@ -125,6 +125,27 @@ check("dalvik.vm.execution-mode=int:fast" in read(SCRIPTS / "build-cm6-source.sh
       and "dalvik.vm.execution-mode" in read(SCRIPTS / "verify-system-img.py"),
       "CM6 build/image verification does not gate dalvik.vm.execution-mode")
 
+# CM6 camera profiles: Froyo keeps all ImageEncoding tags in one global
+# vector (exactly 3) and exposes one camera, unlike CM7's per-camera two-
+# camera file.  The device tree, initramfs and verifiers must all select it.
+_cm6_mp = read(PORT / "userland/device-cm6/ctr/media_profiles.xml")
+_cm7_mp = read(PORT / "userland/device/nintendo3ds/media_profiles.xml")
+check(len(re.findall(r"<CamcorderProfiles\b", _cm6_mp)) == 1
+      and len(re.findall(r"<ImageEncoding\b", _cm6_mp)) == 3,
+      "CM6 media_profiles.xml must have 1 CamcorderProfiles and 3 ImageEncoding tags")
+check(len(re.findall(r"<CamcorderProfiles\b", _cm7_mp)) == 2
+      and len(re.findall(r"<ImageEncoding\b", _cm7_mp)) == 6,
+      "CM7 media_profiles.xml must keep 2 CamcorderProfiles (3 levels each)")
+_cm6_apply = read(SCRIPTS / "apply-cm6-device.sh")
+check("cp \"$REPO/port/userland/device/nintendo3ds/media_profiles.xml\"" not in _cm6_apply,
+      "apply-cm6-device.sh still overwrites CM6 media_profiles with the CM7 file")
+check('cm6|froyo)' in read(SCRIPTS / "mkinitramfs.sh")
+      and "device-cm6/ctr/media_profiles.xml" in read(SCRIPTS / "mkinitramfs.sh"),
+      "mkinitramfs.sh does not select the CM6 media_profiles for cm6/froyo")
+check("n_enc != 3" in read(SCRIPTS / "build-cm6-source.sh")
+      and "n_enc != 3" in read(SCRIPTS / "verify-system-img.py"),
+      "CM6 build/image verification does not gate the Froyo media_profiles count")
+
 
 def code_only(text):
     return "\n".join(

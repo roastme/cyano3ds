@@ -342,9 +342,11 @@ and no post-build insertion.
 
 `media_profiles.xml` is installed twice on purpose: the device product
 copies it to `/etc/media_profiles.xml` in the image
-(`device/nintendo/nintendo3ds/media_profiles.xml` via
-`PRODUCT_COPY_FILES`), and `mkinitramfs.sh` puts
-the same file at `/etc/media_profiles.xml` in the **initramfs**.  CM7's
+(`device/nintendo/nintendo3ds/media_profiles.xml`, the CM7 two-camera file,
+via `PRODUCT_COPY_FILES`), and `mkinitramfs.sh` puts
+the same file at `/etc/media_profiles.xml` in the **initramfs** for CM7
+(`ANDROID_FLAVOR=cm6` selects the separate single-camera Froyo file from
+`port/userland/device-cm6/ctr/media_profiles.xml`).  CM7's
 `MediaProfiles::getInstance()` opens the absolute path `/etc/media_profiles.xml`,
 and on this port `/` is the initramfs root (the image is only bind-mounted at
 `/system`), so the image copy is never the one that is read.  Without the

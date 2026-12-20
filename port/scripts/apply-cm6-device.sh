@@ -22,8 +22,8 @@ cp -a "$REPO/port/userland/device-cm6/ctr/." "$CM6_DIR/device/nintendo/ctr/"
 # One lights.c source for both products: CM6's module points at this copy.
 cp "$REPO/port/userland/device/nintendo3ds/lights/lights.c" \
    "$CM6_DIR/device/nintendo/ctr/lights/lights.c"
-cp "$REPO/port/userland/device/nintendo3ds/media_profiles.xml" \
-   "$CM6_DIR/device/nintendo/ctr/media_profiles.xml"
+# media_profiles.xml comes from device-cm6/ctr (copied above): the single-
+# camera, three-ImageEncoding Froyo variant, not CM7's two-camera file.
 ls "$CM6_DIR/device/nintendo/ctr/" | sed 's/^/    /'
 
 say "2/12  vendor/cyanogen/products/cyanogen_ctr.mk"
