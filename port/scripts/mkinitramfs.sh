@@ -229,8 +229,7 @@ done
 # The framework can deadlock after systemReady with the Android log stopped;
 # a single probe cannot tell "hung" from "slow", or name the deadlock.  This
 # script is called several
-# times from /init and from powerkey and appends everything relevant to
-# late-diag.txt:
+# times from /init and appends everything relevant to late-diag.txt:
 #
 #   * ps + the service list                  - what is still alive/registered
 #   * /proc/ctr_lcd_flips                    - is the compositor presenting?
@@ -294,8 +293,6 @@ arm-linux-gnueabi-gcc -static -O2 -Wall \
 arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/trace" "$PORT/userland/tests/trace.c"
 arm-linux-gnueabi-gcc -static -O2 -Wall \
-	-o "$ROOT/bin/powerkey" "$PORT/userland/tests/powerkey.c"
-arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/logwrap" "$PORT/userland/tests/logwrap.c"
 arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/rt" "$PORT/userland/tests/rt.c"
@@ -344,46 +341,10 @@ if [ -f "$OUT/alsaprobe" ]; then
 	install -m 755 "$OUT/alsaprobe" "$ROOT/bin/alsaprobe"
 fi
 ls -l "$ROOT/bin/fbtest" "$ROOT/bin/fbsay" "$ROOT/bin/logdump" \
-      "$ROOT/bin/kmsgdump" "$ROOT/bin/androidtest" "$ROOT/bin/powerkey" \
+      "$ROOT/bin/kmsgdump" "$ROOT/bin/androidtest" \
       "$ROOT/bin/hbfb" "$ROOT/bin/tsdump" "$ROOT/bin/tsmark" "$ROOT/bin/tscal" \
       "$ROOT/bin/inputtest" \
       | awk '{print "   ", $5, $9}'
-
-# ---------------------------------------------------------------------------
-# PortHelper (porthelper.jar) - keep the screen awake + dismiss the keyguard.
-#
-# The port has no display power management, so PowerManagerService runs its
-# normal userspace screen-off timer.  Once the "screen" turns off (mPowerState
-# loses SCREEN_ON_BIT/SCREEN_BRIGHT_BIT) WindowManagerService drops every touch
-# and consumes every WAKE_DROPPED key, so the UI looks frozen and the panel
-# goes dark while audio keeps playing.  `svc power stayon true` only holds a
-# SCREEN_DIM lock while mIsPowered, and the 3DS reports a *discharging*
-# battery, so it is not enough.
-#
-# This smali helper polls IPowerManager.userActivity() every 5 s (which resets
-# the timeout and keeps the bright bit) and calls
-# IWindowManager.disableKeyguard() once.  It only uses interface methods whose
-# signatures are stable across the Android flavors --
-# userActivity(JZ)V, disableKeyguard(IBinder,String),
-# inKeyguardRestrictedInputMode()Z -- so the same jar works on every flavor.
-# It runs as root, so the DEVICE_POWER/DISABLE_KEYGUARD checks pass.
-# ---------------------------------------------------------------------------
-SMALI_JAR="$PORT/../tools/smali.jar"
-if [ -f "$SMALI_JAR" ] && command -v java >/dev/null 2>&1 && \
-   command -v zip >/dev/null 2>&1; then
-	SB="$(mktemp -d)"
-	cp "$PORT/initramfs/PortHelper.smali" "$SB/"
-	if ( cd "$SB" && java -jar "$SMALI_JAR" a . -o classes.dex >/dev/null 2>&1 ) && \
-	   ( cd "$SB" && zip -q -j porthelper.jar classes.dex ); then
-		install -m 644 "$SB/porthelper.jar" "$ROOT/bin/porthelper.jar"
-	fi
-	rm -rf "$SB"
-fi
-if [ -f "$ROOT/bin/porthelper.jar" ]; then
-	echo "    /bin/porthelper.jar installed (keep-awake + keyguard helper)"
-else
-	echo "    WARNING: could not build porthelper.jar (java/smali/zip missing); the screen will time out" >&2
-fi
 
 # ---------------------------------------------------------------------------
 # Android boot stage: the flavor's init binary plus its init.rc, patched for the
@@ -404,10 +365,9 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	python3 "$PORT/initramfs/patch-init-rc.py" "$ROOT/init.rc"
 	# The 3DS CM7 boot stage.
 	#
-	# The screen is kept on by `svc power stayon true` further down (the
-	# battery shim reports AC online); the notification shade is left as the
-	# normal, working CM7 behaviour.
-	# The Dalvik heap is already set in init.rc/default.prop by the flavor build.
+	# Android owns the screen timeout and the stock lock screen now; the
+	# notification shade is left as the normal, working CM7 behaviour.  The
+	# Dalvik heap is already set in init.rc/default.prop by the flavor build.
 	# Bring-up: wrap zygote/servicemanager/media in /bin/logwrap so their exit
 	# status, signal and stderr are not swallowed by init.
 	sed -i 's|^service zygote /system/bin/app_process |service zygote /bin/logwrap /system/bin/app_process |' "$ROOT/init.rc"
@@ -621,7 +581,7 @@ if [ "$ANDROID_FLAVOR" = "cm9" ]; then
 	# core, core-junit, bouncycastle, ext, framework, android.policy,
 	# services, apache-xml and filterfw (system/core/rootdir/init.rc:25).
 	# The generated /init hardcodes the Froyo BCP for the root pre-dexopt and
-	# the PortHelper/svc helper VMs; app_process refuses to start a VM whose
+	# the svc helper VM; app_process refuses to start a VM whose
 	# BCP does not match the framework jars, so rewrite all three sites.
 	sed -i 's|/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar|/system/framework/core.jar:/system/framework/core-junit.jar:/system/framework/bouncycastle.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar:/system/framework/apache-xml.jar:/system/framework/filterfw.jar|g' "$ROOT/init"
 	echo "    /init: ICS boot classpath (9 jars) for dexopt + helper VMs"

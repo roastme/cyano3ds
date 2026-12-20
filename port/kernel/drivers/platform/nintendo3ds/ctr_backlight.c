@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ctr_backlight.c - Nintendo 3DS LCD backlight (PWM) brightness
+ * ctr_backlight.c - Nintendo 3DS LCD backlight (PWM) and display power
  *
  * Part of the Android port to the Nintendo 3DS.
  *
@@ -22,9 +22,12 @@
  * register to be the brightness.
  *
  * The MCU owns the actual backlight power (MCU_REG_LCD_PWR, the TOP/BOT_BL
- * on/off bits used by ctr_lid.c).  This driver deliberately never touches
- * that register: it only scales the PWM that the MCU switches on.
- *
+ * on/off bits).  This driver is the single owner of that register now: the
+ * "nintendo,mcu" phandle gives us the same regmap the other MCU children use.
+ * Brightness 0 blanks both panels (MCU backlights off, then PWM disabled);
+ * brightness > 0 unblanks them (PWM and duty first, then the MCU backlight
+ * rails on, so the PMIC's open-circuit protection never sees a powered
+ * backlight with a stopped PWM).
  *
  * Power ordering (libn3ds/GodMode9 order):
  * libn3ds enables the backlight PWM *before* the MCU is told to switch the
@@ -32,15 +35,15 @@
  * backlight that is powered while its PWM is not running trips the PMIC's
  * open-circuit protection.  For the same reason a 0% duty (a constant-low
  * PWM output) must not be used while the panel is powered: level 0 is mapped
- * to the smallest non-zero duty instead.  Turning the screen off is the MCU /
- * lid path's job (ctr_lid.c, mach-ctr/pm.c), not this driver's.
+ * to the smallest non-zero duty instead, and a real blank is done by the MCU
+ * rails.  Android's lights HAL writes brightness 0 on screen off, so this is
+ * now the normal path (it used to be the lid driver's job) and the lid/PM
+ * suspend callbacks only *ensure* the panels are off through our helpers.
  *
- * The driver is passive: probe only reads the two banks and registers the
- * backlight class devices, so a boot without userspace still shows exactly
- * what the firmware set up.  The first write to a brightness file (or the
- * initramfs applying CYANO3DS/brightness) enables the PWM if the firmware
- * left it off and then sets the duty.  An unknown or absent LCD block is only
- * a warning, never a boot failure.
+ * The helpers are idempotent: ctr_lid.c and mach-ctr/pm.c may both call
+ * ctr_backlight_display_off()/on() around a suspend without stacking writes.
+ * "on" restores the display only when the last brightness write asked for a
+ * lit screen, so a refused suspend never relights an Android-blanked screen.
  */
 
 #include <linux/backlight.h>
@@ -48,8 +51,10 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/regmap.h>
 #include <linux/slab.h>
 
 #define DRV_NAME	"ctr-backlight"
@@ -82,6 +87,18 @@
 
 #define BL_MAX_BRIGHTNESS	255
 
+/* ---- MCU register 0x22 (the same regmap the lid/rtc/charger children use) ---- */
+#define MCU_REG_LCD_PWR		0x22
+#define  MCU_LCD_PWR_OFF	BIT(0)
+#define  MCU_LCD_PWR_ON		BIT(1)
+#define  MCU_LCD_BOT_BL_OFF	BIT(2)
+#define  MCU_LCD_BOT_BL_ON	BIT(3)
+#define  MCU_LCD_TOP_BL_OFF	BIT(4)
+#define  MCU_LCD_TOP_BL_ON	BIT(5)
+#define MCU_REG_POWER_STATE	0x0F
+#define  MCU_POWER_TOP_BL_ON	BIT(5)
+#define  MCU_POWER_BOT_BL_ON	BIT(6)
+
 struct ctr_backlight;
 
 struct ctr_bl_panel {
@@ -97,9 +114,17 @@ struct ctr_bl_panel {
 struct ctr_backlight {
 	struct device *dev;
 	void __iomem *regs;
+	struct regmap *mcu;	/* NULL when the DT has no nintendo,mcu phandle */
 	struct mutex lock;	/* serialises both banks' register writes */
 	struct ctr_bl_panel panels[2];
+
+	/* Desired state from userspace (Android) vs. current hardware state. */
+	bool desired_on;	/* last brightness was > 0 */
+	bool blanked;		/* MCU backlights off + PWM stopped */
+	bool lcd_power_off;	/* deep-sleep panel power rails off */
 };
+
+static struct ctr_backlight *ctr_bl_dev;
 
 static const struct {
 	const char *name;
@@ -173,15 +198,191 @@ static void ctr_bl_apply(struct ctr_bl_panel *p, unsigned int level)
 	p->applied = true;
 }
 
+/* Stop the PWM only *after* the MCU has switched the rails off. */
+static void ctr_bl_pwm_stop(struct ctr_bl_panel *p)
+{
+	struct ctr_backlight *bl = p->bl;
+	void __iomem *bank = bl->regs + p->off;
+	u32 pwm = readl(bank + ABL_PWM);
+
+	if (pwm & BL_PWM_EN)
+		writel(pwm & ~BL_PWM_EN, bank + ABL_PWM);
+}
+
+/*
+ * Restore the panel rails only, without touching backlights or PWM.  Used
+ * when Android wanted the screen off but deep sleep powered the panels down:
+ * the rails must come back before the next brightness write can unblank.
+ * Called with bl->lock held.
+ */
+static int ctr_bl_power_on_rails(struct ctr_backlight *bl)
+{
+	int ret;
+
+	if (!bl->lcd_power_off || !bl->mcu)
+		return 0;
+	ret = regmap_write(bl->mcu, MCU_REG_LCD_PWR, MCU_LCD_PWR_ON);
+	if (ret) {
+		dev_warn(bl->dev, "MCU LCD power-on failed: %d\n", ret);
+		return ret;
+	}
+	bl->lcd_power_off = false;
+	msleep(20);
+	return 0;
+}
+
+/*
+ * State machine over (lcd_power_off, blanked): each transition writes its MCU
+ * register at most once, so repeated calls from the lid callback, the power
+ * HAL and the platform resume are truly idempotent.  Called with bl->lock
+ * held.  first_err follows the lid driver's convention: do every step even
+ * when one fails and report the first failure, so the PM core can abort a
+ * suspend instead of sleeping with an unlanded write.
+ */
+static int ctr_bl_power(struct ctr_backlight *bl, bool on, bool deep)
+{
+	int i, ret, first_err = 0;
+	u8 mcu_val;
+
+	if (on) {
+		/* panel rails first (only if deep sleep powered them down) */
+		ret = ctr_bl_power_on_rails(bl);
+		if (ret)
+			first_err = ret;
+
+		if (bl->blanked) {
+			/* PWM + duty before the backlight rails: PMIC protection. */
+			for (i = 0; i < ARRAY_SIZE(bl->panels); i++)
+				if (bl->panels[i].applied)
+					ctr_bl_apply(&bl->panels[i],
+						     bl->panels[i].level);
+
+			if (bl->mcu) {
+				mcu_val = MCU_LCD_TOP_BL_ON | MCU_LCD_BOT_BL_ON;
+				ret = regmap_write(bl->mcu, MCU_REG_LCD_PWR,
+						   mcu_val);
+				if (ret) {
+					dev_warn(bl->dev,
+						 "MCU backlight-on failed: %d\n", ret);
+					if (!first_err)
+						first_err = ret;
+				} else {
+					bl->blanked = false;
+				}
+			} else {
+				bl->blanked = false;
+			}
+		}
+	} else {
+		if (!bl->blanked) {
+			if (bl->mcu) {
+				mcu_val = MCU_LCD_TOP_BL_OFF | MCU_LCD_BOT_BL_OFF;
+				ret = regmap_write(bl->mcu, MCU_REG_LCD_PWR,
+						   mcu_val);
+				if (ret) {
+					dev_warn(bl->dev,
+						 "MCU backlight-off failed: %d\n", ret);
+					first_err = ret;
+				} else {
+					bl->blanked = true;
+				}
+			} else {
+				/* PWM-only mode: no MCU rails to power down. */
+				bl->blanked = true;
+			}
+			/*
+			 * Stop the PWM only once the rails are really off.  If
+			 * the MCU write failed, blanked stays false: leave the
+			 * PWM running or the powered backlight trips the PMIC's
+			 * open-circuit protection.  first_err is returned.
+			 */
+			if (bl->blanked)
+				for (i = 0; i < ARRAY_SIZE(bl->panels); i++)
+					ctr_bl_pwm_stop(&bl->panels[i]);
+		}
+		/* Never cut panel rails before the backlights are confirmed off. */
+		if (deep && bl->blanked && !bl->lcd_power_off && bl->mcu) {
+			ret = regmap_write(bl->mcu, MCU_REG_LCD_PWR,
+					   MCU_LCD_PWR_OFF);
+			if (ret) {
+				dev_warn(bl->dev, "MCU LCD power-off failed: %d\n", ret);
+				if (!first_err)
+					first_err = ret;
+			} else {
+				bl->lcd_power_off = true;
+			}
+		}
+	}
+	return first_err;
+}
+
+/*
+ * Exported display-power helpers, called by ctr_lid.c around suspend.  All
+ * state is read and written under bl->lock, and ctr_bl_power() only performs
+ * transitions, so repeated calls never duplicate MCU/PWM writes.
+ */
+void ctr_backlight_display_off(bool deep)
+{
+	struct ctr_backlight *bl = ctr_bl_dev;
+
+	if (!bl)
+		return;
+	mutex_lock(&bl->lock);
+	if (!bl->blanked || (deep && !bl->lcd_power_off))
+		ctr_bl_power(bl, false, deep);
+	mutex_unlock(&bl->lock);
+}
+EXPORT_SYMBOL_GPL(ctr_backlight_display_off);
+
+void ctr_backlight_display_on(bool deep)
+{
+	struct ctr_backlight *bl = ctr_bl_dev;
+
+	if (!bl)
+		return;
+	mutex_lock(&bl->lock);
+	/* Already restored: lid and platform resume both call this helper. */
+	if (!bl->blanked && !bl->lcd_power_off)
+		goto out;
+	/* A screen Android turned off stays off across a refused suspend: only
+	 * bring the panel rails back so a later brightness write can unblank. */
+	if (!bl->desired_on) {
+		ctr_bl_power_on_rails(bl);
+		goto out;
+	}
+	ctr_bl_power(bl, true, bl->lcd_power_off || deep);
+out:
+	mutex_unlock(&bl->lock);
+}
+EXPORT_SYMBOL_GPL(ctr_backlight_display_on);
+
 static int ctr_bl_update_status(struct backlight_device *bd)
 {
 	struct ctr_bl_panel *p = bl_get_data(bd);
 	struct ctr_backlight *bl = p->bl;
+	unsigned int level = bd->props.brightness;
+	bool on = level > 0;
+	int ret = 0;
 
 	mutex_lock(&bl->lock);
-	ctr_bl_apply(p, bd->props.brightness);
+	if (on) {
+		if (bl->blanked || bl->lcd_power_off) {
+			/* Re-apply every applied panel before the rails go on. */
+			p->level = level;
+			p->applied = true;
+			ret = ctr_bl_power(bl, true, bl->lcd_power_off);
+		} else {
+			ctr_bl_apply(p, level);
+		}
+	} else {
+		/* Android screen off: blank both panels, do not leave PWM running. */
+		p->level = 0;
+		p->applied = true;
+		ret = ctr_bl_power(bl, false, false);
+	}
+	bl->desired_on = on;
 	mutex_unlock(&bl->lock);
-	return 0;
+	return ret;
 }
 
 static const struct backlight_ops ctr_bl_ops = {
@@ -190,10 +391,9 @@ static const struct backlight_ops ctr_bl_ops = {
 
 #ifdef CONFIG_PM_SLEEP
 /*
- * The screen-off sleep only switches the MCU backlights; the LCD block keeps
- * its registers.  A deep PDN sleep resets the graphics blocks, so put the
- * PWM back exactly as it was if anything lost it.  Never write unless a level
- * was actually applied, and never disturb the MCU/LCD power state.
+ * A deep PDN sleep resets the graphics blocks, so put the PWM back exactly
+ * as it was if anything lost it.  Never write unless a level was actually
+ * applied, and never disturb the MCU/LCD power state (the lid helper owns it).
  */
 static int ctr_bl_resume(struct device *dev)
 {
@@ -201,18 +401,20 @@ static int ctr_bl_resume(struct device *dev)
 	int i;
 
 	mutex_lock(&bl->lock);
-	for (i = 0; i < ARRAY_SIZE(bl->panels); i++) {
-		struct ctr_bl_panel *p = &bl->panels[i];
-		u32 pwm, duty;
+	if (bl->desired_on && !bl->blanked) {
+		for (i = 0; i < ARRAY_SIZE(bl->panels); i++) {
+			struct ctr_bl_panel *p = &bl->panels[i];
+			u32 pwm, duty;
 
-		if (!p->applied)
-			continue;
-		pwm = readl(bl->regs + p->off + ABL_PWM);
-		duty = readl(bl->regs + p->off + ABL_DUTY) & BL_PWM_DEN_MASK;
-		if (!(pwm & BL_PWM_EN) || duty != p->duty) {
-			dev_info(dev, "%s: restoring level %u after resume\n",
-				 p->name, p->level);
-			ctr_bl_apply(p, p->level);
+			if (!p->applied)
+				continue;
+			pwm = readl(bl->regs + p->off + ABL_PWM);
+			duty = readl(bl->regs + p->off + ABL_DUTY) & BL_PWM_DEN_MASK;
+			if (!(pwm & BL_PWM_EN) || duty != p->duty) {
+				dev_info(dev, "%s: restoring level %u after resume\n",
+					 p->name, p->level);
+				ctr_bl_apply(p, p->level);
+			}
 		}
 	}
 	mutex_unlock(&bl->lock);
@@ -226,7 +428,10 @@ static int ctr_bl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct ctr_backlight *bl;
+	struct device_node *mcu_np;
+	struct platform_device *mcu_pdev;
 	struct resource *res;
+	unsigned int power = 0;
 	int i, ret;
 
 	bl = devm_kzalloc(dev, sizeof(*bl), GFP_KERNEL);
@@ -235,6 +440,30 @@ static int ctr_bl_probe(struct platform_device *pdev)
 
 	bl->dev = dev;
 	mutex_init(&bl->lock);
+
+	/*
+	 * The MCU is a simple-mfd I2C device: its regmap hangs off the parent
+	 * device, which is what dev_get_regmap() on the children resolves.  A
+	 * missing phandle/regmap is only a warning: the PWM still works and a
+	 * boot without userspace keeps exactly what the firmware set up.
+	 */
+	mcu_np = of_parse_phandle(dev->of_node, "nintendo,mcu", 0);
+	if (mcu_np) {
+		mcu_pdev = of_find_device_by_node(mcu_np);
+		if (mcu_pdev) {
+			bl->mcu = dev_get_regmap(&mcu_pdev->dev, NULL);
+			put_device(&mcu_pdev->dev);
+		}
+		of_node_put(mcu_np);
+		/* The MFD/I2C client may not have probed yet: try again later. */
+		if (!bl->mcu)
+			return -EPROBE_DEFER;
+	}
+	if (!bl->mcu)
+		dev_warn(dev, "no nintendo,mcu regmap: PWM-only mode (no panel blanking)\n");
+	else if (!regmap_read(bl->mcu, MCU_REG_POWER_STATE, &power))
+		bl->desired_on = !!(power & (MCU_POWER_TOP_BL_ON |
+					     MCU_POWER_BOT_BL_ON));
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!res)
@@ -249,9 +478,11 @@ static int ctr_bl_probe(struct platform_device *pdev)
 		return PTR_ERR(bl->regs);
 
 	platform_set_drvdata(pdev, bl);
+	ctr_bl_dev = bl;
 
-	dev_info(dev, "3DS LCD backlight at %pR (%u ABL banks)\n",
-		 res, (unsigned int)ARRAY_SIZE(ctr_bl_layout));
+	dev_info(dev, "3DS LCD backlight at %pR (%u ABL banks, %s)\n",
+		 res, (unsigned int)ARRAY_SIZE(ctr_bl_layout),
+		 bl->mcu ? "MCU display power" : "PWM only");
 
 	for (i = 0; i < ARRAY_SIZE(bl->panels); i++) {
 		struct ctr_bl_panel *p = &bl->panels[i];
@@ -276,6 +507,7 @@ static int ctr_bl_probe(struct platform_device *pdev)
 		duty &= BL_PWM_DEN_MASK;
 		p->level = known ? ctr_bl_level_from_duty(duty, period) : 0;
 		props.brightness = p->level;
+		p->applied = known;
 
 		dev_info(dev,
 			 "%s: duty@+%#x=%u pwm@+%#x=%#x (period %u, %s) -> level %u/%u\n",
@@ -301,6 +533,12 @@ static int ctr_bl_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static int ctr_bl_remove(struct platform_device *pdev)
+{
+	ctr_bl_dev = NULL;
+	return 0;
+}
+
 static const struct of_device_id ctr_bl_of_match[] = {
 	{ .compatible = "nintendo,3ds-backlight" },
 	{ }
@@ -309,6 +547,7 @@ MODULE_DEVICE_TABLE(of, ctr_bl_of_match);
 
 static struct platform_driver ctr_bl_driver = {
 	.probe = ctr_bl_probe,
+	.remove = ctr_bl_remove,
 	.driver = {
 		.name = DRV_NAME,
 		.of_match_table = ctr_bl_of_match,
@@ -317,6 +556,6 @@ static struct platform_driver ctr_bl_driver = {
 };
 module_platform_driver(ctr_bl_driver);
 
-MODULE_DESCRIPTION("Nintendo 3DS LCD backlight (PWM) brightness");
+MODULE_DESCRIPTION("Nintendo 3DS LCD backlight (PWM) and display power");
 MODULE_LICENSE("GPL");
 MODULE_ALIAS("platform:" DRV_NAME);

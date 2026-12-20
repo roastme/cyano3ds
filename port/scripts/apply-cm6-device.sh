@@ -146,6 +146,9 @@ python3 "$REPO/port/scripts/fix-cm-init-rc.py" "$CM6_DIR" cm6
 # camera: build CameraHardwareN3ds into libcameraservice in-tree
 # (RGB565 preview patch on stock Froyo CameraService.cpp).
 python3 "$REPO/port/scripts/fix-cm6-camera.py" "$CM6_DIR"
+# lid -> normal Android sleep/wake (EV_SW/SW_LID is now reported by the
+# kernel), and a final log/data flush from the power menu before shutdown.
+python3 "$REPO/port/scripts/fix-cm-sleep.py" "$CM6_DIR" cm6
 
 say "12/12 verify [3ds] source markers"
 # Fail here, before any compile, if a patcher did not apply.

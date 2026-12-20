@@ -759,4 +759,78 @@ with tempfile.TemporaryDirectory() as td:
     run_expect_failure(["python3", str(SCRIPTS / "scan-cm-source.py"),
                         str(fresh), "cm5"])
 
+# --- apply-kernel-port.sh: phone-sleep inline patches ------------------------
+# The wakelock/RTC-alarm/I2C changes are inline heredocs rather than a
+# standalone script.  Extract the block and run it twice on a minimal fixture
+# carrying every anchor, exactly like apply-kernel-port.sh does on a kernel
+# tree; the second run must leave every file byte-identical.
+apply = read(SCRIPTS / "apply-kernel-port.sh")
+start = apply.find("# Phone-like sleep:")
+end = apply.find("# Cameras:", start)
+check(start >= 0 and end > start, "phone-sleep patch block missing from apply-kernel-port.sh")
+block = apply[start:end]
+py = block[block.find("<<'PY'") + len("<<'PY'"):block.rfind("\nPY")]
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    write(root, "include/linux/suspend.h", "#endif /* _LINUX_SUSPEND_H */\n")
+    write(root, "kernel/power/main.c",
+          "\tstate = decode_state(buf, n);\n\tif (state < PM_SUSPEND_MAX) {}\n")
+    write(root, "drivers/platform/nintendo3ds/mcu/intc.c",
+          "\t//REGMAP_IRQ_REG_LINE(8, 8), // charger removed\n"
+          "\t//REGMAP_IRQ_REG_LINE(9, 8), // charger plugged in\n"
+          "\t//REGMAP_IRQ_REG_LINE(10, 8), // rtc alarm\n")
+    write(root, "drivers/platform/nintendo3ds/mcu/rtc.c",
+          "struct ctr_rtc {\n\tstruct regmap *map;\n\tunsigned io_addr;\n};\n"
+          "\nstatic const struct rtc_class_ops ctr_rtc_ops = {\n"
+          "\t.read_time = ctr_rtc_get_time,\n"
+          "\t.set_time = ctr_rtc_set_time,\n};\n"
+          "\nstatic int ctr_rtc_probe(void)\n{\n\trtc->io_addr = io_addr;\n}\n"
+          "static int ctr_rtc_remove(struct platform_device *pdev)\n"
+          "{\n\treturn 0;\n}\n")
+    write(root, "drivers/platform/nintendo3ds/mcu/charger.c",
+          "#include <linux/workqueue.h>\n"
+          "struct ctr_charger {\n\tstruct regmap *map;\n};\n"
+          "\tcharger->map = map;\n\tcharger->io_addr = io_addr;\n"
+          "\t\t\tmemcpy(charger->last, data, sizeof(data));\n"
+          "\t\t\tcharger->have_last = true;\n"
+          "\tif (charger)\n\t\tcancel_delayed_work_sync(&charger->work);\n")
+    write(root, "drivers/platform/nintendo3ds/ctr_i2c.c",
+          "#include <linux/platform_device.h>\n"
+          "struct ctr_i2c {\n\tunsigned irq;\n\tvoid __iomem *base;\n\n"
+          "\twait_queue_head_t wq;\n\tstruct i2c_adapter adap;\n};\n"
+          "\tadap->algo_data\t= i2c;\n"
+          "static int ctr_i2c_remove(struct platform_device *pdev)\n"
+          "{\n\tstruct ctr_i2c *i2c = platform_get_drvdata(pdev);\n"
+          "\t\t.name\t= DRIVER_NAME,\n")
+    write(root, "drivers/platform/nintendo3ds/ctr_spi.c",
+          "#include <linux/platform_device.h>\n"
+          "static int ctr_spi_remove(struct platform_device *pdev)\n{\n}\n"
+          "\t\t.name\t= DRIVER_NAME,\n")
+    digests = []
+    for attempt in (1, 2):
+        r = run(["python3", "-", str(root)], input=py, timeout=30)
+        check(r.returncode == 0,
+              f"phone-sleep patch block failed on run {attempt}: "
+              f"{r.stderr.strip() or r.stdout.strip()}")
+        digests.append(digest(root))
+    check(digests[0] == digests[1],
+          "phone-sleep patch block changed files on its second run")
+    s = (root / "drivers/platform/nintendo3ds/mcu/rtc.c").read_text()
+    check(s.count("int ctr_rtc_set_alarm(") == 1 and
+          "read_alarm = ctr_rtc_read_alarm" in s,
+          "RTC alarm patch did not apply exactly once")
+    s = (root / "drivers/platform/nintendo3ds/mcu/intc.c").read_text()
+    check("REGMAP_IRQ_REG_LINE(10, 8), // rtc alarm (cyano3ds wake source)" in s and
+          "//REGMAP_IRQ_REG_LINE(10, 8)" not in s,
+          "RTC alarm IRQ line was not unmasked in intc.c")
+    for name in ("ctr_i2c.c", "ctr_spi.c"):
+        s = (root / "drivers/platform/nintendo3ds" / name).read_text()
+        check("resume_early" in s and "SIMPLE_DEV_PM_OPS" not in s,
+              f"{name} must restore the bus in resume_early, not normal resume")
+    s = (root / "kernel/power/main.c").read_text()
+    check("ctr_pm_cancel_suspend_request" in s and
+          'sysfs_streq(buf, "on")' in s and
+          "state == PM_SUSPEND_ON" not in s,
+          "state_store must match a literal on, not decode_state()'s fallback")
+
 done()

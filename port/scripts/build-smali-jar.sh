@@ -8,8 +8,8 @@
 #
 # Usage:  bash port/scripts/build-smali-jar.sh
 #
-# After this, mkinitramfs.sh can build porthelper.jar (the keep-awake helper).
-# Without it the initramfs still builds, but the screen will time out on device.
+# smali.jar is a general tool for assembling/editing Android dex files; the
+# initramfs no longer uses it (PortHelper is gone, Android owns the screen).
 
 set -euo pipefail
 

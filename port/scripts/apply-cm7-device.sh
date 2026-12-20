@@ -118,6 +118,9 @@ python3 "$REPO/port/scripts/fix-cm-init-dev-mount.py" "$CM7_DIR"
 python3 "$REPO/port/scripts/fix-cm-init-rc.py" "$CM7_DIR" cm7
 # camera: build CameraHardwareN3ds into libcameraservice in-tree.
 python3 "$REPO/port/scripts/fix-cm7-camera.py" "$CM7_DIR"
+# lid -> normal Android sleep/wake (EV_SW/SW_LID is now reported by the
+# kernel), and a final log/data flush from the power menu before shutdown.
+python3 "$REPO/port/scripts/fix-cm-sleep.py" "$CM7_DIR" cm7
 
 say "4/5  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"

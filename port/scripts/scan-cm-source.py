@@ -51,6 +51,29 @@ INSTALLD = _check("frameworks/base/cmds/installd/commands.c",
 SMP = _check("bionic/libc/private/bionic_tls.h",
              all_of=("[3ds-smp-armv6k]",))
 
+# fix-cm-sleep.py markers: the 3DS shell lid is routed through Android's
+# sleep/wake flow and the power menu runs the final log/data flush.  Froyo
+# keeps PhoneWindowManager at frameworks/policies/base/phone/..., Gingerbread
+# at frameworks/base/policy/src/...; ShutdownThread is shared.
+LID_SLEEP = "[3ds] lid sleep via PowerManager"
+LID_CONFIG = "[3ds] lid does not drive keyboard/rotation"
+SHUTDOWN = "[3ds] pre-shutdown via Runtime.exec"
+PWM_CM6 = ("frameworks/policies/base/phone/com/android/internal/policy/impl/"
+           "PhoneWindowManager.java")
+PWM_CM7 = ("frameworks/base/policy/src/com/android/internal/policy/impl/"
+           "PhoneWindowManager.java")
+SHUTDOWN_JAVA = ("frameworks/base/core/java/com/android/internal/app/"
+                 "ShutdownThread.java")
+
+SLEEP_CM6 = [
+    _check(PWM_CM6, all_of=(LID_SLEEP, LID_CONFIG)),
+    _check(SHUTDOWN_JAVA, all_of=(SHUTDOWN,)),
+]
+SLEEP_CM7 = [
+    _check(PWM_CM7, all_of=(LID_SLEEP, LID_CONFIG)),
+    _check(SHUTDOWN_JAVA, all_of=(SHUTDOWN,)),
+]
+
 INIT_RC = {
     "cm6": _check("system/core/rootdir/init.rc",
                  all_of=("Android-3DS port additions (Froyo)",
@@ -95,7 +118,7 @@ CHECKS_CM6 = [
     _check("frameworks/base/camera/libcameraservice/Android.mk",
            all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
                    "-DN3DS_FROYO", "libjpeg")),
-]
+] + SLEEP_CM6
 
 CHECKS_CM7 = [
     SU,
@@ -120,7 +143,7 @@ CHECKS_CM7 = [
     _check("frameworks/base/services/camera/libcameraservice/Android.mk",
            all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
                    "libjpeg")),
-]
+] + SLEEP_CM7
 
 # CM9 is parked: mechanical cleanup only - the init source patches.
 CHECKS_CM9 = [

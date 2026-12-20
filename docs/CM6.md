@@ -172,6 +172,33 @@ source instead.
 
 Verified in 3Beans: stock `Term.apk` opens LatinIME after the patch.
 
+## Sleep, power and the screen
+
+Froyo owns the screen timeout and the slide lock screen here. The default
+timeout (60 s) and any value set in Settings are left alone; a timeout or a
+short POWER press blanks both panels and shows the stock keyguard. POWER,
+HOME, L and a lid open wake to it (touch does not wake, as on stock Android).
+`qwerty.kl` maps the MCU POWER button with `WAKE`, so
+`PhoneWindowManager` handles short press (sleep/wake) and long press (power
+menu); the MCU hardware long-hold remains the emergency force-off.
+
+`CYANO3DS/screen-timeout` (milliseconds, or `-1` for never) is an explicit
+override written into `settings.db` before Android starts, or after
+`bootCompleted` on a fresh first boot. With no card flag the saved/user value
+is never overwritten. Charging does not block sleep:
+`stay_on_while_plugged_in` is migrated to `0` once (marker
+`/data/.cyano3ds_stayon_reset`); a user can enable stay-awake later and it is
+kept on subsequent boots.
+
+Before each real suspend the kernel calls `/bin/presuspend` through the lid
+driver's `presuspend_hook` to flush logs and `/data` to the card (same 120 s
+bound as the old lid hook, no wake lock). The lid sensor is armed with
+`lid_enabled=1` about 15 s after `bootCompleted`. Android's power menu ends
+in `/bin/pre-shutdown`, which flushes logs/data, syncs and powers off without
+repeating the `ACTION_SHUTDOWN` broadcast or process-kill loop. Deep PDN sleep
+is the default with light sleep only as a debug fallback; the hardware
+restore path still needs validation (3Beans does not model it).
+
 ## Known issues
 
 - The home screen shows a "Problem loading widget" toast: a stock widget's

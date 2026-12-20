@@ -4,7 +4,7 @@
 Boot probes that could hang before Android starts are timeout-bounded
 and the hardware inventory is diag-only; Android init's exit status is
 its own (wrapper subshell + fifo, not tee's); the FAT-only /data saver
-syncs before tarring and the lid hook out-waits it (then kills it
+syncs before tarring and the pre-suspend hook out-waits it (then kills it
 instead of suspending mid-write); the installer dies on a failed /data
 seed, size-checks parallel-inflate chunks, and discovers the card by
 glob like the production init; mksd.sh and the build-cm*-source.sh pack
@@ -64,9 +64,28 @@ check(df is not None and "$BB sync" in df.split("changed()")[0],
 if df:
     check("[ $i -ge 60 ]" in df, "dataflush lid-close flock wait is not 60 s")
 
-hook = heredoc(init, "lid-sleep-hook")
+hook = heredoc(init, "presuspend")
 check(hook is not None and "[ $i -lt 120 ]" in hook and "kill -9 $pid" in hook,
-      "lid-sleep-hook does not out-wait then kill the saver")
+      "/bin/presuspend does not out-wait then kill the saver")
+check(hook is not None and "/bin/dataflush presuspend" in hook,
+      "/bin/presuspend does not save /data with the presuspend reason")
+check('for f in kmsg.log android-log.txt' in hook and
+      'mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f' in hook,
+      "/bin/presuspend does not flush the logs to the card with tmp+rename")
+check("/bin/presuspend" in init and "presuspend_hook" in init,
+      "the generic pre-suspend hook is not wired into the lid driver's presuspend_hook")
+check("lid-sleep-hook" not in init and "sleep_on_close" not in init and
+      "sleep_hook" not in init,
+      "the old lid sleep hook/sysfs names are still referenced in /init")
+
+# Final shutdown from Android's power menu: flush + sync + poweroff, with no
+# duplicate ACTION_SHUTDOWN broadcast / process-kill loop (Android does those).
+pre = heredoc(init, "pre-shutdown")
+check(pre is not None and "/bin/dataflush shutdown" in pre and "sync" in pre and
+      "poweroff -f" in pre,
+      "/bin/pre-shutdown does not flush /data, sync and power off")
+check(pre is not None and "ACTION_SHUTDOWN" not in pre and "kill -" not in pre,
+      "/bin/pre-shutdown still broadcasts/kills like the legacy shutdown helper")
 
 if have("busybox") and hook:
     with tempfile.TemporaryDirectory() as td:
@@ -80,13 +99,13 @@ if have("busybox") and hook:
         body = (hook.replace("/bin/dataflush", str(stub))
                       .replace("/mnt/sd/CYANO3DS/", f"{td}/sd/CYANO3DS/")
                       .replace("/mnt/probe/", f"{td}/probe/"))
-        hp = td / "lid-sleep-hook"
+        hp = td / "presuspend"
         hp.write_text(body)
         t0 = time.time()
         r = run(["busybox", "sh", str(hp)], timeout=30)
-        check(r.returncode == 0, f"lid-sleep-hook failed: {r.stderr[:200]}")
+        check(r.returncode == 0, f"presuspend failed: {r.stderr[:200]}")
         check(time.time() - t0 >= 3 and marker.exists(),
-              "lid-sleep-hook did not wait for the saver to finish")
+              "presuspend did not wait for the saver to finish")
 
 # --- installer ----------------------------------------------------------------
 inst = read(PORT / "installer/init.sh")

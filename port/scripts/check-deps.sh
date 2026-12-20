@@ -67,9 +67,6 @@ check_initramfs() {
 		*) need_cmd qemu-arm-static qemu-user-static ;;
 	esac
 	need_cmd cpio cpio
-	if ! command -v java >/dev/null 2>&1 || ! command -v zip >/dev/null 2>&1; then
-		notes+=("java and zip are optional: without them porthelper.jar is not built and the screen times out (apt: default-jre-headless zip)")
-	fi
 	if ! command -v arm-linux-gnueabi-gcc >/dev/null 2>&1; then
 		notes+=("arm-linux-gnueabi-gcc is needed for the static test tools (see check-deps.sh kernel)")
 	fi

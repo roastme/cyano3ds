@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Make a short power-button press switch the console off.
+"""Make Android's power-off (power menu / pre-shutdown) switch the console off.
 
 The 3DS MCU powers the console down when bit 0 of register 0x20 is set; the
 device tree already models that as the "Power off" regulator
@@ -15,8 +15,8 @@ Two changes:
     i.e. the MCU power-down bit.
   * nintendo3ds.dtsi: mark poweroff-regulator@20 system-power-controller.
 
-The userspace side (powerkey, in the initramfs) calls reboot(RB_POWER_OFF) when
-it sees KEY_POWER on the mcu_buttons input device.
+The userspace side (Android's power menu -> /bin/pre-shutdown, or the legacy
+/bin/shutdown helper) calls reboot(RB_POWER_OFF)/poweroff -f.
 
 Idempotent.  Applies to the linux-3ds tree.
 """

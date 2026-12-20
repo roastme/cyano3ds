@@ -1,68 +1,58 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * ctr_lid.c - Nintendo 3DS shell (lid) switch: sleep mode on lid close
+ * ctr_lid.c - Nintendo 3DS shell (lid) switch: sensor and sleep wake source
  *
  * Part of the Android port to the Nintendo 3DS.
  *
- * Closing the shell puts the console to sleep and opening it wakes it, like
- * the 3DS system software and open_agb_firm's lid sleep (Dominik Leicht,
- * profi200/open_agb_firm PR 295).  The MCU raises "shell closed" (bit 5) and
- * "shell opened" (bit 6) interrupts and reports the current state in bit 1 of
- * register 0x0F (set while open).
+ * The MCU raises "shell closed" (bit 5) and "shell opened" (bit 6) interrupts
+ * and reports the current state in bit 1 of register 0x0F (set while open).
+ * Android, not this driver, owns screen-off/lock-screen: we register an EV_SW
+ * / SW_LID input device so PhoneWindowManager can route a close/open through
+ * PowerManagerService.  There is deliberately no pm_suspend() on the lid IRQ.
  *
- * On close this driver suspends the system (pm_suspend(PM_SUSPEND_MEM)); the
- * platform code in arch/arm/mach-ctr/pm.c then sleeps until the MCU
- * interrupt line says "shell opened".  By default that is a screen-off sleep
- * (backlights off, CPU in WFI); with ctr_deep_sleep=1 on the kernel command
- * line it quiesces the graphics hardware and enters whole-system PDN sleep
- * (experimental: deep sleep does not wake on hardware yet).
+ * What this driver still owns is the hardware side of a suspend:
+ *   suspend: MCU interrupts masked to the wake sources (shell open only when
+ *            the lid is shut; POWER/POWER_HELD/HOME/HOME_REL as well when it
+ *            is open, since Android started the suspend), pending interrupts
+ *            acknowledged, power LED "sleep" pattern, (deep only) the
+ *            SYS_PWR "entering sleep" notice, and the display helpers that
+ *            blank both panels;
+ *   resume:  power LED automatic, (deep only) SYS_PWR notice cleared, MCU mask
+ *            restored, and the display helpers called -- they only relight a
+ *            screen the last brightness write asked to have on.
  *
- * Its suspend/resume callbacks do the MCU part of the sleep sequence, which
- * needs I2C and so has to run before the platform code:
- *   suspend: MCU interrupts masked down to "shell opened", backlights off,
- *            (deep sleep only: LCDs off), power LED "sleep" (breathing)
- *            pattern, pending MCU interrupts cleared, (deep sleep only:
- *            MCU_REG_SYS_PWR bit 4, "entering sleep");
- *   resume:  power LED back to automatic, (deep sleep only: LCDs on),
- *            backlights on, MCU interrupt mask restored.
- * They run for every suspend, including "echo mem > /sys/power/state".
+ * The LCD/backlight acknowledgements (bits 24-29) must never be unmasked:
+ * they fire milliseconds after our own writes and would wake the console
+ * instantly.  Mask to handled events and clear pending interrupts last.
  *
- * Masking matters: the MCU acknowledges LCD-power/backlight changes with
- * interrupts (bits 24-29) shortly after the write. Those bits are not
- * known to the kernel's MCU controller, so they stay unmasked and would
- * wake the console milliseconds into sleep. Mask to handled events only
- * and clear pending interrupts last (as open_agb_firm does).
- *
- * Before the first sleep of each lid close the driver can run a userspace
- * helper (sysfs "sleep_hook", e.g. the /data flush of the Android port) and
- * waits for it to finish.  The helper must bound its own run time.
- *
- * The lid is deliberately NOT reported to Android as SW_LID: Gingerbread
- * treats SW_LID as a keyboard slider (PhoneWindowManager: lid open forces
- * config_lidOpenRotation and the hard keyboard state), not as a sleep
- * trigger.  State and control are in sysfs instead:
+ * sysfs:
  *   closed          (ro) 1 while the shell is closed
- *   sleep_on_close  (rw) 1 arms lid sleep; 0 at boot, the bring-up init
- *                   arms it 15 s after Android has finished booting
- *   sleep_hook      (rw) absolute path of a program to run before sleeping
- *                        on lid close (empty: none)
+ *   lid_enabled     (rw) 0 at boot; when written 1 the current SW_LID state
+ *                        is emitted immediately.  A console booted with the
+ *                        lid shut can finish starting Android before the
+ *                        framework starts listening.
+ *   presuspend_hook (rw) absolute path run from the PM_SUSPEND_PREPARE
+ *                        notifier (before tasks are frozen) unless a sysfs
+ *                        wakelock is active; empty means none.
  */
 
 #define DRIVER_NAME "3dsmcu-lid"
 #define pr_fmt(fmt) DRIVER_NAME ": " fmt
 
 #include <linux/delay.h>
+#include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/umh.h>
-#include <linux/workqueue.h>
 
 #define MCU_REG_POWER_STATE	0x0F
 #define  MCU_POWER_SHELL_OPEN	BIT(1)
@@ -74,38 +64,37 @@
 #define  MCU_IRQ_POWER_HELD	BIT(1)	/* power button held */
 #define  MCU_IRQ_HOME		BIT(2)	/* home button press */
 #define  MCU_IRQ_HOME_REL	BIT(3)	/* home button release */
+#define  MCU_IRQ_CHARGER_REMOVED BIT(8)	/* AC adapter removed */
+#define  MCU_IRQ_CHARGER_PLUGGED BIT(9)	/* AC adapter plugged in */
+#define  MCU_IRQ_RTC_ALARM	BIT(10)	/* MCU RTC alarm (mcu/intc.c line 10) */
 #define MCU_IRQ_REGS		4
 #define MCU_REG_SYS_PWR		0x20
 #define  MCU_SYS_PWR_SLEEP	BIT(4)
-#define MCU_REG_LCD_PWR		0x22
-#define  MCU_LCD_PWR_OFF	BIT(0)
-#define  MCU_LCD_PWR_ON		BIT(1)
-#define  MCU_LCD_BOT_BL_OFF	BIT(2)
-#define  MCU_LCD_BOT_BL_ON	BIT(3)
-#define  MCU_LCD_TOP_BL_OFF	BIT(4)
-#define  MCU_LCD_TOP_BL_ON	BIT(5)
 #define MCU_REG_PWR_LED		0x29
 #define  MCU_PWR_LED_AUTO	0
 #define  MCU_PWR_LED_SLEEP	2
 
+/* ctr_backlight.c: single owner of MCU LCD/backlight power */
+void ctr_backlight_display_off(bool deep);
+void ctr_backlight_display_on(bool deep);
 /* arch/arm/mach-ctr/pm.c: whole-system PDN sleep rather than screen-off sleep */
 bool ctr_pm_sleep_is_deep(void);
-
-/* log only the first few refused suspends of one lid close */
-#define LID_SLEEP_WARNINGS	5
+/* LCD block/panel-controller reset; uses I2C, so only from these callbacks */
+void ctr_pm_lcd_deinit(void);
+void ctr_pm_lcd_init(void);
 
 struct ctr_lid {
 	struct device *dev;
 	struct regmap *map;
-	struct work_struct sleep_work;
+	struct input_dev *input;
 	struct mutex hook_lock;
-	char sleep_hook[128];
+	char presuspend_hook[128];
 	int irq_close, irq_open;
 	bool closed;
-	bool sleep_on_close;
+	bool lid_enabled;
 	bool irq_mask_saved;
-	bool screen_off;	/* the MCU screen-off half has been applied */
 	u8 irq_mask[MCU_IRQ_REGS];
+	struct notifier_block pm_nb;
 };
 
 static bool ctr_lid_read_closed(struct ctr_lid *lid)
@@ -117,6 +106,14 @@ static bool ctr_lid_read_closed(struct ctr_lid *lid)
 	return !(v & MCU_POWER_SHELL_OPEN);
 }
 
+static void ctr_lid_report(struct ctr_lid *lid)
+{
+	if (!lid->input)
+		return;
+	input_report_switch(lid->input, SW_LID, READ_ONCE(lid->closed) ? 1 : 0);
+	input_sync(lid->input);
+}
+
 static void ctr_lid_update(struct ctr_lid *lid)
 {
 	bool closed = ctr_lid_read_closed(lid);
@@ -125,6 +122,10 @@ static void ctr_lid_update(struct ctr_lid *lid)
 		WRITE_ONCE(lid->closed, closed);
 		dev_info(lid->dev, "shell %s\n", closed ? "closed" : "opened");
 		sysfs_notify(&lid->dev->kobj, NULL, "closed");
+		/* A wake event cancels any autosleep/retry in progress. */
+		pm_wakeup_event(lid->dev, 0);
+		if (READ_ONCE(lid->lid_enabled))
+			ctr_lid_report(lid);
 	}
 }
 
@@ -135,89 +136,21 @@ static void ctr_lid_run_hook(struct ctr_lid *lid)
 		"PATH=/sbin:/bin:/usr/sbin:/usr/bin:/system/bin",
 		NULL
 	};
-	char path[sizeof(lid->sleep_hook)];
-	char *argv[] = { path, "lid-close", NULL };
+	char path[sizeof(lid->presuspend_hook)];
+	char *argv[] = { path, "presuspend", NULL };
 	int ret;
 
 	mutex_lock(&lid->hook_lock);
-	strscpy(path, lid->sleep_hook, sizeof(path));
+	strscpy(path, lid->presuspend_hook, sizeof(path));
 	mutex_unlock(&lid->hook_lock);
 	if (!path[0])
 		return;
 
 	ret = call_usermodehelper(path, argv, envp, UMH_WAIT_PROC);
-	dev_info(lid->dev, "sleep hook %s returned %d\n", path, ret);
-}
-
-static int ctr_lid_screen_off(struct ctr_lid *lid);
-static int ctr_lid_screen_on(struct ctr_lid *lid);
-
-static void ctr_lid_sleep_work(struct work_struct *work)
-{
-	struct ctr_lid *lid = container_of(work, struct ctr_lid, sleep_work);
-	int tries = 0, ret;
-
-	if (READ_ONCE(lid->closed) && READ_ONCE(lid->sleep_on_close)) {
-		ctr_lid_run_hook(lid);
-		ctr_lid_update(lid);
-	}
-
-	while (READ_ONCE(lid->closed) && READ_ONCE(lid->sleep_on_close)) {
-		/*
-		 * Android early suspend: a held wakelock means userspace still
-		 * needs the CPU, but the shell is shut, so take the screen off
-		 * now (the same MCU half the suspend callback uses) and wait.
-		 * pm.c also refuses a suspend in this case; doing it here keeps
-		 * the panel off instead of letting the error path light it up.
-		 * Releasing (or timing out) the last lock lets the same loop
-		 * enter a real suspend below.
-		 */
-		if (pm_wakelocks_active()) {
-			ret = ctr_lid_screen_off(lid);
-
-			dev_info(lid->dev,
-				 "shell closed: wakelock held, screen off only\n");
-			if (ret)
-				dev_warn(lid->dev,
-					 "screen-off sequence failed: %d (see above; retrying on real suspend)\n",
-					 ret);
-			while (READ_ONCE(lid->closed) &&
-			       READ_ONCE(lid->sleep_on_close) &&
-			       pm_wakelocks_active()) {
-				msleep(500);
-				ctr_lid_update(lid);
-			}
-			if (!READ_ONCE(lid->closed) ||
-			    !READ_ONCE(lid->sleep_on_close)) {
-				ctr_lid_screen_on(lid);
-				break;
-			}
-			/* last lock released: fall through into real suspend */
-			tries = 0;
-		}
-
-		dev_info(lid->dev, "shell closed: entering sleep mode\n");
-		ret = pm_suspend(PM_SUSPEND_MEM);
-		if (ret) {
-			/*
-			 * Keep trying while the shell stays closed: giving up
-			 * would leave the console awake, screens lit, in a bag.
-			 */
-			if (++tries <= LID_SLEEP_WARNINGS)
-				dev_warn(lid->dev, "sleep refused (%d), retrying\n",
-					 ret);
-			msleep(tries <= LID_SLEEP_WARNINGS ? 1000 : 5000);
-		} else {
-			tries = 0;
-			/*
-			 * Woken by the shell or by another MCU event (HOME,
-			 * power).  Let the MCU interrupt thread deliver it, then
-			 * go back to sleep only if the shell is still closed.
-			 */
-			msleep(500);
-		}
-		ctr_lid_update(lid);
-	}
+	if (ret)
+		dev_warn(lid->dev, "presuspend hook %s failed: %d\n", path, ret);
+	else
+		dev_info(lid->dev, "presuspend hook %s returned %d\n", path, ret);
 }
 
 static irqreturn_t ctr_lid_irq(int irq, void *data)
@@ -225,13 +158,6 @@ static irqreturn_t ctr_lid_irq(int irq, void *data)
 	struct ctr_lid *lid = data;
 
 	ctr_lid_update(lid);
-	if (READ_ONCE(lid->closed)) {
-		if (READ_ONCE(lid->sleep_on_close))
-			queue_work(system_unbound_wq, &lid->sleep_work);
-	} else {
-		/* abort a suspend that is still in progress */
-		pm_wakeup_hard_event(lid->dev);
-	}
 	return IRQ_HANDLED;
 }
 
@@ -244,17 +170,17 @@ static ssize_t closed_show(struct device *dev, struct device_attribute *attr,
 }
 static DEVICE_ATTR_RO(closed);
 
-static ssize_t sleep_on_close_show(struct device *dev,
-				   struct device_attribute *attr, char *buf)
+static ssize_t lid_enabled_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
 {
 	struct ctr_lid *lid = dev_get_drvdata(dev);
 
-	return sysfs_emit(buf, "%d\n", READ_ONCE(lid->sleep_on_close));
+	return sysfs_emit(buf, "%d\n", READ_ONCE(lid->lid_enabled));
 }
 
-static ssize_t sleep_on_close_store(struct device *dev,
-				    struct device_attribute *attr,
-				    const char *buf, size_t count)
+static ssize_t lid_enabled_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
 {
 	struct ctr_lid *lid = dev_get_drvdata(dev);
 	bool on;
@@ -262,54 +188,73 @@ static ssize_t sleep_on_close_store(struct device *dev,
 
 	if (ret)
 		return ret;
-	WRITE_ONCE(lid->sleep_on_close, on);
-	if (on && READ_ONCE(lid->closed))
-		queue_work(system_unbound_wq, &lid->sleep_work);
+	WRITE_ONCE(lid->lid_enabled, on);
+	if (on) {
+		/* The framework may have attached while the lid was shut. */
+		ctr_lid_update(lid);
+		ctr_lid_report(lid);
+	}
 	return count;
 }
-static DEVICE_ATTR_RW(sleep_on_close);
+static DEVICE_ATTR_RW(lid_enabled);
 
-static ssize_t sleep_hook_show(struct device *dev,
-			       struct device_attribute *attr, char *buf)
+static ssize_t presuspend_hook_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
 {
 	struct ctr_lid *lid = dev_get_drvdata(dev);
 	ssize_t ret;
 
 	mutex_lock(&lid->hook_lock);
-	ret = sysfs_emit(buf, "%s\n", lid->sleep_hook);
+	ret = sysfs_emit(buf, "%s\n", lid->presuspend_hook);
 	mutex_unlock(&lid->hook_lock);
 	return ret;
 }
 
-static ssize_t sleep_hook_store(struct device *dev,
-				struct device_attribute *attr,
-				const char *buf, size_t count)
+static ssize_t presuspend_hook_store(struct device *dev,
+				     struct device_attribute *attr,
+				     const char *buf, size_t count)
 {
 	struct ctr_lid *lid = dev_get_drvdata(dev);
 	size_t len = count;
 
 	while (len && (buf[len - 1] == '\n' || buf[len - 1] == ' '))
 		len--;
-	if (len >= sizeof(lid->sleep_hook))
+	if (len >= sizeof(lid->presuspend_hook))
 		return -ENAMETOOLONG;
 	if (len && buf[0] != '/')
 		return -EINVAL;
 
 	mutex_lock(&lid->hook_lock);
-	memcpy(lid->sleep_hook, buf, len);
-	lid->sleep_hook[len] = '\0';
+	memcpy(lid->presuspend_hook, buf, len);
+	lid->presuspend_hook[len] = '\0';
 	mutex_unlock(&lid->hook_lock);
 	return count;
 }
-static DEVICE_ATTR_RW(sleep_hook);
+static DEVICE_ATTR_RW(presuspend_hook);
 
 static struct attribute *ctr_lid_attrs[] = {
 	&dev_attr_closed.attr,
-	&dev_attr_sleep_on_close.attr,
-	&dev_attr_sleep_hook.attr,
+	&dev_attr_lid_enabled.attr,
+	&dev_attr_presuspend_hook.attr,
 	NULL
 };
 ATTRIBUTE_GROUPS(ctr_lid);
+
+/*
+ * Flush logs and sync /data before every real suspend.  PM_SUSPEND_PREPARE
+ * runs with userspace still alive (before tasks are frozen); an autosleep
+ * attempt that is about to be refused because of a wakelock must not repeat
+ * the work, hence the pm_wakelocks_active() check.
+ */
+static int ctr_lid_pm_notify(struct notifier_block *nb, unsigned long event,
+			     void *unused)
+{
+	struct ctr_lid *lid = container_of(nb, struct ctr_lid, pm_nb);
+
+	if (event == PM_SUSPEND_PREPARE && !pm_wakelocks_active())
+		ctr_lid_run_hook(lid);
+	return NOTIFY_DONE;
+}
 
 static int ctr_lid_request_irq(struct ctr_lid *lid, struct platform_device *pdev,
 			       const char *name, int *irq)
@@ -345,16 +290,31 @@ static int ctr_lid_probe(struct platform_device *pdev)
 	if (!lid->map)
 		return -ENODEV;
 	/*
-	 * Not armed at boot: a console booted (or booting) with the lid shut
-	 * must finish starting Android first.  Userspace arms it by writing
-	 * sleep_on_close, which also sleeps at once if the lid is shut then.
+	 * Not enabled at boot: a console booted (or booting) with the lid shut
+	 * must finish starting Android first.  Userspace writes lid_enabled
+	 * once the framework is listening for SW_LID.
 	 */
-	lid->sleep_on_close = false;
+	WRITE_ONCE(lid->lid_enabled, false);
 	mutex_init(&lid->hook_lock);
-	INIT_WORK(&lid->sleep_work, ctr_lid_sleep_work);
 	platform_set_drvdata(pdev, lid);
 
-	lid->closed = ctr_lid_read_closed(lid);
+	WRITE_ONCE(lid->closed, ctr_lid_read_closed(lid));
+
+	/* Android's lid sensor: SW_LID = 1 while shut. */
+	lid->input = devm_input_allocate_device(dev);
+	if (!lid->input)
+		return -ENOMEM;
+	lid->input->name = "3DS lid switch";
+	lid->input->phys = "3dsmcu-lid/input0";
+	lid->input->id.bustype = BUS_I2C;
+	set_bit(EV_SW, lid->input->evbit);
+	set_bit(SW_LID, lid->input->swbit);
+	input_set_capability(lid->input, EV_SW, SW_LID);
+	ret = input_register_device(lid->input);
+	if (ret) {
+		dev_err(dev, "cannot register the lid switch input: %d\n", ret);
+		return ret;
+	}
 
 	ret = ctr_lid_request_irq(lid, pdev, "close", &lid->irq_close);
 	if (ret)
@@ -364,11 +324,16 @@ static int ctr_lid_probe(struct platform_device *pdev)
 		return ret;
 
 	device_init_wakeup(dev, true);
+	lid->pm_nb.notifier_call = ctr_lid_pm_notify;
+	ret = register_pm_notifier(&lid->pm_nb);
+	if (ret) {
+		dev_warn(dev, "cannot register PM notifier: %d\n", ret);
+		device_init_wakeup(dev, false);
+		return ret;
+	}
 
-	dev_info(dev, "shell %s, sleep on close %s\n",
-		 lid->closed ? "closed" : "open",
-		 IS_ENABLED(CONFIG_SUSPEND) ?
-		 "available (armed later through sleep_on_close)" : "unavailable");
+	dev_info(dev, "shell %s, SW_LID sensor ready (arm via lid_enabled)\n",
+		 lid->closed ? "closed" : "open");
 	return 0;
 }
 
@@ -376,34 +341,23 @@ static int ctr_lid_remove(struct platform_device *pdev)
 {
 	struct ctr_lid *lid = platform_get_drvdata(pdev);
 
-	WRITE_ONCE(lid->sleep_on_close, false);
-	cancel_work_sync(&lid->sleep_work);
+	unregister_pm_notifier(&lid->pm_nb);
+	WRITE_ONCE(lid->lid_enabled, false);
 	device_init_wakeup(&pdev->dev, false);
 	return 0;
 }
 
 /*
- * The MCU half of open_agb_firm's GFX_sleep() + power_sleep(), shared by the
- * suspend callback and by the "lid shut but a wakelock is held" early-suspend
- * path in ctr_lid_sleep_work().  The flag keeps the latter from stacking a
- * second mask save on the real suspend's callbacks.
+ * The MCU half of open_agb_firm's GFX_sleep() + power_sleep().  Both halves
+ * are best-effort (a failed LED write must not skip the backlight-off), but
+ * no failure is silent and the first error is returned: suspend() propagates
+ * it so the PM core aborts instead of entering a sleep whose IRQ-mask write
+ * never landed -- the instant-wake loop.
  */
-/*
- * Both halves are best-effort (a failed LED write must not skip the
- * backlight-off), but no failure is silent any more and the first
- * error is returned: suspend() propagates it so the PM core aborts
- * (and the lid work retries) instead of entering a sleep whose
- * IRQ-mask write never landed - the instant-wake loop - and resume()
- * propagates it so a dark screen is at least in the log.
- */
-static int ctr_lid_screen_off(struct ctr_lid *lid)
+static int ctr_lid_hw_suspend(struct ctr_lid *lid)
 {
 	unsigned int v;
 	int i, ret, first_err = 0;
-
-	if (lid->screen_off)
-		return 0;
-	lid->screen_off = true;
 
 #define LID_STEP(expr)							\
 	do {								\
@@ -416,18 +370,10 @@ static int ctr_lid_screen_off(struct ctr_lid *lid)
 	} while (0)
 
 	/*
-	 * Only "shell opened" may raise the MCU interrupt line while asleep;
-	 * the LCD/backlight acknowledgements of the writes below must not.
-	 *
-	 * N3DS_SLEEP_BUTTON_WAKE: when the shell is already open, the suspend
-	 * was not started by the lid driver but by Android itself (CM7's power
-	 * HAL writes "mem" to /sys/power/state when the screen turns off).
-	 * Keeping only shell-open unmasked would then make the console
-	 * unwakeable: the lid is already open, and every button is masked, so
-	 * nothing can ever assert the MCU line.  Leave HOME unmasked in that
-	 * case (Gingerbread treats HOME as a wake key, and unlike POWER it is
-	 * not wired to /bin/shutdown); the LCD ack bits (24-29) and the power
-	 * button stay masked either way.
+	 * Only the events that can wake this console stay unmasked.  When the
+	 * shell is already open Android started the suspend (timeout/power),
+	 * so leave the keys unmasked too or nothing could ever wake it.  LCD
+	 * ack bits 24-29 stay masked in both cases.
 	 */
 	lid->irq_mask_saved = true;
 	for (i = 0; i < MCU_IRQ_REGS; i++) {
@@ -444,25 +390,21 @@ static int ctr_lid_screen_off(struct ctr_lid *lid)
 		lid->irq_mask[i] = v;
 	}
 	if (lid->irq_mask_saved) {
-		u32 sleep_mask = ~(u32)MCU_IRQ_SHELL_OPEN;
+		/* Always wake on shell-open, RTC alarm and charger events;
+		 * bits 24-29 (LCD acks) stay masked.  Buttons only when the lid
+		 * is open (Android started the suspend). */
+		u32 always = MCU_IRQ_SHELL_OPEN | MCU_IRQ_RTC_ALARM |
+			     MCU_IRQ_CHARGER_REMOVED | MCU_IRQ_CHARGER_PLUGGED;
+		u32 sleep_mask = ~always;
 
 		if (!READ_ONCE(lid->closed))
-			sleep_mask &= ~(u32)(MCU_IRQ_HOME | MCU_IRQ_HOME_REL);
+			sleep_mask &= ~(u32)(MCU_IRQ_POWER | MCU_IRQ_POWER_HELD |
+					     MCU_IRQ_HOME | MCU_IRQ_HOME_REL);
 		for (i = 0; i < MCU_IRQ_REGS; i++)
 			LID_STEP(regmap_write(lid->map, MCU_REG_IRQ_MASK + i,
 					      (sleep_mask >> (8 * i)) & 0xff));
 	}
 
-	/*
-	 * The screen-off sleep only switches the backlights off: powering the
-	 * panels down as well would need the LCD controllers re-initialised
-	 * on wake (libn3ds LCD_init(), not done here).
-	 */
-	LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
-			      MCU_LCD_TOP_BL_OFF | MCU_LCD_BOT_BL_OFF));
-	if (ctr_pm_sleep_is_deep())
-		LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
-				      MCU_LCD_PWR_OFF));
 	LID_STEP(regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_SLEEP));
 
 	/* like power_sleep(): drop whatever is already pending (read clears) */
@@ -474,37 +416,16 @@ static int ctr_lid_screen_off(struct ctr_lid *lid)
 		LID_STEP(regmap_write(lid->map, MCU_REG_SYS_PWR,
 				      MCU_SYS_PWR_SLEEP));
 	/*
-	 * No enable_irq_wake(): the wake-up is done by the PDN hardware (wake
-	 * sources set in pm.c), and the MCU interrupt controller's parent, a
-	 * GPIO3 pin, cannot be marked as a wake IRQ.
+	 * No enable_irq_wake(): PDN hardware owns the wake (pm.c), and the
+	 * MCU interrupt controller's parent GPIO3 pin cannot be a wake IRQ.
 	 */
 #undef LID_STEP
-	if (first_err) {
-		/*
-		 * Clear the flag so a retry (suspend aborted -> the lid
-		 * work retries pm_suspend; wakelock path -> the real
-		 * suspend) redoes the whole sequence instead of finding
-		 * screen_off set and skipping the write that failed.
-		 * screen_on() no longer gates on the flag, so a lid-open
-		 * in between still runs the restore sequence.
-		 */
-		lid->screen_off = false;
-	}
 	return first_err;
 }
 
-static int ctr_lid_screen_on(struct ctr_lid *lid)
+static int ctr_lid_hw_resume(struct ctr_lid *lid)
 {
 	int i, ret, first_err = 0;
-
-	/*
-	 * Not gated on screen_off: the writes are idempotent (LED auto,
-	 * backlights on), and screen_off() clears its flag when it
-	 * returns an error, so gating here would skip the restore
-	 * exactly for the partial-failure case that needs it.  The mask
-	 * restore still runs only when a mask was saved.
-	 */
-	lid->screen_off = false;
 
 #define LID_STEP(expr)							\
 	do {								\
@@ -516,30 +437,21 @@ static int ctr_lid_screen_on(struct ctr_lid *lid)
 		}							\
 	} while (0)
 
-	/* the display controllers are running again (pm.c), so the LCDs can start */
+	/* best-effort: clear the sleep notice (bit 4 is self-clearing on MCU). */
+	if (ctr_pm_sleep_is_deep())
+		LID_STEP(regmap_write(lid->map, MCU_REG_SYS_PWR, 0));
 	LID_STEP(regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_AUTO));
-	if (ctr_pm_sleep_is_deep()) {
-		LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
-				      MCU_LCD_PWR_ON));
-		msleep(20);
-	}
-	LID_STEP(regmap_write(lid->map, MCU_REG_LCD_PWR,
-			      MCU_LCD_TOP_BL_ON | MCU_LCD_BOT_BL_ON));
 
 	/*
-	 * Restore the mask last, after the LCD acknowledgements are out (the
-	 * bits the kernel does not handle are masked by then).  A pending
-	 * "shell opened" stays pending and is delivered once it is unmasked.
+	 * Restore the mask last, after the LCD acknowledgements are out.
+	 * Byte 3 holds only the LCD/backlight acknowledgements (bits 24-29),
+	 * which nothing in the kernel handles: clear them.  Bytes 0-2 stay
+	 * pending for the MCU interrupt controller.
 	 */
 	msleep(10);
 	if (lid->irq_mask_saved) {
 		unsigned int v;
 
-		/*
-		 * Byte 3 holds only the LCD/backlight acknowledgements (bits
-		 * 24-29), which nothing in the kernel handles: clear them.
-		 * Bytes 0-2 stay pending for the MCU interrupt controller.
-		 */
 		LID_STEP(regmap_read(lid->map, MCU_REG_IRQ_STAT + 3, &v));
 		for (i = 0; i < MCU_IRQ_REGS; i++)
 			LID_STEP(regmap_write(lid->map,
@@ -554,20 +466,45 @@ static int ctr_lid_screen_on(struct ctr_lid *lid)
 #ifdef CONFIG_PM_SLEEP
 static int ctr_lid_suspend(struct device *dev)
 {
-	/*
-	 * Propagate the first MCU error: aborting the suspend (the lid
-	 * work retries with backoff) beats sleeping with the interrupt
-	 * mask write unlanded, which is an instant wake loop, and beats
-	 * silently staying awake with the backlights on.
-	 */
-	return ctr_lid_screen_off(dev_get_drvdata(dev));
+	struct ctr_lid *lid = dev_get_drvdata(dev);
+	bool deep = ctr_pm_sleep_is_deep();
+	int ret;
+
+	ret = ctr_lid_hw_suspend(lid);
+	if (ret) {
+		/* The PM core does NOT call .resume() for a device whose .suspend()
+		 * failed.  Undo the partial mask/LED/SYS_PWR writes here, before
+		 * touching the display, or a failed mask write leaves an
+		 * unwakeable console with no resume to restore it. */
+		dev_warn(lid->dev, "sleep sequence failed (%d), rolling back\n", ret);
+		ctr_lid_hw_resume(lid);
+		return ret;
+	}
+
+	/* Order matters: backlights/PWM off -> panel I2C power-off -> MCU LCD
+	 * rails off.  All of this runs with IRQs on, unlike pm.c's .enter(). */
+	ctr_backlight_display_off(false);
+	if (deep) {
+		ctr_pm_lcd_deinit();
+		ctr_backlight_display_off(true);
+	}
+	return 0;
 }
 
 static int ctr_lid_resume(struct device *dev)
 {
 	struct ctr_lid *lid = dev_get_drvdata(dev);
-	int ret = ctr_lid_screen_on(lid);
+	bool deep = ctr_pm_sleep_is_deep();
+	int ret;
 
+	/* ctr_i2c/spi .resume_early has already restored the bus controllers.
+	 * Panel controllers come up before the MCU LCD rails/PWM, and the
+	 * display helper only relights when Android still wants the screen on.
+	 */
+	if (deep)
+		ctr_pm_lcd_init();
+	ctr_backlight_display_on(deep);
+	ret = ctr_lid_hw_resume(lid);
 	ctr_lid_update(lid);
 	return ret;
 }
@@ -593,6 +530,6 @@ static struct platform_driver ctr_lid_driver = {
 };
 module_platform_driver(ctr_lid_driver);
 
-MODULE_DESCRIPTION("Nintendo 3DS shell (lid) switch and lid sleep");
+MODULE_DESCRIPTION("Nintendo 3DS shell (lid) switch and sleep wake source");
 MODULE_LICENSE("GPL");
 MODULE_ALIAS("platform:" DRIVER_NAME);

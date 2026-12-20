@@ -12,8 +12,12 @@ Wires up (files installed by apply-kernel-port.sh):
     platsmp.c hands it the SCU base, uses the hotplug hooks and releases a
     parked core instead of going through the boot ROM again;
   * drivers/platform/nintendo3ds/ctr_lid.c (CONFIG_CTR_LID): MCU shell
-    interrupts -> pm_suspend(), plus the MCU half of the sleep sequence
-    (LCD power, power LED, "entering sleep");
+    interrupts -> EV_SW/SW_LID input for Android, plus the MCU half of the
+    sleep sequence (IRQ mask, power LED, "entering sleep") and the
+    presuspend hook PM notifier;
+  * drivers/platform/nintendo3ds/ctr_backlight.c: display-power owner; the
+    DT backlight node gets nintendo,mcu = <&mcu> so brightness 0 can blank
+    both panels over the same regmap the other MCU children use;
   * nintendo3ds.dtsi: the mcu-lid@f node under the MCU;
   * arch/arm/kernel/smp.c: reset the idle task's preempt_count to
     PREEMPT_ENABLED in arch_cpu_idle_dead() before jumping back to
@@ -152,6 +156,19 @@ def dt_fn(s):
         "\n")
     return s.replace(old, node + old, 1)
 edit(dtsi, "nintendo,3dsmcu-lid", dt_fn, "nintendo3ds.dtsi: mcu-lid@f")
+
+# The backlight driver owns the MCU LCD/backlight rails now (brightness 0
+# blanks both panels).  Give it the same regmap the other MCU children get
+# through their parent, by phandle.  Optional: a fixture without the node is
+# left alone, and a second run is a no-op.
+s = dtsi.read_text()
+bl_compat = '\t\tcompatible = "nintendo,3ds-backlight";\n'
+if bl_compat in s and "nintendo,mcu = <&mcu>" not in s:
+    dtsi.write_text(s.replace(bl_compat, bl_compat +
+                              "\t\tnintendo,mcu = <&mcu>;\n", 1))
+    print("    nintendo3ds.dtsi: backlight nintendo,mcu phandle")
+elif "nintendo,mcu = <&mcu>" in s:
+    print("    nintendo3ds.dtsi: backlight nintendo,mcu phandle already present")
 
 # --------------------------------------------------------------------------
 # 4. arch/arm/kernel/smp.c: returning cpu_die() restarts the secondary

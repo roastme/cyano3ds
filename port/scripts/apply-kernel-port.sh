@@ -859,6 +859,327 @@ else:
     print("    include/linux/pm_wakeup.h: already patched")
 PY
 
+# Phone-like sleep: Android wakelock retry, MCU RTC alarm wake, wake-mappable
+# charger/alarm IRQs and the I2C helper the deep-PDN LCD re-init uses.  These
+# live in the kernel tree (not in port/kernel/), so they are inline idempotent
+# patches rather than new registered scripts.
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+
+
+def patch(path, marker, fn, what):
+    s = path.read_text()
+    if marker in s:
+        print(f"    {path.name}: {what} already present")
+        return
+    s2 = fn(s)
+    if s2 == s or marker not in s2:
+        raise SystemExit(f"error: {path}: could not apply {what}")
+    path.write_text(s2)
+    print(f"    {path.name}: {what}")
+
+
+# 1. Header declaration for the cancel function pm.c exports.  Non-CTR builds
+#    get a no-op so kernel/power/main.c stays generic.
+p = kd / "include/linux/suspend.h"
+def suspend_h(s):
+    decl = ("\n/* cyano3ds: cancel a pending wakelock suspend retry (mach-ctr/pm.c) */\n"
+            "#ifdef CONFIG_ARCH_CTR\n"
+            "void ctr_pm_cancel_suspend_request(void);\n"
+            "#else\n"
+            "static inline void ctr_pm_cancel_suspend_request(void) {}\n"
+            "#endif\n")
+    return s.rstrip("\n") + "\n" + decl
+patch(p, "ctr_pm_cancel_suspend_request", suspend_h, "cancel declaration")
+
+# 2. state_store: CM7's power HAL writes "on" on screen-on.  Cancel the
+#    pending retry and return success; "mem"/"freeze" are untouched.  Match
+#    the literal string, not decode_state()'s result: it maps ANY unknown
+#    string to PM_SUSPEND_ON, which must still return -EINVAL.
+p = kd / "kernel/power/main.c"
+def state_store(s):
+    old = "\tstate = decode_state(buf, n);\n"
+    if old not in s:
+        raise SystemExit("main.c: state_store decode_state not found")
+    new = ("\t/* cyano3ds: only a real \"on\" is screen-on; decode_state()\n"
+           "\t * accepts unknown strings as PM_SUSPEND_ON too. */\n"
+           "\tif (sysfs_streq(buf, \"on\")) {\n"
+           "\t\tctr_pm_cancel_suspend_request();\n"
+           "\t\terror = 0;\n"
+           "\t\tgoto out;\n"
+           "\t}\n" + old)
+    return s.replace(old, new, 1)
+patch(p, "ctr_pm_cancel_suspend_request", state_store, "state_store cancels retry on on")
+
+# 3. mcu/intc.c: make charger plug/unplug (8/9) and RTC alarm (10) real IRQ
+#    lines, so they can be mappable wake sources.  Bits 24-29 (LCD acks) stay
+#    out of the chip on purpose: the kernel does not handle them.
+p = kd / "drivers/platform/nintendo3ds/mcu/intc.c"
+def intc(s):
+    for n, name in ((8, "charger removed"), (9, "charger plugged in"),
+                    (10, "rtc alarm")):
+        old = f"\t//REGMAP_IRQ_REG_LINE({n}, 8), // {name}\n"
+        new = f"\tREGMAP_IRQ_REG_LINE({n}, 8), // {name} (cyano3ds wake source)\n"
+        if old in s:
+            s = s.replace(old, new, 1)
+    return s
+patch(p, "// rtc alarm (cyano3ds wake source)", intc, "charger + RTC alarm IRQ lines")
+
+# 4. mcu/rtc.c: alarm ops.  Registers 0x38..0x3C are the documented BCD alarm
+#    (minute, hour, day, month, year); there is no seconds field and no
+#    documented enable bit, so "armed" == a valid BCD value and "disabled" is
+#    encoded as 0xFF in all five bytes.  UNVERIFIED on real hardware.
+p = kd / "drivers/platform/nintendo3ds/mcu/rtc.c"
+def rtc(s):
+    struct = ("struct ctr_rtc {\n\tstruct regmap *map;\n\tunsigned io_addr;\n};\n")
+    if struct not in s:
+        raise SystemExit("rtc.c: struct ctr_rtc not found")
+    s = s.replace(struct, struct +
+                  "\n/* cyano3ds: alarm hooks used by staging/android/alarm-dev.c */\n"
+                  "static struct ctr_rtc *ctr_rtc_dev;\n", 1)
+
+    ops = ("static const struct rtc_class_ops ctr_rtc_ops = {\n"
+           "\t.read_time = ctr_rtc_get_time,\n"
+           "\t.set_time = ctr_rtc_set_time,\n"
+           "};\n")
+    if ops not in s:
+        raise SystemExit("rtc.c: ctr_rtc_ops not found")
+    extra = '''/*
+ * MCU RTC alarm (3dbrew "I2C registers", device 3):
+ *   0x38 minute, 0x39 hour, 0x3A day, 0x3B month, 0x3C year (BCD).
+ * The alarm IRQ is MCU line 10, unmapped by intc.c and unmasked by the lid
+ * suspend path.  Writing the registers arms the comparison.  UNVERIFIED:
+ * exact disable encoding and whether PDN needs a separate wake bit.
+ */
+int ctr_rtc_set_alarm(const struct rtc_time *tm)
+{
+	u8 buf[5];
+
+	if (!ctr_rtc_dev)
+		return -ENODEV;
+	buf[0] = bin2bcd(tm->tm_min);
+	buf[1] = bin2bcd(tm->tm_hour);
+	buf[2] = bin2bcd(tm->tm_mday);
+	buf[3] = bin2bcd(tm->tm_mon + 1);
+	buf[4] = bin2bcd(tm->tm_year - 100);
+	return regmap_bulk_write(ctr_rtc_dev->map, ctr_rtc_dev->io_addr + 8,
+				 buf, sizeof(buf));
+}
+EXPORT_SYMBOL_GPL(ctr_rtc_set_alarm);
+
+void ctr_rtc_alarm_clear(void)
+{
+	u8 buf[5] = { 0xff, 0xff, 0xff, 0xff, 0xff };
+
+	/* 0xff is not a valid BCD date: the comparison can never match. */
+	if (ctr_rtc_dev)
+		regmap_bulk_write(ctr_rtc_dev->map, ctr_rtc_dev->io_addr + 8,
+				  buf, sizeof(buf));
+}
+EXPORT_SYMBOL_GPL(ctr_rtc_alarm_clear);
+
+static int ctr_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
+{
+	u8 buf[5];
+	struct rtc_time *tm = &alrm->time;
+	int err;
+
+	if (!ctr_rtc_dev)
+		return -ENODEV;
+	err = regmap_bulk_read(ctr_rtc_dev->map, ctr_rtc_dev->io_addr + 8,
+			       buf, sizeof(buf));
+	if (err)
+		return err;
+	tm->tm_min = bcd2bin(buf[0]) % 60;
+	tm->tm_hour = bcd2bin(buf[1]) % 24;
+	tm->tm_mday = bcd2bin(buf[2]) % 32;
+	tm->tm_mon = (bcd2bin(buf[3]) - 1) % 12;
+	tm->tm_year = bcd2bin(buf[4]) + 100;
+	return 0;
+}
+
+static int ctr_rtc_set_alarm_op(struct device *dev, struct rtc_wkalrm *alrm)
+{
+	return ctr_rtc_set_alarm(&alrm->time);
+}
+
+static int ctr_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
+{
+	/* The alarm is armed by writing 0x38..0x3C; the MCU IRQ mask is handled
+	 * by the suspend path.  No separate enable bit is documented. */
+	return 0;
+}
+
+'''
+    newops = ("static const struct rtc_class_ops ctr_rtc_ops = {\n"
+              "\t.read_time = ctr_rtc_get_time,\n"
+              "\t.set_time = ctr_rtc_set_time,\n"
+              "\t.read_alarm = ctr_rtc_read_alarm,\n"
+              "\t.set_alarm = ctr_rtc_set_alarm_op,\n"
+              "\t.alarm_irq_enable = ctr_rtc_alarm_irq_enable,\n"
+              "};\n")
+    s = s.replace(ops, extra + newops, 1)
+
+    anchor = "\trtc->io_addr = io_addr;\n"
+    if anchor in s:
+        s = s.replace(anchor, anchor + "\tctr_rtc_dev = rtc;\n", 1)
+    rem = ("static int ctr_rtc_remove(struct platform_device *pdev)\n"
+           "{\n\treturn 0;\n}")
+    if rem in s:
+        s = s.replace(rem,
+                      ("static int ctr_rtc_remove(struct platform_device *pdev)\n"
+                       "{\n\tctr_rtc_dev = NULL;\n\treturn 0;\n}"), 1)
+    return s
+patch(p, "ctr_rtc_set_alarm", rtc, "RTC alarm ops and hooks")
+
+# 5. mcu/charger.c: expose the charger as a wakeup source and emit a wake
+#    event when plug/unplug is observed.  The IRQ lines 8/9 are mappable now;
+#    wiring them into the DT node is a TODO (the 2 s poll still works).
+p = kd / "drivers/platform/nintendo3ds/mcu/charger.c"
+def charger(s):
+    if "#include <linux/pm_wakeup.h>" not in s:
+        s = s.replace("#include <linux/workqueue.h>\n",
+                      "#include <linux/workqueue.h>\n#include <linux/pm_wakeup.h>\n", 1)
+    s = s.replace("\tstruct regmap *map;\n",
+                  "\tstruct regmap *map;\n\tstruct device *dev;\n", 1)
+    anchor = "\tcharger->map = map;\n\tcharger->io_addr = io_addr;\n"
+    if anchor not in s:
+        raise SystemExit("charger.c: probe anchor not found")
+    s = s.replace(anchor, anchor + "\tcharger->dev = dev;\n"
+                  "\tdevice_init_wakeup(dev, true);\n", 1)
+    change = ("\t\t\tmemcpy(charger->last, data, sizeof(data));\n"
+              "\t\t\tcharger->have_last = true;\n")
+    if change in s:
+        s = s.replace(change, change +
+                      "\t\t\tpm_wakeup_event(charger->dev, 0);\n", 1)
+    rem = ("\tif (charger)\n\t\tcancel_delayed_work_sync(&charger->work);\n")
+    if rem in s:
+        s = s.replace(rem, rem + "\tdevice_init_wakeup(&pdev->dev, false);\n", 1)
+    return s
+patch(p, "device_init_wakeup(dev, true)", charger, "charger wakeup source")
+
+# 6. ctr_i2c.c: exported bus-2 register write for the deep PDN LCD re-init.
+p = kd / "drivers/platform/nintendo3ds/ctr_i2c.c"
+def i2c(s):
+    if "#include <linux/of.h>" not in s:
+        s = s.replace("#include <linux/platform_device.h>\n",
+                      "#include <linux/platform_device.h>\n#include <linux/of.h>\n", 1)
+    anchor = ("struct ctr_i2c {\n\tunsigned irq;\n\tvoid __iomem *base;\n\n"
+              "\twait_queue_head_t wq;\n\tstruct i2c_adapter adap;\n};\n")
+    if anchor not in s:
+        raise SystemExit("ctr_i2c.c: struct ctr_i2c not found")
+    helper = '''
+/* cyano3ds: panel controllers (bus 2, 0x16/0x17) need a few register writes
+ * after whole-system PDN sleep.  Kept here so the register-bashing lives in
+ * the I2C driver.  UNVERIFIED: full panel init depends on the controller rev.
+ */
+static struct i2c_adapter *ctr_i2c_bus2;
+
+int ctr_i2c_write_reg(u8 addr, u8 reg, u8 val)
+{
+	struct i2c_msg msg;
+	u8 buf[2] = { reg, val };
+
+	if (!ctr_i2c_bus2)
+		return -ENODEV;
+	msg.addr = addr;
+	msg.flags = 0;
+	msg.len = sizeof(buf);
+	msg.buf = buf;
+	return i2c_transfer(ctr_i2c_bus2, &msg, 1) == 1 ? 0 : -EIO;
+}
+EXPORT_SYMBOL_GPL(ctr_i2c_write_reg);
+
+'''
+    s = s.replace(anchor, anchor + helper, 1)
+    adapter = "\tadap->algo_data\t= i2c;\n"
+    if adapter in s:
+        s = s.replace(adapter, adapter +
+                      "\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
+                      "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
+                      "\t\tctr_i2c_bus2 = adap;\n", 1)
+    remove = ("static int ctr_i2c_remove(struct platform_device *pdev)\n"
+              "{\n\tstruct ctr_i2c *i2c = platform_get_drvdata(pdev);\n")
+    if remove in s:
+        s = s.replace(remove, remove +
+                      "\tif (ctr_i2c_bus2 == &i2c->adap)\n"
+                      "\t\tctr_i2c_bus2 = NULL;\n", 1)
+    return s
+patch(p, "ctr_i2c_write_reg", i2c, "bus-2 panel I2C helper")
+
+# 7. PDN resets the on-SoC bus controllers too.  Re-apply the probe-time
+#    sanity reset on resume; without this the panel I2C writes above would go
+#    to a dead controller.  UNVERIFIED on real hardware.
+p = kd / "drivers/platform/nintendo3ds/ctr_i2c.c"
+def i2c_resume(s):
+    if "#include <linux/pm.h>" not in s:
+        s = s.replace("#include <linux/platform_device.h>\n",
+                      "#include <linux/platform_device.h>\n#include <linux/pm.h>\n", 1)
+    anchor = "static int ctr_i2c_remove(struct platform_device *pdev)\n"
+    if anchor not in s:
+        raise SystemExit("ctr_i2c.c: remove anchor not found")
+    func = '''#ifdef CONFIG_PM_SLEEP
+static int ctr_i2c_resume(struct device *dev)
+{
+	struct ctr_i2c *i2c = dev_get_drvdata(dev);
+
+	ctr_i2c_write_cnt(i2c, 0);
+	ctr_i2c_write_cntex(i2c, BIT(1));
+	ctr_i2c_write_scl(i2c, 5 << 8);
+	return 0;
+}
+#endif
+
+/* resume_early runs after dpm_resume_noirq() re-enables IRQs and before the
+ * normal resume callbacks, so ctr_lid's regmap/panel writes see a live bus. */
+static const struct dev_pm_ops ctr_i2c_pm_ops = {
+	.resume_early = ctr_i2c_resume,
+};
+
+'''
+    s = s.replace(anchor, func + anchor, 1)
+    name = "\t\t.name\t= DRIVER_NAME,\n"
+    if name in s:
+        s = s.replace(name, name + "\t\t.pm\t= &ctr_i2c_pm_ops,\n", 1)
+    return s
+patch(p, "ctr_i2c_resume", i2c_resume, "I2C controller resume after PDN")
+
+p = kd / "drivers/platform/nintendo3ds/ctr_spi.c"
+def spi_resume(s):
+    if "#include <linux/pm.h>" not in s:
+        s = s.replace("#include <linux/platform_device.h>\n",
+                      "#include <linux/platform_device.h>\n#include <linux/pm.h>\n", 1)
+    anchor = "static int ctr_spi_remove(struct platform_device *pdev)\n"
+    if anchor not in s:
+        raise SystemExit("ctr_spi.c: remove anchor not found")
+    func = '''#ifdef CONFIG_PM_SLEEP
+static int ctr_spi_resume(struct device *dev)
+{
+	struct spi_master *master = dev_get_drvdata(dev);
+	struct ctr_spi *spi = spi_master_get_devdata(master);
+
+	ctr_spi_write_cnt(spi, 0);
+	iowrite32(~BIT(0), spi->base + 0x18);
+	iowrite32(~0, spi->base + 0x1C);
+	return 0;
+}
+#endif
+
+/* Same reasoning as the I2C controller: restore before ctr_lid/codec resume. */
+static const struct dev_pm_ops ctr_spi_pm_ops = {
+	.resume_early = ctr_spi_resume,
+};
+
+'''
+    s = s.replace(anchor, func + anchor, 1)
+    name = "\t\t.name\t= DRIVER_NAME,\n"
+    if name in s:
+        s = s.replace(name, name + "\t\t.pm\t= &ctr_spi_pm_ops,\n", 1)
+    return s
+patch(p, "ctr_spi_resume", spi_resume, "SPI controller resume after PDN")
+PY
+
 # Cameras: Android3DS/Octoblimp's MT9V113 capture driver (/dev/ctr_cam).
 install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_cam.c" \
 	"$KD/drivers/platform/nintendo3ds/ctr_cam.c"

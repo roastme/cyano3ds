@@ -129,19 +129,127 @@ check(not bare, f"codec init still ignores step results: {bare[:3]}")
 check("CDC_STEP(cdc_wait_mask" in initfn,
       "codec init does not check the DAC-up wait")
 
-# --- ctr_lid ----------------------------------------------------------------
+# --- ctr_lid: sensor + wake source, no direct pm_suspend ---------------------
 lid = drv("ctr_lid.c")
-check("static int ctr_lid_screen_off" in lid and
-      "static int ctr_lid_screen_on" in lid,
-      "ctr_lid screen off/on still return void")
-check("return first_err;" in lid, "ctr_lid helpers do not return the first error")
+check("static int ctr_lid_hw_suspend" in lid and
+      "static int ctr_lid_hw_resume" in lid,
+      "ctr_lid hardware sleep helpers are missing")
+check("return first_err;" in lid,
+      "ctr_lid helpers do not propagate the first regmap error")
 susp = body(lid, "ctr_lid_suspend", "ctr_lid_resume")
-check("return ctr_lid_screen_off" in susp,
-      "ctr_lid_suspend still always returns 0")
+check("ctr_lid_hw_suspend" in susp and
+      "ctr_backlight_display_off" in susp,
+      "ctr_lid_suspend does not mask IRQs and blank the display")
 res = body(lid, "ctr_lid_resume", "#endif")
-check("return ret;" in res, "ctr_lid_resume still always returns 0")
+check("ctr_lid_hw_resume" in res and
+      "ctr_backlight_display_on" in res,
+      "ctr_lid_resume does not restore IRQs and the display")
 check(lid.count("dev_warn(lid->dev") >= 4,
       "ctr_lid regmap failures are not all logged")
+check("sleep_on_close" not in lid and "sleep_hook" not in lid,
+      "ctr_lid still has the old sleep_on_close/sleep_hook attrs")
+check("lid_enabled" in lid and "presuspend_hook" in lid,
+      "ctr_lid is missing lid_enabled/presuspend_hook attrs")
+check("EV_SW" in lid and "SW_LID" in lid and
+      "input_register_device" in lid,
+      "ctr_lid does not register an EV_SW/SW_LID input device")
+check("ret = pm_suspend(" not in lid,
+      "ctr_lid still calls pm_suspend directly from the lid path")
+check("PM_SUSPEND_PREPARE" in lid and "register_pm_notifier" in lid,
+      "ctr_lid has no PM_SUSPEND_PREPARE presuspend hook notifier")
+check("UMH_WAIT_PROC" in lid and "pm_wakelocks_active()" in lid,
+      "presuspend hook does not wait for the process / skips active wakelocks")
+check("MCU_IRQ_POWER" in lid and "MCU_IRQ_POWER_HELD" in lid and
+      "MCU_IRQ_HOME" in lid and "MCU_IRQ_HOME_REL" in lid and
+      "MCU_IRQ_SHELL_OPEN" in lid,
+      "suspend mask does not include the required wake sources")
+check("MCU_IRQ_RTC_ALARM" in lid and "BIT(10)" in lid and
+      "MCU_IRQ_RTC_ALARM |" in lid.replace("\n", " ").replace("\t", ""),
+      "RTC alarm IRQ line 10 is not unmasked for suspend")
+check("MCU_IRQ_CHARGER_REMOVED" in lid and "MCU_IRQ_CHARGER_PLUGGED" in lid,
+      "charger wake lines 8/9 are not unmasked for suspend")
+check("ctr_pm_lcd_deinit" in susp and "ctr_backlight_display_off(false)" in susp
+      and "ctr_backlight_display_off(true)" in susp,
+      "lid suspend does not do backlight -> panel-I2C -> MCU-LCD-power order")
+check("ctr_pm_lcd_init" in body(lid, "ctr_lid_resume", "#endif"),
+      "lid resume does not re-init the LCD controllers")
+check("ctr_lid_hw_resume(lid)" in susp and
+      susp.find("ctr_lid_hw_resume(lid)") < susp.find("ctr_backlight_display_off"),
+      "failed lid suspend must roll back MCU state before blanking the display")
+
+# --- ctr_backlight: single owner of display power ---------------------------
+bl = drv("ctr_backlight.c")
+check("ctr_backlight_display_off" in bl and
+      "ctr_backlight_display_on" in bl and
+      "EXPORT_SYMBOL_GPL(ctr_backlight_display_on)" in bl,
+      "ctr_backlight does not export its display-power helpers")
+check("nintendo,mcu" in bl and "regmap_write(bl->mcu, MCU_REG_LCD_PWR" in bl,
+      "ctr_backlight does not use the MCU regmap for display power")
+check("MCU_LCD_TOP_BL_OFF" in bl and "MCU_LCD_BOT_BL_OFF" in bl and
+      "MCU_LCD_TOP_BL_ON" in bl and "MCU_LCD_BOT_BL_ON" in bl,
+      "ctr_backlight does not blank/unblank both panels")
+check("bl->desired_on" in bl and "!bl->desired_on" in bl,
+      "ctr_backlight does not track the desired display state")
+check("ctr_bl_pwm_stop" in bl and
+      bl.find("ctr_bl_pwm_stop") < bl.rfind("ctr_bl_power"),
+      "ctr_backlight PWM stop ordering is unclear")
+check("ctr-top" in bl and "ctr-bottom" in bl,
+      "ctr_backlight lost a backlight class device name")
+check("if (!bl->blanked || (deep && !bl->lcd_power_off))" in bl and
+      "if (!bl->blanked && !bl->lcd_power_off)" in bl,
+      "display off/on are not gated on their state flags")
+off_fn = body(bl, "void ctr_backlight_display_off", "EXPORT_SYMBOL_GPL(ctr_backlight_display_off)")
+on_fn = body(bl, "void ctr_backlight_display_on", "EXPORT_SYMBOL_GPL(ctr_backlight_display_on)")
+check("mutex_lock(&bl->lock)" in off_fn and "mutex_lock(&bl->lock)" in on_fn and
+      "mutex_unlock(&bl->lock)" in off_fn and "mutex_unlock(&bl->lock)" in on_fn,
+      "display helpers do not take the lock around state reads/writes")
+power_fn = body(bl, "static int ctr_bl_power", "ctr_bl_update_status")
+check("ctr_bl_power_on_rails(bl)" in power_fn and
+      "if (bl->blanked)" in power_fn and "if (!bl->blanked)" in power_fn,
+      "ctr_bl_power writes rails/PWM unconditionally rather than per transition")
+off_branch = power_fn[power_fn.find("} else {"):]
+guard_at = off_branch.find("if (bl->blanked)")
+stop_at = off_branch.find("ctr_bl_pwm_stop")
+check(0 <= guard_at < stop_at and
+      "if (deep && bl->blanked &&" in off_branch,
+      "PWM must stop only after a successful MCU backlight-off, and panel "
+      "rails only after blanking is confirmed")
+
+# --- pm.c: deep default, wakelock retry, PDN/LCD sequence -------------------
+pm = read(PORT / "kernel" / "arch" / "arm" / "mach-ctr" / "pm.c")
+check("static bool ctr_deep_sleep = true;" in pm and
+      "core_param(ctr_deep_sleep" in pm,
+      "pm.c does not default to deep PDN sleep")
+check("ctr_suspend_retry" in pm and "schedule_delayed_work" in pm and
+      "ctr_pm_cancel_suspend_request" in pm,
+      "pm.c has no wakelock suspend request/retry")
+check("PDN_CNT_VRAM_OFF" in pm and "ctr_pm_lcd_deinit" in pm and
+      "ctr_pm_lcd_init" in pm and "PDN wake reason" in pm,
+      "pm.c deep PDN path lacks VRAM/LCD or wake-reason handling")
+check("EXPORT_SYMBOL_GPL(ctr_pm_lcd_deinit)" in pm and
+      "EXPORT_SYMBOL_GPL(ctr_pm_lcd_init)" in pm,
+      "pm.c does not export the LCD helpers for ctr_lid")
+enter = body(pm, "static int ctr_pm_enter", "static const struct platform_suspend_ops")
+bad_calls = [x for x in ("ctr_backlight_display_", "ctr_pm_lcd_",
+                         "ctr_i2c_write_reg(", "regmap_write(",
+                         "regmap_read(", "msleep(") if x in enter]
+check(not bad_calls,
+      "pm.c .enter still does sleeping MCU/I2C/display work with IRQs off: %s" % bad_calls)
+vram_chip = enter.find("if (!(readw(ctr_pdn + PDN_CNT) & PDN_CNT_VRAM_OFF))")
+gfx_sleep = enter.find("ctr_gfx_sleep();")
+check(0 <= gfx_sleep < vram_chip,
+      "PDN_CNT_VRAM_OFF check must come after ctr_gfx_sleep()")
+check("ctr_gfx_wake();" in enter[vram_chip:],
+      "refusing deep sleep after GX sleep leaves graphics unrestored")
+
+# --- alarm-dev.c: wakeup alarms program the MCU RTC -------------------------
+alarm = read(PORT / "kernel" / "drivers" / "staging" / "android" / "alarm-dev.c")
+check("device_init_wakeup" in alarm and "pm_wakeup_event" in alarm,
+      "alarm-dev does not register/use a wakeup source")
+check("ctr_rtc_set_alarm" in alarm and "ANDROID_ALARM_WAKEUP_MASK" in alarm,
+      "alarm-dev does not program the hardware alarm for WAKEUP types")
+check("PM_POST_SUSPEND" in alarm and "ctr_rtc_alarm_clear" in alarm,
+      "alarm-dev does not clear the hardware alarm on resume")
 
 # --- ctr_extrapad -----------------------------------------------------------
 pad = drv("ctr_extrapad.c")

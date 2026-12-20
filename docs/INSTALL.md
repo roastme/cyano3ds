@@ -267,29 +267,48 @@ to `DCIM/Camera`, and the Gallery and Music apps find files there.
 
 ## 8. Sleep, screen timeout and diagnostics
 
-**Sleep:** closing the lid puts the console to sleep; opening it wakes it.
-This is a screen-off sleep: the backlights go off, the power LED breathes
-and the CPU idles until the lid opens. Wi-Fi stays powered and reconnects if
-the access point dropped it. The deeper whole-system sleep (`ctr_deep_sleep=1`
-on the kernel command line) is experimental: it does not wake on hardware yet.
+**Sleep:** Android owns sleep, the screen and the lock screen. A normal screen
+timeout (default 60 s) or a short POWER press blanks both panels and shows the
+stock slide lock screen; POWER, HOME, L and a lid open wake to that lock
+screen. Touch does not wake (stock Android behaviour). Closing the lid reports
+`SW_LID` to Android, which turns the screen off and locks it; opening it wakes
+it. The lid sensor is armed (`lid_enabled=1`) about 15 s after Android reports
+`bootCompleted`, so a lid shut during boot cannot sleep the console before it
+is ready.
+
+**Suspend depth:** deep whole-system (PDN) sleep is the default; light
+screen-off sleep is only a debug fallback (`ctr_deep_sleep=0` on the kernel
+command line). `CYANO3DS/selftest.txt` reports which mode is active and counts
+deep vs light sleeps, flagging any light fallback. Deep PDN wake on real
+hardware still needs validation: 3Beans does not model LCD/panel, Wi-Fi or SD
+power loss, so trust the hardware log and the on-device self-test.
 
 **Android wakelocks are real.** The kernel provides `/sys/power/wake_lock`,
 `/sys/power/wake_unlock` (the mainline wakeup-source interface, configured for
 Android's millisecond timeout unit) and a truthful `/sys/power/state`; the
 initramfs no longer overlays them with a tmpfs. A held lock blocks suspend:
-closing the lid with a lock held turns the screens off but leaves the CPU up,
-and the console suspends on the next lid close after the lock is released or
-times out. Reading `state` lists `freeze mem`; writing `mem` requests a real
-suspend, which a held lock also refuses. `wake_unlock` of an unknown name is
-a no-op. `wait_for_fb_sleep`/`wait_for_fb_wake` remain the kernel's
-early-suspend handshake with SurfaceFlinger.
+with a lock held (e.g. music playing) the panels still go dark but the CPU
+stays up, and the console suspends when the last lock is released. Reading
+`state` lists `freeze mem`; writing `mem` requests a real suspend, which a held
+lock also refuses. `wake_unlock` of an unknown name is a no-op.
+`wait_for_fb_sleep`/`wait_for_fb_wake` remain the kernel's early-suspend
+handshake with SurfaceFlinger. Before each real suspend the kernel calls the
+generic `/bin/presuspend` hook (installed in the lid driver's
+`presuspend_hook`): it flushes the card logs and `/data` with the same 120 s
+bound as before, and holds no wake lock. Android's power menu ends in
+`/bin/pre-shutdown`, which flushes logs/data, syncs and powers off without a
+second `ACTION_SHUTDOWN` broadcast or process-kill loop.
 
-**Screen timeout:** the screens never turn off on their own (the POWER button
-is a clean shutdown here, so nothing could turn them back on). For a timeout,
-put it in milliseconds in `CYANO3DS/screen-timeout`, e.g. `120000` (or `-1`
-for never). The value is validated (`-1` or `1`..`2147483647`); anything else
-is ignored and logged. A real timeout also keeps the keep-awake PortHelper
-off, and setting one in Settings stops it mid-session.
+**Screen timeout:** leave it alone unless you want an override. CM7/CM6's
+default (60 s) and any value you set in Settings decide when the screen turns
+off; there is no keep-awake helper. To override it, put the timeout in
+milliseconds in `CYANO3DS/screen-timeout`, e.g. `120000` (or `-1` for never).
+The value is validated (`-1` or `1`..`2147483647`); anything else is ignored
+and logged. The override is written to `settings.db` before Android starts
+when the DB exists, and after `bootCompleted` on a fresh first boot. With no
+card flag, the saved/user value is never overwritten. Charging does not block
+sleep: `stay_on_while_plugged_in` is reset to `0` once; afterwards you can
+enable stay-awake in Settings and it is left alone on later boots.
 
 **Diagnostics:** about two minutes after Android starts, the boot stage writes
 `CYANO3DS/selftest.txt`, a PASS/FAIL report on lid sleep, Wi-Fi, audio,
@@ -309,4 +328,4 @@ it off.
 | An app installs but crashes on launch | It calls APIs newer than API 10, or needs `armeabi-v7a` |
 | `UnsatisfiedLinkError` on launch | The APK is missing its `lib/armeabi/*.so` |
 | Boot hangs before the initramfs messages | `initramfs.cpio.gz` is larger than 8 MiB, or the card is not readable |
-| The screen turns off and input dies | The keep-awake helper did not start; see [CM7.md](CM7.md#input-and-the-screen) |
+| Screen will not wake after timeout | Press POWER, HOME or open the lid — you should see the stock lock screen. Touch does not wake by design. If POWER is ignored, check `/system/usr/keylayout/qwerty.kl` has `POWER WAKE` and read `CYANO3DS/android-log.txt`; see [CM7.md](CM7.md#input-and-the-screen) |

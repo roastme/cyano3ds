@@ -3,14 +3,12 @@
 fix-mcu-home-button.py - give the physical Home button its own evdev.
 
 The 3DS MCU reports the power, home and wireless buttons on one `gpio-keys`
-node, so the kernel creates a single input device for all three.  The
-`powerkey` daemon finds the device that can emit KEY_POWER and `EVIOCGRAB`s it
-(exclusive open) so it reliably sees a short power press -- which means
-Android's EventHub cannot read that device, and the **Home button never
-reaches the framework**.
+node, so the kernel creates a single input device for all three.  Android's
+EventHub should read power as KEY_POWER (WAKE) and home as KEY_HOME; keeping
+them on separate devices also lets each carry its own wake/keylayout policy.
 
-Split the node in two: the power button keeps its own device (grabbed by
-powerkey), while home + wireless land on a second device Android can read.
+Split the node in two: the power button keeps its own device, while home +
+wireless land on a second device Android can read.
 
 The Home button is mapped to **KEY_HOME**: Android treats it as "go to the
 launcher" (leave the running app and show the home screen).  MENU is on the
@@ -38,9 +36,8 @@ SPLIT = """\tmcu_buttons {
 \t};
 
 \t/*
-\t * Home + wireless are on a separate input device on purpose: powerkey
-\t * EVIOCGRABs the KEY_POWER device above, and if they shared it Android
-\t * would never see the physical Home button.
+\t * Home + wireless are on a separate input device on purpose: the power
+\t * button has its own device, and Android reads Home from this one.
 \t */
 \tmcu_home_buttons {
 \t\tcompatible = "gpio-keys";

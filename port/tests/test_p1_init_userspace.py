@@ -6,8 +6,8 @@ tmpfs, rotation that includes tombstones/crash dirs), validated card numeric
 flags, an honest DHCP publisher (no invented mask/DNS/lease, parsed-and-
 validated lease file, republish on late/renewed leases until dhcpcd exits),
 heartbeat gated on the card diag flag with correct task paths, strict
-memguard FIFO validation with starttime-revalidated SIGKILL, PortHelper that
-yields to a user-set screen timeout, and lateprobe/appwatch that no longer
+memguard FIFO validation with starttime-revalidated SIGKILL, a normal Android
+screen timeout with a one-time stay-on migration, and lateprobe/appwatch that no longer
 mask failures, remount debugfs unconditionally, act on stale PIDs, or block
 app detection for a minute.
 
@@ -74,8 +74,8 @@ check("cmp -s \"$src\" \"$dst\"" in ninit, "flusher does not skip unchanged file
 check('tmp="${dst%/*}/.${dst##*/}.tmp"' in init, "flusher copy is not tmp+rename atomic")
 check("LOG_CAP=262144" in ninit, "card log cap missing")
 check('tail -c "$LOG_CAP"' in ninit, "log cap_file does not tail -c")
-check("for f in flips.log dataflush.log porthelper.log" in ninit,
-      "flusher does not cap flips/dataflush/porthelper logs")
+check("for f in flips.log dataflush.log" in ninit,
+      "flusher does not cap flips/dataflush logs")
 check("cap_file /mnt/probe/flips.log" in ninit, "probe flips.log is not capped")
 for gone, what in [
     ('cp "$f" "$LOGDIR/"', "old non-atomic flusher copy"),
@@ -83,11 +83,9 @@ for gone, what in [
     ('cp /mnt/probe/ps.txt "$LOGDIR/ps.txt"', "ps-loop direct copy racing the flusher"),
     ('cp /mnt/probe/android-init.log "$LOGDIR/android-init.log"', "ps-loop direct copy racing the flusher"),
     ('>> "$LOGDIR/flips.log"', "flips logger writing straight to the card"),
-    ('> "$LOGDIR/porthelper.log"', "PortHelper writing straight to the card"),
 ]:
     check(gone not in init, f"removed racing writer still present: {what}")
 check('>> /mnt/probe/flips.log' in ninit, "flips logger does not write the probe tmpfs")
-check("> /mnt/probe/porthelper.log" in ninit, "PortHelper does not write the probe tmpfs")
 rot = init.index('"$LOGDIR"/tombstones')
 check("crash-*" in init[rot:rot + 400], "rotation does not move crash-* dirs")
 check('[ -e "$f" ] || continue' in init, "rotation does not handle non-file entries")
@@ -243,15 +241,29 @@ echo "list=$(valid_list 10.0.0.1 bogus 8.8.8.8 999.1.1.1)"
                  "list=10.0.0.1 8.8.8.8"]:
         check(want in out, f"DHCP hook validator: missing {want!r} in:\n{out}{r.stderr}")
 
-# --- PortHelper yields to a user-set screen timeout ---------------------------
-check('[ "${SCREEN_TIMEOUT:--1}" = "-1" ]' in ninit,
-      "PortHelper still starts when a real screen timeout is configured")
-check("helper_timeout_set" in init and "SEEN_MINUS1" in init,
-      "PortHelper supervisor does not poll settings.db for a real timeout")
-check("SELECT value FROM system WHERE name='screen_off_timeout'" in init,
-      "PortHelper supervisor does not read screen_off_timeout")
-sup = init.index("helper_timeout_set")
-check("exit 0" in init[sup:sup + 3000], "PortHelper supervisor does not exit on a real timeout")
+# --- no keep-awake helper, no short-press daemon, no stay-on wake lock --------
+for gone, what in [
+    ("PortHelper", "PortHelper kept in the init"),
+    ("porthelper.jar", "porthelper.jar still installed/started"),
+    ("powerkey", "the short-press shutdown daemon is still referenced"),
+    ("svc power stayon true", "stayon true still holds a wake lock while charging"),
+    ("SCREEN_TIMEOUT=-1", "the screen timeout is still forced to -1"),
+    ("disableKeyguard", "the init still disables the stock keyguard"),
+]:
+    check(gone not in init, f"removed keep-awake path still present: {what}")
+check("svc power stayon false" in init and "/data/.cyano3ds_stayon_reset" in init,
+      "no first-boot stay-on=0 migration with a no-wake-lock settings reload")
+check("if [ -n \"$SCREEN_TIMEOUT\" ]" in init and "left at the CM7/CM6 default" in init,
+      "a card timeout override is not gated, or no-flag leaves the user's timeout alone")
+
+# --- lid sensor arming + generic pre-suspend hook sysfs wiring ----------------
+check("*/lid_enabled" in init and "*/presuspend_hook" in init,
+      "init does not wire lid_enabled / presuspend_hook")
+check("sleep_on_close" not in init and "sleep_hook" not in init and
+      "/bin/lid-sleep-hook" not in init,
+      "init still uses the old lid sleep_on_close/sleep_hook names")
+check("/bin/presuspend" in init and "/bin/pre-shutdown" in init,
+      "the generic pre-suspend or final shutdown helper is not installed")
 
 # --- lateprobe: no masked grep, no unconditional remount, fresh PIDs ----------
 check(lateprobe.count("mount -t debugfs") == 1,

@@ -57,31 +57,44 @@ else
 	fail "high-resolution timers inactive (resolution ${HRES:-unknown} ns)"
 fi
 
-echo "--- lid sleep (ctr_lid.c, mach-ctr/pm.c) ---"
+echo "--- lid / suspend hooks (Android owns the screen) ---"
 LID=$(ls -d /sys/bus/platform/devices/*mcu-lid* 2>/dev/null | head -n 1)
 if [ -n "$LID" ]; then
 	pass "lid driver bound ($LID)"
-	if grep -qx 1 "$LID/sleep_on_close"; then
-		pass "sleep on close enabled"
+	# lid_enabled is the arming gate: 0 at boot so a lid shut during boot
+	# cannot sleep the console before Android is ready.  Init writes 1 about
+	# 15 s after bootCompleted; enabling emits the current lid state as SW_LID
+	# so a shut lid goes through Android's normal screen-off flow.
+	if grep -qx 1 "$LID/lid_enabled" 2>/dev/null; then
+		pass "lid sensor armed (lid_enabled=1)"
 	elif ! grep -q "PowerManagerService: bootCompleted" /mnt/probe/android-log.txt 2>/dev/null; then
-		info "sleep on close not armed yet (it waits 15 s after bootCompleted, which has not happened; the rest of this report is still valid)"
+		info "lid not armed yet (it waits 15 s after bootCompleted, which has not happened; the rest of this report is still valid)"
 	else
-		fail "sleep on close enabled"
+		fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null))"
 	fi
-	check "sleep hook is /bin/lid-sleep-hook" grep -qx /bin/lid-sleep-hook "$LID/sleep_hook"
+	check "pre-suspend hook is /bin/presuspend" grep -qx /bin/presuspend "$LID/presuspend_hook"
 	info "lid closed now: $(cat "$LID/closed" 2>/dev/null)"
 else
 	fail "lid driver bound (no *mcu-lid* platform device)"
 fi
 check "suspend to RAM offered" grep -qw mem /mnt/sysfs-real/power/state
-info "sleep mode: $(kmsg 'ctr-pm: sleep mode ready' | tail -n 1 | strip)"
+MODE=$(kmsg 'ctr-pm: sleep mode ready' | tail -n 1)
+info "sleep mode: $(echo "$MODE" | strip)"
+case "$MODE" in
+	*"deep PDN sleep"*) pass "deep PDN sleep is the default suspend mode" ;;
+	*"screen-off sleep"*) fail "light screen-off sleep active (deep PDN default not in effect)" ;;
+	'') info "sleep mode line not in kmsg (log rotated or older kernel)" ;;
+	*) info "sleep mode: $MODE" ;;
+esac
 n=$(kmsg "ctr-pm: woke up" | wc -l)
-light=$(kmsg "ctr-pm: woke up \(screen-off" | wc -l)
-mcu=$(kmsg "ctr-pm: woke up \(PDN wake reason .*MCU" | wc -l)
-info "sleeps this boot: $n (screen-off: $light; deep, woken by MCU events: $mcu)"
+light=$(kmsg "ctr-pm: woke up (screen-off sleep" | wc -l)
+deep=$(kmsg "ctr-pm: woke up (PDN wake reason" | wc -l)
+info "sleeps this boot: $n (deep PDN: $deep; light fallback: $light)"
 info "$(kmsg 'ctr-pm: woke up' | tail -n 1 | strip)"
-if [ "$mcu" -ge 3 ] && [ "$mcu" -eq "$((n - light))" ]; then
-	fail "every deep sleep was cut short by an MCU event (the old lid bug)"
+if [ "$light" -gt 0 ]; then
+	fail "light sleep fallback observed ($light of $n sleeps; deep default not holding)"
+elif [ "$deep" -gt 0 ]; then
+	pass "all $deep sleeps used deep PDN (no light fallback)"
 fi
 r=$(kmsg "sleep refused" | wc -l)
 [ "$r" -gt 0 ] && info "refused suspends: $r ($(kmsg 'PM: .*failed to suspend|suspend.*error' | tail -n 1 | strip))"
@@ -354,14 +367,24 @@ else
 	info "tars: $(ls -l /mnt/sd/android/*.tar 2>/dev/null | awk '{print $5, $NF}' | tr '\n' ' ')"
 fi
 
-echo "--- screen timeout ---"
+echo "--- screen timeout / lock screen ---"
 T=$(/system/xbin/sqlite3 /data/data/com.android.providers.settings/databases/settings.db \
 	"SELECT value FROM system WHERE name='screen_off_timeout'" 2>/dev/null)
-if [ "$T" = -1 ] || [ -s /mnt/sd/CYANO3DS/screen-timeout ]; then
-	pass "screen_off_timeout=$T (never, or CYANO3DS/screen-timeout)"
+OVR=$(head -c 64 /mnt/sd/CYANO3DS/screen-timeout 2>/dev/null | tr -d ' \t\r\n')
+normal_timeout() {
+	case "$1" in
+		''|0|-1|*[!0-9]*) return 1 ;;
+		*) return 0 ;;
+	esac
+}
+if [ -n "$OVR" ]; then
+	pass "screen timeout overridden by CYANO3DS/screen-timeout=$OVR (settings.db=${T:-unreadable})"
+elif normal_timeout "$T"; then
+	pass "screen_off_timeout=$T ms (normal Android timeout; POWER/HOME/lid wake to the stock lock screen)"
 else
-	fail "screen_off_timeout=${T:-unreadable}: the screens will turn off and only a reboot brings them back"
+	fail "screen_off_timeout=${T:-unreadable}: no normal timeout and no CYANO3DS/screen-timeout override"
 fi
+info "lock screen: stock CM7/CM6 keyguard (nothing disables it); POWER short press = sleep/wake, long press = power menu"
 
 echo "--- top-screen console log ---"
 if ps | grep -v grep | grep -q "logdump"; then

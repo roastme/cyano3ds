@@ -10,7 +10,8 @@ something changed:
 This extracts the script from the tracked /init template, points its paths at
 a temp directory and runs it with the host's busybox (the same 1.36.1 the
 initramfs uses), so every check here is about what the script writes, not
-about how the script reads.
+about how the script reads.  Non-periodic reasons (lid-close, presuspend,
+shutdown) take the same waiting flock path.
 """
 import os
 import subprocess
@@ -96,6 +97,11 @@ with tempfile.TemporaryDirectory() as td:
     o5 = go("lid-close")
     holder.wait()
     check("saved data-cm7.tar" in o5, "lid-close save did not wait for the lock: " + o5)
+
+    time.sleep(1.1)
+    (data / "system/packages.xml").write_text("<packages v='3'/>")
+    o6 = go("presuspend")
+    check("saved data-cm7.tar" in o6, "presuspend save did not rewrite the state tar: " + o6)
 
     time.sleep(1.1)
     (data / "app/game.apk").unlink()

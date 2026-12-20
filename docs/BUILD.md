@@ -88,9 +88,9 @@ sudo apt-get install -y --no-install-recommends \
   there is nothing to install by hand. Override the source with
   `FIRMTOOL_REPO=`.
 - `python3-venv` is required for that venv.
-- `default-jre-headless` + `zip` are for `PortHelper` (step 6): without Java
-  the initramfs still builds, but the keep-awake helper is skipped and the
-  screen will time out on device.
+- A JDK is no longer needed to pack the initramfs: the former keep-awake
+  helper and its smali jar are gone (the stock Android timeout/lock screen are
+  used). Java is still needed to rebuild the Android system image from source.
 
 Three things are set up once in the checkout (none of them is in git):
 
@@ -103,20 +103,13 @@ mkdir -p src tools firmware/ath6k/AR6002/nwm
 #    Link them into place:
 ln -sfn ../port/android-staging src/android-staging
 
-# b. Static armel busybox sources — mkinitramfs.sh builds a static busybox
+# c. Static armel busybox sources — mkinitramfs.sh builds a static busybox
 #    from this tarball automatically on its first run (SHA-256 verified
 #    against port/pins.sh):
 wget -P src https://busybox.net/downloads/busybox-1.36.1.tar.bz2
-
-# c. smali — mkinitramfs.sh assembles port/initramfs/PortHelper.smali with it.
-#    The Maven Central jar has no Main-Class manifest and needs its deps,
-#    so build a fat executable jar (one-time):
-bash port/scripts/build-smali-jar.sh
-#    (or manually: wget the smali-2.5.2.jar from Maven Central and repackage
-#     with jcommander, guava, antlr, dexlib2, util, stringtemplate)
 ```
 
-(`src/`, `tools/smali.jar`, `busybox-*.tar.bz2` and `firmware/` are all
+(`src/`, `busybox-*.tar.bz2` and `firmware/` are all
 build-local; none of them is committed.)
 
 ## 1. Sources
@@ -415,12 +408,13 @@ the host-test level.
 bash port/scripts/mkinitramfs.sh "$OUT"   # -> out/initramfs.cpio.gz
 ```
 
-This builds the boot stage: it compiles the static busybox (step 0) and the
-`PortHelper` keep-awake jar (needs Java + `tools/smali.jar`, otherwise it
-prints a warning and the screen will time out), starts Android's `init` as a
-child (not PID 1), mounts `/system` from the image, seeds `/data`, installs
-APKs dropped in `CYANO3DS/` on the card, and keeps a log on the SD card. It
-asserts the 8 MiB initramfs size limit that `firm_linux_loader` enforces.
+This builds the boot stage: it compiles the static busybox (step 0), starts
+Android's `init` as a child (not PID 1), mounts `/system` from the image,
+seeds `/data`, installs APKs dropped in `CYANO3DS/` on the card, installs the
+generic `/bin/presuspend` and `/bin/pre-shutdown` helpers, and keeps a log on
+the SD card. Android owns the screen timeout and the lock screen; there is no
+keep-awake helper or Java build step. The build asserts the 8 MiB initramfs
+size limit that `firm_linux_loader` enforces.
 
 The `/init` script and the other files packed into the initramfs are tracked
 templates under `port/initramfs/` (`init.sh.in`, `bin/`, `etc/`, `init.rc/`);
@@ -487,7 +481,7 @@ ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$SRCDIR" "$OUT"
 | --- | --- |
 | `apply-kernel-port.sh` fails on `cd .../src` or misses `ashmem-*.c` | Step 0 symlink missing — create `src/android-staging` pointing at `port/android-staging`. |
 | `mkinitramfs.sh` cannot find `busybox-1.36.1.tar.bz2` | Step 0 download missing — fetch it into `src/`. |
-| `could not build porthelper.jar` warning | Java/smali/zip missing — install `default-jre-headless` + `zip`, fetch `tools/smali.jar` (step 0). The build still completes, but the screen will time out on device. |
+| `CYANO3DS/screen-timeout` override not applied | On a fresh `/data` it is written after `bootCompleted`; check `CYANO3DS/firstboot-settings.log`. An invalid value is rejected in `CYANO3DS/init.log` (want `-1` or `1`..`2147483647`). With no card flag the CM7/CM6 default/user value is intentionally left alone. |
 | `mkinitramfs.sh` stops: no NWM Wi-Fi blobs | Step 4 not done. Dump and carve the blobs, then put `stub_data.bin`, `stub_code.bin`, `main_type4.bin` and `database.bin` in `firmware/ath6k/AR6002/nwm/` (or set `NWM_DIR`). `ALLOW_NO_WIFI_FW=1` builds an initramfs without Wi-Fi, for bring-up only. |
 | `mksd.sh: missing ... (run the build scripts first)` | The artifacts are not in the directory `mksd.sh` reads. The build scripts default to `<repo>/out`; check that steps 2, 3 and 6 wrote there (`"$OUT"` in the commands above), or pass the same directory with `--dist=`. |
 | `mksd.sh: refusing to stage an unverified system image` | The `system.img` lacks the source-build stamp/markers (a prebuilt or pre-source-patch image). Image patching no longer exists: re-run `apply-cm{6,7}-device.sh` on a freshly synced tree, rebuild with `make`, and repackage (`cm{6,7}-rootless.sh package`) — or take the packaged images from the CI workflows above. |

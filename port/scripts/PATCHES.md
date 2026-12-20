@@ -89,6 +89,7 @@ drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
 | --- | --- | --- | --- |
 | `fix-cm-init-dev-mount.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Disable Android init's `mount("tmpfs", "/dev", ...)`: the port's initramfs already owns `/dev` | `test_patch_idempotence.py` |
 | `fix-cm-init-rc.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Apply the 3DS `init.rc` deltas (`ANDROID_CACHE=/data`, storage mounts and apanic/LMK writes commented out, unusable services dropped, 3DS on init/boot/post-fs + Wi-Fi additions) to the source `init.rc` for cm6/cm7 | `test_patch_idempotence.py` |
+| `fix-cm-sleep.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Route the 3DS shell `EV_SW/SW_LID` through Android's normal sleep/wake (lid close -> `goToSleep` + keyguard, lid open -> keyguard wake; no slider rotation/keyboard side effects) and run `/bin/pre-shutdown` log/data flush from the power menu before `Power.shutdown()` (CM6 Froyo + CM7 Gingerbread) | `test_android_sleep_patches.py` |
 | `fix-cm6-audio.py` | `apply-cm6-device.sh` | Audio HAL routing for Froyo | — |
 | `fix-cm6-camera.py` | `apply-cm6-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Froyo's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm6-ime.py` | `apply-cm6-device.sh` | Always use the inline IME (framework source; landscape fullscreen-extract eats keystrokes) | `test_patch_idempotence.py` |

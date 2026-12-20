@@ -22,10 +22,13 @@
  * no-op (returning -EINVAL would leave a NULL device in LightsService; it
  * ignores those, but opening them keeps the framework's eyes on us).
  *
- * The HAL deliberately does not implement "screen off": Android's screen
- * timeout sends brightness 0, which the kernel maps to the smallest safe PWM
- * duty rather than 0%.  Powering the backlights down is the MCU/lid path's
- * job (ctr_lid.c), not a brightness write.
+ * Android's screen timeout sends brightness 0 for screen off.  ctr_backlight.c
+ * now treats that as a real blank: it switches the MCU backlight rails off
+ * (both panels) and stops the PWM only afterwards, and brightness > 0 re-enables
+ * the PWM/duty before the rails go back on (PMIC open-circuit protection).
+ * No special HAL path is needed: writing the same level to both files is all
+ * the HAL does, and a screen Android turned off stays off across a refused
+ * suspend because the kernel tracks the desired display state.
  */
 
 #define LOG_TAG "Lights3DS"
