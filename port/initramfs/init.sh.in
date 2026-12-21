@@ -1048,7 +1048,14 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# written into settings.db before Android starts when the DB already
 		# exists.  On a fresh first boot the override is applied after
 		# bootCompleted by the first-boot migration block further down.
+		#
+		# Older betas forced screen_off_timeout=-1 ("never") on every boot;
+		# that persisted in settings.db after the init stopped doing it.  Reset
+		# such a stale -1 to the 60 s default ONCE, guarded by
+		# /data/.cyano3ds_timeout_reset, so a -1 the user later chooses in
+		# Settings survives the next boot.
 		SETTINGS_DB=/data/data/com.android.providers.settings/databases/settings.db
+		TIMEOUT_MARK=/data/.cyano3ds_timeout_reset
 		SCREEN_TIMEOUT=""
 		if [ -s "$LOGDIR/screen-timeout" ]; then
 			v=$(card_num_flag "$LOGDIR/screen-timeout")
@@ -1064,11 +1071,28 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 					"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$SCREEN_TIMEOUT');" \
 					2>>"${LOGF:-/dev/null}"; then
 					say "screen_off_timeout=$SCREEN_TIMEOUT in settings.db (CYANO3DS/screen-timeout override)"
+					: > "$TIMEOUT_MARK"
 				else
 					say "screen-timeout override: sqlite3 FAILED"
 				fi
 			else
 				say "screen-timeout override=$SCREEN_TIMEOUT: no settings.db yet (first boot) or no sqlite3; will apply after bootCompleted"
+			fi
+		elif [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ] && [ ! -f "$TIMEOUT_MARK" ]; then
+			cur_to=$(/system/xbin/sqlite3 "$SETTINGS_DB" \
+				"SELECT value FROM system WHERE name='screen_off_timeout' LIMIT 1;" 2>/dev/null)
+			if [ "$cur_to" = "-1" ]; then
+				if /system/xbin/sqlite3 "$SETTINGS_DB" \
+					"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '60000');" \
+					2>>"${LOGF:-/dev/null}"; then
+					say "screen_off_timeout: stale -1 migrated to 60000 (one-time)"
+					: > "$TIMEOUT_MARK"
+				else
+					say "screen_off_timeout migration: sqlite3 FAILED"
+				fi
+			else
+				: > "$TIMEOUT_MARK"
+				say "screen timeout: left at the CM7/CM6 default / user setting (no CYANO3DS/screen-timeout)"
 			fi
 		else
 			say "screen timeout: left at the CM7/CM6 default / user setting (no CYANO3DS/screen-timeout)"
@@ -2038,8 +2062,11 @@ GBCXML
 		# Charging must not keep the screen on: stay_on_while_plugged_in is
 		# migrated to 0 ONCE, guarded by /data/.cyano3ds_stayon_reset.  After
 		# the marker exists a user can enable stay-awake in Settings and later
-		# boots leave it alone.  With no card flag, the timeout and the lock
-		# screen are exactly CM7/CM6's default or the user's own setting.
+		# boots leave it alone.  A stale screen_off_timeout=-1 is likewise reset
+		# to 60000 once, guarded by /data/.cyano3ds_timeout_reset; the reload
+		# poke is shared because `svc power stayon false` makes
+		# PowerManagerService re-read all System settings (including the
+		# timeout) through its ContentQueryMap, without holding a wake lock.
 		if [ -x /system/bin/svc ]; then
 			(
 				BCP=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar
@@ -2084,9 +2111,23 @@ GBCXML
 				SQL=""
 				POKE=0
 				MIGRATE=0
+				TIMEOUT_NOTE="unchanged"
 				[ -f /data/.cyano3ds_stayon_reset ] && MIGRATE=1
+				TIMEOUT_MARKED=1
+				[ -f /data/.cyano3ds_timeout_reset ] || TIMEOUT_MARKED=0
 				if [ -n "$SCREEN_TIMEOUT" ]; then
 					SQL="$SQL INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$SCREEN_TIMEOUT');"
+					TIMEOUT_NOTE="$SCREEN_TIMEOUT (card override)"
+				elif [ "$TIMEOUT_MARKED" = 0 ]; then
+					CUR_TO=$(/system/xbin/sqlite3 "$SDB" \
+						"SELECT value FROM system WHERE name='screen_off_timeout' LIMIT 1;" 2>/dev/null)
+					if [ "$CUR_TO" = "-1" ]; then
+						SQL="$SQL INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '60000');"
+						TIMEOUT_NOTE="stale -1 migrated to 60000 (one-time)"
+						POKE=1
+					else
+						TIMEOUT_NOTE="${CUR_TO:-default}"
+					fi
 				fi
 				# Port defaults that must survive a first boot: electron-beam
 				# animation off (wake repaint) and unknown sources on.
@@ -2096,8 +2137,9 @@ GBCXML
 					POKE=1
 				fi
 				if /system/xbin/sqlite3 "$SDB" "$SQL" 2>/dev/null; then
-					echo "first-boot settings at $(date +%T): screen_off_timeout=${SCREEN_TIMEOUT:-unchanged}, electron_beam_*=0, install_non_market_apps=1, stay_on_while_plugged_in=0 (once)"
+					echo "first-boot settings at $(date +%T): screen_off_timeout=$TIMEOUT_NOTE, electron_beam_*=0, install_non_market_apps=1, stay_on_while_plugged_in=0 (once)"
 					[ "$MIGRATE" = 0 ] && : > /data/.cyano3ds_stayon_reset
+					[ "$TIMEOUT_MARKED" = 0 ] && : > /data/.cyano3ds_timeout_reset
 				else
 					echo "first-boot settings: sqlite3 FAILED"
 					POKE=0
@@ -2105,11 +2147,13 @@ GBCXML
 				if [ "$POKE" = 1 ]; then
 					# Reload the settings just written behind system_server's
 					# back.  `stayon false` writes the same 0 as the migration
-					# above and holds no wake lock (`true` used to hold one).
-					# Only on this one migration: poking on later boots would
-					# overwrite stay-on again if the user enabled it.  By then
-					# a card timeout override was already applied before Android
-					# started (see the block above), so no poke is needed.
+					# above and holds no wake lock (`true` used to hold one);
+					# PowerManagerService's SettingsObserver then re-reads
+					# SCREEN_OFF_TIMEOUT too.  Only on the stay-on migration or
+					# the one-time stale-timeout reset: poking on later boots
+					# would overwrite stay-on again if the user enabled it.  By
+					# then a card timeout override was already applied before
+					# Android started (see the block above), so no poke is needed.
 					PATH=/system/bin:$PATH BOOTCLASSPATH="$BCP" \
 						/system/bin/svc power stayon false &
 					SVCPID=$!

@@ -827,6 +827,35 @@ with tempfile.TemporaryDirectory() as td:
         s = (root / "drivers/platform/nintendo3ds" / name).read_text()
         check("resume_early" in s and "SIMPLE_DEV_PM_OPS" not in s,
               f"{name} must restore the bus in resume_early, not normal resume")
+    p_i2c = root / "drivers/platform/nintendo3ds/ctr_i2c.c"
+    s = p_i2c.read_text()
+    check("platform_get_resource(pdev" in s and
+          "res->start == 0x10148000" in s,
+          "ctr_i2c.c panel bus lookup does not match MMIO 0x10148000")
+    check("i2c@10144000" not in s and "strcmp(dev->of_node->name" not in s,
+          "ctr_i2c.c still matches the stale DT node name")
+    # Repair an already-patched tree carrying the old wrong bus lookup.
+    cur = p_i2c.read_text()
+    a = cur.index("\t/* The LCD panels are on I2C bus 2")
+    b = cur.index("static int ctr_i2c_remove")
+    old_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
+               "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
+               "\t\tctr_i2c_bus2 = adap;\n")
+    p_i2c.write_text(cur[:a] + old_bus + cur[b:])
+    repaired = []
+    for attempt in (1, 2):
+        r = run(["python3", "-", str(root)], input=py, timeout=30)
+        check(r.returncode == 0,
+              f"phone-sleep repair failed on run {attempt}: "
+              f"{r.stderr.strip() or r.stdout.strip()}")
+        repaired.append(digest(root))
+    check(repaired[0] == repaired[1],
+          "phone-sleep repair changed files on its second run")
+    s = p_i2c.read_text()
+    check("platform_get_resource(pdev" in s and
+          "res->start == 0x10148000" in s and
+          "strcmp(dev->of_node->name" not in s and "i2c@10144000" not in s,
+          "phone-sleep block did not repair the old ctr_i2c bus lookup")
     s = (root / "kernel/power/main.c").read_text()
     check("ctr_pm_cancel_suspend_request" in s and
           'sysfs_streq(buf, "on")' in s and

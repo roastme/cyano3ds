@@ -176,6 +176,11 @@ check("ctr_pm_lcd_init" in body(lid, "ctr_lid_resume", "#endif"),
 check("ctr_lid_hw_resume(lid)" in susp and
       susp.find("ctr_lid_hw_resume(lid)") < susp.find("ctr_backlight_display_off"),
       "failed lid suspend must roll back MCU state before blanking the display")
+hw_susp = body(lid, "static int ctr_lid_hw_suspend", "static int ctr_lid_hw_resume")
+stat_at = hw_susp.find("regmap_read(lid->map, MCU_REG_IRQ_STAT")
+mask_at = hw_susp.find("regmap_write(lid->map, MCU_REG_IRQ_MASK")
+check(0 <= stat_at < mask_at,
+      "ctr_lid_hw_suspend must clear pending MCU IRQ_STAT before writing IRQ_MASK")
 
 # --- ctr_backlight: single owner of display power ---------------------------
 bl = drv("ctr_backlight.c")
@@ -229,7 +234,7 @@ check("PDN_CNT_VRAM_OFF" in pm and "ctr_pm_lcd_deinit" in pm and
 check("EXPORT_SYMBOL_GPL(ctr_pm_lcd_deinit)" in pm and
       "EXPORT_SYMBOL_GPL(ctr_pm_lcd_init)" in pm,
       "pm.c does not export the LCD helpers for ctr_lid")
-enter = body(pm, "static int ctr_pm_enter", "static const struct platform_suspend_ops")
+enter = body(pm, "static int ctr_pm_enter(suspend_state_t", "static const struct platform_suspend_ops")
 bad_calls = [x for x in ("ctr_backlight_display_", "ctr_pm_lcd_",
                          "ctr_i2c_write_reg(", "regmap_write(",
                          "regmap_read(", "msleep(") if x in enter]
@@ -241,6 +246,18 @@ check(0 <= gfx_sleep < vram_chip,
       "PDN_CNT_VRAM_OFF check must come after ctr_gfx_sleep()")
 check("ctr_gfx_wake();" in enter[vram_chip:],
       "refusing deep sleep after GX sleep leaves graphics unrestored")
+begin = body(pm, "static int ctr_pm_begin(suspend_state_t", "static int ctr_pm_enter(")
+check(".begin\t= ctr_pm_begin" in pm and "static int ctr_pm_begin" in pm,
+      "pm.c does not refuse bad suspends in .begin (before CPU hotplug)")
+check("pm_wakelocks_active()" in begin and "ctr_suspend_retry" in begin,
+      "ctr_pm_begin does not refuse a held Android wakelock before hotplug")
+check("MCU interrupt pending, not sleeping" in begin and
+      "WRITE_ONCE(ctr_suspend_requested, false)" in begin,
+      "ctr_pm_begin does not refuse a pending MCU interrupt before hotplug")
+check("pm_wakelocks_active()" not in enter,
+      "ctr_pm_enter still checks the wakelock after offlining non-boot CPUs")
+check("MCU interrupt pending, not sleeping" in enter,
+      "ctr_pm_enter lost the last-moment MCU-pending check")
 
 # --- alarm-dev.c: wakeup alarms program the MCU RTC -------------------------
 alarm = read(PORT / "kernel" / "drivers" / "staging" / "android" / "alarm-dev.c")

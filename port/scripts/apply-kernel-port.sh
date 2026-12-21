@@ -1096,9 +1096,18 @@ EXPORT_SYMBOL_GPL(ctr_i2c_write_reg);
     adapter = "\tadap->algo_data\t= i2c;\n"
     if adapter in s:
         s = s.replace(adapter, adapter +
-                      "\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
-                      "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
-                      "\t\tctr_i2c_bus2 = adap;\n", 1)
+                      "\t/* The LCD panels are on I2C bus 2 = 0x10148000 (the\n"
+                      "\t * IR/gyro controller), NOT the MCU bus at 0x10144000.\n"
+                      "\t * Match the MMIO resource: on 5.11 the DT node's\n"
+                      "\t * ->name is \"<NULL>\" (the node name lives in\n"
+                      "\t * ->full_name), so strcmp(of_node->name, ...) never\n"
+                      "\t * matched and ctr_i2c_write_reg() returned -ENODEV. */\n"
+                      "\t{\n"
+                      "\t\tstruct resource *res = platform_get_resource(pdev,\n"
+                      "\t\t\t\t\t\t\tIORESOURCE_MEM, 0);\n"
+                      "\t\tif (res && res->start == 0x10148000)\n"
+                      "\t\t\tctr_i2c_bus2 = adap;\n"
+                      "\t}\n", 1)
     remove = ("static int ctr_i2c_remove(struct platform_device *pdev)\n"
               "{\n\tstruct ctr_i2c *i2c = platform_get_drvdata(pdev);\n")
     if remove in s:
@@ -1107,6 +1116,32 @@ EXPORT_SYMBOL_GPL(ctr_i2c_write_reg);
                       "\t\tctr_i2c_bus2 = NULL;\n", 1)
     return s
 patch(p, "ctr_i2c_write_reg", i2c, "bus-2 panel I2C helper")
+
+# Repair trees patched before the bus-2 lookup was fixed (the marker above
+# makes patch() a no-op on them): the old code compared ->name against
+# "i2c@10144000", which both never matched and named the MCU bus.
+s = p.read_text()
+old_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
+           "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
+           "\t\tctr_i2c_bus2 = adap;\n")
+new_bus = ("\t/* The LCD panels are on I2C bus 2 = 0x10148000 (the\n"
+           "\t * IR/gyro controller), NOT the MCU bus at 0x10144000.\n"
+           "\t * Match the MMIO resource: on 5.11 the DT node's\n"
+           "\t * ->name is \"<NULL>\" (the node name lives in\n"
+           "\t * ->full_name), so strcmp(of_node->name, ...) never\n"
+           "\t * matched and ctr_i2c_write_reg() returned -ENODEV. */\n"
+           "\t{\n"
+           "\t\tstruct resource *res = platform_get_resource(pdev,\n"
+           "\t\t\t\t\t\t\tIORESOURCE_MEM, 0);\n"
+           "\t\tif (res && res->start == 0x10148000)\n"
+           "\t\t\tctr_i2c_bus2 = adap;\n"
+           "\t}\n")
+if old_bus in s:
+    verify = "platform_get_resource(pdev" not in s.replace(old_bus, "")
+    if verify:
+        s = s.replace(old_bus, new_bus, 1)
+        p.write_text(s)
+        print("    ctr_i2c.c: fixed panel I2C bus lookup to 0x10148000")
 
 # 7. PDN resets the on-SoC bus controllers too.  Re-apply the probe-time
 #    sanity reset on resume; without this the panel I2C writes above would go

@@ -558,20 +558,14 @@ static int ctr_pm_enter_light(void)
 	return 0;
 }
 
-static int ctr_pm_enter(suspend_state_t state)
+/*
+ * .begin runs before devices are suspended and, crucially, before the PM core
+ * offlines the secondary CPUs.  Refusing here (wakelock held, or an MCU event
+ * already pending) avoids a pointless device-suspend + CPU-hotplug round trip.
+ * The CPU-hotplug round trip is not free: it parks and restarts every core.
+ */
+static int ctr_pm_begin(suspend_state_t state)
 {
-	u32 wake_enable, reason;
-
-	/*
-	 * Android wakelocks.  CM7's native partial locks (EventHub, audio,
-	 * RIL) hold a /sys/power/wake_lock while they need the console and
-	 * release it when idle; its screen state is a separate Java-level
-	 * lock.  An active kernel lock means userspace still needs us up.
-	 * mainline's pm_wakeup_pending() only checks these when wakeup_count
-	 * was used, which GB does not, so ask the compat sysfs wakelock core
-	 * directly.  Remember the request and retry when the last lock goes;
-	 * the error resume path leaves the panels as Android wants them.
-	 */
 	if (pm_wakelocks_active()) {
 		pr_info("ctr-pm: Android wakelock held, not sleeping (will retry)\n");
 		if (!READ_ONCE(ctr_suspend_requested)) {
@@ -580,6 +574,19 @@ static int ctr_pm_enter(suspend_state_t state)
 		}
 		return -EBUSY;
 	}
+
+	/* an MCU event (lid opened, button) is already waiting: stay up */
+	if (!(readw(ctr_gpio3) & GPIO3_MCU_IRQ)) {
+		pr_info("ctr-pm: MCU interrupt pending, not sleeping\n");
+		WRITE_ONCE(ctr_suspend_requested, false);
+		return -EBUSY;
+	}
+	return 0;
+}
+
+static int ctr_pm_enter(suspend_state_t state)
+{
+	u32 wake_enable, reason;
 
 	/*
 	 * SMP sleep invariant: the suspend core offlines every non-boot CPU
@@ -595,7 +602,12 @@ static int ctr_pm_enter(suspend_state_t state)
 		return -EBUSY;
 	}
 
-	/* an MCU event (lid opened, button) raced with the suspend: stay up */
+	/*
+	 * Last-moment MCU check: an event (lid opened, button) can arrive
+	 * between .begin() and .enter(); with IRQs off we can only read the
+	 * line here, so stay up and let the MCU's still-pending interrupt
+	 * resume userspace.
+	 */
 	if (!(readw(ctr_gpio3) & GPIO3_MCU_IRQ)) {
 		pr_info("ctr-pm: MCU interrupt pending, not sleeping\n");
 		return -EBUSY;
@@ -673,6 +685,7 @@ static int ctr_pm_enter(suspend_state_t state)
 
 static const struct platform_suspend_ops ctr_pm_ops = {
 	.valid	= suspend_valid_only_mem,
+	.begin	= ctr_pm_begin,
 	.enter	= ctr_pm_enter,
 };
 

@@ -389,6 +389,16 @@ static int ctr_lid_hw_suspend(struct ctr_lid *lid)
 		}
 		lid->irq_mask[i] = v;
 	}
+	/*
+	 * Drop whatever is already pending before touching the mask (read
+	 * clears).  Writing the mask while an event is still pending lets the
+	 * MCU assert its interrupt line in the middle of the sequence, and the
+	 * MCU then NAKs the next I2C write (regmap_write returns -ENXIO, -6),
+	 * aborting the whole suspend.
+	 */
+	for (i = 0; i < MCU_IRQ_REGS; i++)
+		LID_STEP(regmap_read(lid->map, MCU_REG_IRQ_STAT + i, &v));
+
 	if (lid->irq_mask_saved) {
 		/* Always wake on shell-open, RTC alarm and charger events;
 		 * bits 24-29 (LCD acks) stay masked.  Buttons only when the lid
@@ -406,10 +416,6 @@ static int ctr_lid_hw_suspend(struct ctr_lid *lid)
 	}
 
 	LID_STEP(regmap_write(lid->map, MCU_REG_PWR_LED, MCU_PWR_LED_SLEEP));
-
-	/* like power_sleep(): drop whatever is already pending (read clears) */
-	for (i = 0; i < MCU_IRQ_REGS; i++)
-		LID_STEP(regmap_read(lid->map, MCU_REG_IRQ_STAT + i, &v));
 
 	/* "the application processor enters sleep": only for PDN sleep */
 	if (ctr_pm_sleep_is_deep())
