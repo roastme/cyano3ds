@@ -1097,6 +1097,29 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		else
 			say "screen timeout: left at the CM7/CM6 default / user setting (no CYANO3DS/screen-timeout)"
 		fi
+		# Auto-rotate screen.  Android enables it by default when an
+		# accelerometer is present; turn it off ONCE so the handheld starts
+		# in landscape (and does not rotate/poll the sensors while idle).
+		# /data/.cyano3ds_autorotate_off makes it survive only until the
+		# marker exists: a user who enables Auto-rotate in Settings later
+		# keeps their choice across boots.  On a fresh first boot there is
+		# no settings.db yet, so the first-boot migration below applies it
+		# after bootCompleted.
+		ROT_MARK=/data/.cyano3ds_autorotate_off
+		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ] && [ ! -f "$ROT_MARK" ]; then
+			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				"INSERT OR REPLACE INTO system (name, value) VALUES ('accelerometer_rotation', '0');" \
+				2>>"${LOGF:-/dev/null}"; then
+				say "accelerometer_rotation=0 in settings.db (auto-rotate disabled by default, one-time)"
+				: > "$ROT_MARK"
+			else
+				say "auto-rotate default: sqlite3 FAILED"
+			fi
+		elif [ ! -f "$ROT_MARK" ]; then
+			say "auto-rotate default: no settings.db yet (first boot) or no sqlite3; will set on the next boot"
+		else
+			say "auto-rotate: left at the user's Settings choice"
+		fi
 		# Window/transition animations off.  WindowManagerService composes
 		# every animation frame in software on the one 268 MHz core (a 300 ms
 		# activity transition is ~3 frames/s and keeps the CPU at 100%), so
@@ -2067,6 +2090,8 @@ GBCXML
 		# poke is shared because `svc power stayon false` makes
 		# PowerManagerService re-read all System settings (including the
 		# timeout) through its ContentQueryMap, without holding a wake lock.
+		# Auto-rotate is disabled once the same way (accelerometer_rotation=0,
+		# guarded by /data/.cyano3ds_autorotate_off).
 		if [ -x /system/bin/svc ]; then
 			(
 				BCP=/system/framework/core.jar:/system/framework/ext.jar:/system/framework/framework.jar:/system/framework/android.policy.jar:/system/framework/services.jar
@@ -2115,6 +2140,9 @@ GBCXML
 				[ -f /data/.cyano3ds_stayon_reset ] && MIGRATE=1
 				TIMEOUT_MARKED=1
 				[ -f /data/.cyano3ds_timeout_reset ] || TIMEOUT_MARKED=0
+				ROT_MARK=/data/.cyano3ds_autorotate_off
+				ROT_MARKED=1
+				[ -f "$ROT_MARK" ] || ROT_MARKED=0
 				if [ -n "$SCREEN_TIMEOUT" ]; then
 					SQL="$SQL INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$SCREEN_TIMEOUT');"
 					TIMEOUT_NOTE="$SCREEN_TIMEOUT (card override)"
@@ -2132,14 +2160,22 @@ GBCXML
 				# Port defaults that must survive a first boot: electron-beam
 				# animation off (wake repaint) and unknown sources on.
 				SQL="$SQL INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_on', '0'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_off', '0'); INSERT OR REPLACE INTO secure (name, value) VALUES ('install_non_market_apps', '1');"
+				if [ "$ROT_MARKED" = 0 ]; then
+					SQL="$SQL INSERT OR REPLACE INTO system (name, value) VALUES ('accelerometer_rotation', '0');"
+					ROT_NOTE="0 (auto-rotate disabled by default, one-time)"
+					POKE=1
+				else
+					ROT_NOTE="unchanged (user setting)"
+				fi
 				if [ "$MIGRATE" = 0 ]; then
 					SQL="$SQL INSERT OR REPLACE INTO system (name, value) VALUES ('stay_on_while_plugged_in', '0');"
 					POKE=1
 				fi
 				if /system/xbin/sqlite3 "$SDB" "$SQL" 2>/dev/null; then
-					echo "first-boot settings at $(date +%T): screen_off_timeout=$TIMEOUT_NOTE, electron_beam_*=0, install_non_market_apps=1, stay_on_while_plugged_in=0 (once)"
+					echo "first-boot settings at $(date +%T): screen_off_timeout=$TIMEOUT_NOTE, electron_beam_*=0, install_non_market_apps=1, stay_on_while_plugged_in=0 (once), accelerometer_rotation=$ROT_NOTE"
 					[ "$MIGRATE" = 0 ] && : > /data/.cyano3ds_stayon_reset
 					[ "$TIMEOUT_MARKED" = 0 ] && : > /data/.cyano3ds_timeout_reset
+					[ "$ROT_MARKED" = 0 ] && : > "$ROT_MARK"
 				else
 					echo "first-boot settings: sqlite3 FAILED"
 					POKE=0
@@ -2166,7 +2202,7 @@ GBCXML
 					echo "svc power stayon false: settings reload poked (no wake lock held, migration only)"
 				fi
 			) > "$LOGDIR/firstboot-settings.log" 2>&1 &
-			say "first-boot settings migration armed (card timeout override, stay-on=0 once, reload poke; waits for bootCompleted)"
+			say "first-boot settings migration armed (card timeout override, auto-rotate=0/stay-on=0 once, reload poke; waits for bootCompleted)"
 		fi
 		# No `service call statusbar` watchdog: IStatusBar code 2 is
 		# deactivate/collapse (1=activate, 3=toggle, 4=disable). The fix is
