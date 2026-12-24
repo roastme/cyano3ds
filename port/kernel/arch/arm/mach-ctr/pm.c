@@ -158,20 +158,20 @@ static void __iomem *ctr_scu_base;
  *   PDN_FCRAM_CNT before PDN sleep (and clears it on wake), but this path does
  *   not -- and cannot do so from code/stack living in FCRAM without a
  *   trampoline in non-FCRAM memory.  Entering PDN with FCRAM not in
- *   self-refresh corrupts RAM after wake (bad page maps / random SIGSEGVs).
- *   The 2026-12-22 hardware test also showed deep PDN waking ~10 ms after
- *   entry on the MCU line.  Hence the default is the light fallback.
+ *   self-refresh corrupts RAM after wake (bad page maps / random SIGSEGVs),
+ *   and deep PDN was observed to wake ~10 ms after entry on the MCU line.
+ *   Hence the default is the light fallback.
  *
  *   screen-off/light (default): the display helpers turn the panels
  *   and backlights off over the MCU, and the CPU waits in WFI until the MCU
  *   interrupt line is asserted.  Nothing is powered down, so nothing has to
  *   be rebuilt.
  *
- * NOTE: the deep PDN path has never been validated on real hardware.  The
- * LCD block/panel reset sequence below follows the publicly documented
- * register layout (3dbrew I2C registers, libn3ds register names) but is
- * implemented independently and is marked unverified where it cannot be
- * checked here.  3Beans does not model VRAM/LCD/SD/Wi-Fi power loss.
+ * NOTE: the deep PDN path is unverified on real hardware.  The LCD
+ * block/panel reset sequence below follows the publicly documented register
+ * layout (3dbrew I2C registers, libn3ds register names) but is implemented
+ * independently and is marked unverified where it cannot be checked here.
+ * 3Beans does not model VRAM/LCD/SD/Wi-Fi power loss.
  */
 static bool ctr_deep_sleep = false;
 core_param(ctr_deep_sleep, ctr_deep_sleep, bool, 0644);

@@ -118,10 +118,9 @@ PRODUCT_PROPERTY_OVERRIDES += \
     wifi.interface=wlan0
 
 # /default.prop is loaded before build.prop, so these early values must be
-# right from the first process.  Exactly the additions the packaging step
-# used to append to the built default.prop (see out/cm7-init/default.prop);
-# product config is parsed before build/core/main.mk's variant default block,
-# and none of these keys collide with the variant defaults.  In particular
+# right from the first process.  Product config is parsed before
+# build/core/main.mk's variant default block, and none of these keys collide
+# with the variant defaults.  In particular
 # dalvik.vm.dexopt-data-only=1 makes CM7 dexopt everything into the port's
 # single /data/dalvik-cache instead of $ANDROID_CACHE/dalvik-cache.
 ADDITIONAL_DEFAULT_PROPERTIES += \

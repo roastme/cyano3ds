@@ -33,9 +33,8 @@
 #     deletes the preinstalled Android SDK/.NET/ghc before anything is built
 #     and asserts at least 25 GB free.  The source tree (~11 GB with .repo),
 #     the chroot (~2 GB) and out/ need it.
-#   * time: recent full runs took roughly 45-50 minutes.  Timeouts below are
-#     calibrated to that with margin and stay within the 6 h hard limit; the
-#     6 h limit itself cannot be raised.
+#   * time: timeouts below are calibrated with margin and stay within the
+#     6 h hard limit; the 6 h limit itself cannot be raised.
 #
 # Cache: only the 12.04 chroot is cached, keyed ONLY on
 # port/scripts/cm7-rootless.sh.  The source tree and out/ are never cached:

@@ -29,10 +29,10 @@ OLD = """#ifdef CONFIG_KASAN
 NEW = """/*
  * 16 KiB kernel stacks (see fix-thread-size.py in the port).
  *
- * The port had a silent hard freeze under heavy Android framework load with no
- * oops/hung-task/softlockup/stack-protector report; a kernel stack overflow in
- * the interrupt path produces exactly that signature.  ARM already uses 16 KiB
- * stacks for KASAN, so this is the proven configuration.
+ * A silent hard freeze under heavy Android load with no
+ * oops/hung-task/softlockup/stack-protector report points to an
+ * interrupt-path stack overflow.  ARM uses 16 KiB stacks for KASAN, so this
+ * is the proven configuration.
  */
 #define THREAD_SIZE_ORDER\t2
 """

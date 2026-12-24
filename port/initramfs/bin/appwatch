@@ -14,9 +14,7 @@ n=0
 while true; do
 	cur=""; apppids=""
 	# Cheap detection: /proc/loadavg's 5th field is the last PID the kernel
-	# allocated, so only examine PIDs created since the previous poll.  The
-	# old version scanned all of /proc four times a second at nice -20, used
-	# 21 % CPU and tripled the boot time (it starved system_server).
+	# allocated, so only examine PIDs created since the previous poll.
 	if [ -z "$lastpid" ]; then
 		read _ _ _ _ lastpid _ < /proc/loadavg 2>/dev/null
 		[ -n "$lastpid" ] || lastpid=0

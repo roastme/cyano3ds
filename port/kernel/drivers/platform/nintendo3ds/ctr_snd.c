@@ -221,9 +221,7 @@ static int cdc_wait_mask(struct regmap *map, u16 pr, u8 val, u8 mask)
 			return 0;
 		usleep_range(1000, 2000);
 	}
-	/* A DAC that never comes up is a dead codec, not success: the
-	 * old `return 0` here let bring-up report "codec ready" over a
-	 * link that had timed out (the DAC-up wait below). */
+	/* A DAC that never comes up is a dead codec, not success. */
 	pr_err("codec reg %u: bits 0x%02x never became 0x%02x (last 0x%02x)\n",
 	       pr, mask, val, d);
 	return -ETIMEDOUT;
@@ -801,9 +799,7 @@ static inline unsigned int ctr_snd_circ_dist(unsigned int a, unsigned int b,
  * between pointer calls (always less than half the ring: the hrtimer calls
  * this every period) is summed and compared with the elapsed time: after
  * 100 ms within 3% the hardware pointer goes live, and the check repeats
- * every second.  (3Beans' CSND runs on a clock of its own, several times off
- * the guest's timekeeping: followed blindly, that pointer underran every
- * stream within half a second.)
+ * every second.
  */
 static void ctr_snd_rate_check(struct ctr_snd *snd,
 			       struct snd_pcm_runtime *rt,

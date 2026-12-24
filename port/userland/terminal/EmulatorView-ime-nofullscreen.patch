@@ -1,5 +1,5 @@
---- jackpal/androidterm2/EmulatorView.smali	2026-12-04 00:25:06.730296080 +0800
-+++ jackpal/androidterm2/EmulatorView.smali	2026-12-06 14:25:05.021461468 +0800
+--- jackpal/androidterm2/EmulatorView.smali
++++ jackpal/androidterm2/EmulatorView.smali
 @@ -1129,7 +1129,7 @@
  .end method
  

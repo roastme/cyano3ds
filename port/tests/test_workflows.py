@@ -23,7 +23,7 @@ DELETED_REFS = (
     "fix-cm7-ime-fullscreen.py", "patch-framework-res.py",
     "install-system-hals.sh", "build-cm6-hals.sh", "build-sensors-hal.sh",
     "build-lights-hal.sh", "build-camera-hal.sh", "--bake", "--from-image",
-    "/mnt/" "Movies", "CM7_IMAGE", "sd-staging",
+    "/mnt/", "CM7_IMAGE", "sd-staging",
 )
 
 FLAVORS = {

@@ -63,7 +63,7 @@ In short: sync the trimmed CM6 manifest, build inside a rootless Ubuntu
    card:
 
    ```bash
-   ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+   ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh /path/to/src out
    # -> out/cm6-installer/, out/Cyano3DS-Install-CM6.firm
    ```
 
@@ -113,8 +113,7 @@ patch from `port/scripts/PATCHES.md`; packaging never edits a built binary.
 - **Dalvik's cache lives in `/data`, not `/cache`.** Stock Froyo exports
   `ANDROID_CACHE=/cache` and optimises every `/system` dex into
   `/cache/dalvik-cache` — a tmpfs here, so every boot would re-optimise all
-  55 jars and apps into RAM (on the 128 MiB consoles the duplicate cache
-  pushed `system_server` into a SIGBUS loop). The device product sets
+  55 jars and apps into RAM. The device product sets
   `dalvik.vm.dexopt-data-only=1` in `default.prop`
   (`ADDITIONAL_DEFAULT_PROPERTIES`) and `fix-cm-init-rc.py` rewrites the
   export to `/data` in the source `init.rc`, matching the CM7 setup.
@@ -151,26 +150,21 @@ on the small New 3DS (2:0x6B). The driver probes all three addresses, so
 the same kernel runs on every console; `/bin/gyrocal` stores the measured
 zero-rate offset in `in_anglvel_*_calibbias`.
 
-There is no standalone route into an already-built image any more: the
-HALs are built by `make` from the patched source, `build-cm6-source.sh`
+The HALs are built by `make` from the patched source; `build-cm6-source.sh`
 packs them unchanged and `verify-system-img.py` fails the package step if
-any is missing. Rebuild from source (re-running `apply-cm6-device.sh` on a
-freshly synced tree) instead of editing an image.
+any is missing. Rebuild from source (`apply-cm6-device.sh` on a freshly
+synced tree) rather than editing an image.
 
 ## Fixed in-tree: the landscape keyboard
 
-This was a known issue and is fixed since v0.3.0-beta3; it is listed here
-because the fix is easy to lose in a rebuild. Froyo treats an implicit
-soft-keyboard request in fullscreen landscape as denied, so the IME never
-started in Term or Contacts. `port/scripts/fix-cm6-ime.py` (run by
-`apply-cm6-device.sh` before `make`, like CM7's `fix-cm7-ime.py`) flips
+Froyo treats an implicit soft-keyboard request in fullscreen landscape as
+denied, so the IME never starts in Term or Contacts.
+`port/scripts/fix-cm6-ime.py` (run by `apply-cm6-device.sh` before `make`,
+like CM7's `fix-cm7-ime.py`) flips
 `InputMethodService.onEvaluateFullscreenMode()`'s landscape return from
-true to false in the framework *source*, so implicit show requests are
-accepted for every app in a rebuilt image. The old script that flipped the
-same return inside a prebuilt `framework.jar` is deleted; rebuild from
-source instead.
-
-Verified in 3Beans: stock `Term.apk` opens LatinIME after the patch.
+true to false in the framework source, so implicit show requests are
+accepted for every app in a rebuilt image. Verified in 3Beans: stock
+`Term.apk` opens LatinIME after the patch.
 
 ## Sleep, power and the screen
 
@@ -196,8 +190,8 @@ bound as the old lid hook, no wake lock). The lid sensor is armed with
 `lid_enabled=1` about 15 s after `bootCompleted`. Android's power menu ends
 in `/bin/pre-shutdown`, which flushes logs/data, syncs and powers off without
 repeating the `ACTION_SHUTDOWN` broadcast or process-kill loop. Deep PDN sleep
-is the default with light sleep only as a debug fallback; the hardware
-restore path still needs validation (3Beans does not model it).
+is disabled and unsafe until the FCRAM self-refresh path exists; light
+screen-off sleep is the default suspend mode (see docs/INSTALL.md).
 
 ## Known issues
 

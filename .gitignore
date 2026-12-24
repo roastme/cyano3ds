@@ -2,8 +2,7 @@
 # .gitignore - Android (CyanogenMod 7.2) on the Nintendo 3DS port
 #
 # This repo is source code + documentation.  Build products, vendored
-# downloads, SD-card captures and the per-session development scratch
-# (notes, logs, archived boot artifacts) are local-only and ignored.
+# downloads, card captures and local logs are ignored.
 # ---------------------------------------------------------------------------
 
 # --- build outputs / generated staging trees -------------------------------
@@ -24,7 +23,7 @@
 # --- downloaded / vendored third-party material ----------------------------
 # src/    - busybox tarball + the android-staging symlink (BUILD.md step 0)
 # tools/  - smali.jar and friends (BUILD.md step 0)
-# firmware/ - carved Nintendo NWM Wi-Fi blobs (BUILD.md step 7); console-
+# firmware/ - carved Nintendo NWM Wi-Fi blobs (BUILD.md step 4); console-
 #             specific, never committed
 /src/
 /tools/
@@ -43,11 +42,7 @@
 # --- legacy build scripts (superseded by port/scripts/, never public) ----
 /legacy/
 
-# --- session scratch: development notes + throwaway scripts (never public) -
-/work/
-/scratch/
-/.scratch/
-/AGENTS.md
+# --- local run files --------------------------------------------------------
 /run.pid
 /port/userland/*test
 # --- binaries / archives / images / media ----------------------------------
@@ -82,6 +77,14 @@ desktop.ini
 *~
 *.swp
 *.lnk
+*.orig
+*.rej
+*.bak
+
+# --- logs and local patches -------------------------------------------------
+*.log
+/*.patch
 
 # --- local build output of port/userland/camera/build-camera-hal.sh
 /port/userland/camera/out/
+/port/tests/out/

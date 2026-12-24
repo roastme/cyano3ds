@@ -92,11 +92,11 @@ space than CM7 on the New 3DS.
 Build the installer after the normal build:
 
 ```bash
-bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+bash port/scripts/build-installer.sh /path/to/src out
 # -> out/installer/, out/Cyano3DS-Install.firm
 
 # Old 3DS / CM6:
-ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh "$HOME/p3ds/src" out
+ANDROID_FLAVOR=cm6 bash port/scripts/build-installer.sh /path/to/src out
 # -> out/cm6-installer/, out/Cyano3DS-Install-CM6.firm
 ```
 
@@ -268,9 +268,9 @@ to `DCIM/Camera`, and the Gallery and Music apps find files there.
 ## 8. Sleep, screen timeout and diagnostics
 
 **Sleep:** Android owns sleep, the screen and the lock screen, but automatic
-screen-off/lock and lid close sleep are **off by default** (beta4's phone-like
-power default is disabled: `screen_off_timeout=-1`, never auto-sleep/lock;
-`lid_enabled=0` at boot). To opt in, use the stock **Settings → Cyano3DS**
+screen-off/lock and lid close sleep are **off by default**
+(`screen_off_timeout=-1`, never auto-sleep/lock; `lid_enabled=0` at boot).
+To opt in, use the stock **Settings → Cyano3DS**
 screen (or stock Display → Screen timeout); changes are stored in
 `Settings.System` `cyano3ds_*` keys and apply on the **next restart**. Once a
 timeout is enabled it blanks both panels and shows the stock slide lock screen;
@@ -283,27 +283,24 @@ before it is ready.
 
 **Suspend depth:** light screen-off sleep is the only safe/enabled suspend
 mode. Deep whole-system (PDN) sleep (`ctr_deep_sleep=1`,
-`cyano3ds_suspend_mode`) is **disabled and not safe yet**: real
-Kernel11 puts FCRAM into self-refresh through `PDN_FCRAM_CNT` before PDN sleep
-and restores it on wake; without that, the 2026-12-22 hardware test corrupted
-RAM (kernel `Bad page map`/`Bad swap file entry`, random app SIGSEGVs, then a
-fatal kernel exception). It also woke ~10 ms after entry on the MCU line and
-its panel reset order made the panel I2C power-off fail with `-EIO`.
-init ignores a non-light `cyano3ds_suspend_mode` choice.
-`CYANO3DS/selftest.txt` reports which mode is active and counts deep vs light
-sleeps.
+`cyano3ds_suspend_mode`) is **disabled and not safe yet**: real Kernel11 puts
+FCRAM into self-refresh through `PDN_FCRAM_CNT` before PDN sleep and restores
+it on wake; without that, hardware testing corrupted RAM (kernel `Bad page
+map`/`Bad swap file entry`, random app SIGSEGVs, then a fatal kernel
+exception). Deep PDN also woke ~10 ms after entry on the MCU line, and its
+panel reset order made the panel I2C power-off fail with `-EIO`. init ignores
+a non-light `cyano3ds_suspend_mode` choice. `CYANO3DS/selftest.txt` reports
+which mode is active and counts deep vs light sleeps.
 
 **Android wakelocks are real.** The kernel provides `/sys/power/wake_lock`,
 `/sys/power/wake_unlock` (the mainline wakeup-source interface, configured for
 Android's millisecond timeout unit) and a truthful `/sys/power/state`; the
-initramfs no longer overlays them with a tmpfs. A held lock blocks suspend:
-with a lock held (e.g. music playing) the panels still go dark but the CPU
-stays up, and the console suspends when the last lock is released. Reading
-`state` lists `freeze mem`; writing `mem` requests a real suspend, which a held
-lock also refuses. `wake_unlock` of an unknown name is a no-op.
-`wait_for_fb_sleep`/`wait_for_fb_wake` remain the kernel's early-suspend
-handshake with SurfaceFlinger. Before each real suspend the kernel calls the
-generic `/bin/presuspend` hook (installed in the lid driver's
+initramfs does not overlay them with a tmpfs. A held lock blocks suspend: the
+panels still go dark but the CPU stays up until the last lock is released.
+Reading `state` lists `freeze mem`; writing `mem` requests a real suspend,
+which a held lock also refuses. `wait_for_fb_sleep`/`wait_for_fb_wake` remain
+the kernel's early-suspend handshake with SurfaceFlinger. Before each real
+suspend the kernel calls `/bin/presuspend` (installed in the lid driver's
 `presuspend_hook`): it flushes the card logs and `/data` with the same 120 s
 bound as before, and holds no wake lock. Android's power menu ends in
 `/bin/pre-shutdown`, which flushes logs/data, syncs and powers off without a

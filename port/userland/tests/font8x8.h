@@ -1,8 +1,6 @@
 /* 8x8 font, extracted from Linux lib/fonts/font_8x8.c (GPL-2.0).
  * 256 glyphs x 8 rows x 8 pixels; byte = one row, MSB = leftmost pixel.
- * NOTE: comments must be stripped before collecting the hex bytes - the
- * glyph comments contain their own "0xNN" index, which silently shifted
- * every glyph by one byte when this was first generated.
+ * Generated with comments stripped (glyph comments contain 0xNN indices).
  */
 #define FONT_W 8
 #define FONT_H 8

@@ -2,12 +2,10 @@
 """Screen timeout: -1 (never auto-sleep/lock) by default, card and
 Settings.System overrides, one-time marker.
 
-Beta4's phone-like 60 s default (screen timeout -> stock lock screen ->
-suspend) is disabled by default: fresh/upgraded boots default
-screen_off_timeout to -1 ("never"), keeping the console awake like pre-beta4
-/ Horizon.  /data/.cyano3ds_screen_awake guards the one-time default
-migration so a timeout the user later picks in Settings survives the next
-boot.  Boot precedence:
+Fresh and upgraded boots default screen_off_timeout to -1 ("never").
+/data/.cyano3ds_screen_awake guards the one-time default migration so a
+timeout the user later picks in Settings survives the next boot.  Boot
+precedence:
 
   1. CYANO3DS/screen-timeout (temporary card override, does NOT set marker)
   2. Settings.System cyano3ds_screen_timeout (sets marker when applied)

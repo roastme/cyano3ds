@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P1 init/userspace robustness (improvement audit, second P1 segment).
+"""P1 init/userspace robustness.
 
 One tmpfs->SD flusher (atomic, change-skipping, log-capping, bounded probe
 tmpfs, rotation that includes tombstones/crash dirs), validated card numeric

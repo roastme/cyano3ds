@@ -103,6 +103,55 @@ def patch_dtsi(kd):
     print("    dtsi: nwm node replaced (interrupts/clocks/caps/wifi-enable)")
 
 
+# Upstream Octoblimp comments carry build-number/attempt anecdotes and a
+# handoff-doc reference.  Normalize those comment lines before the delta
+# patch is applied, so the installed driver and the tracked patch stay free
+# of local-looking build metadata.
+def scrub_upstream_comments(dst):
+    replacements = (
+        ("N3DS_AR6014_DISCOVERY_CONNECT_SPLIT:", "proved that",
+         " * N3DS_AR6014_DISCOVERY_CONNECT_SPLIT: applying NWM's"),
+        ("N3DS_AR6014_CONNECT_SCAN_DWELL_REGRESSION:", "split",
+         " * N3DS_AR6014_CONNECT_SCAN_DWELL_REGRESSION: an earlier split"),
+        ("dwell recovered at 0x0012ad70", "entry,",
+         " * dwell recovered at 0x0012ad70 (command 8 with periods 0xffff and dwell"),
+        ("command 8 with periods 0xffff and dwell 20 ms", "invented 105 ms",
+         " * 20 ms) with an invented 105 ms"),
+        ("note above records these same parameters", "",
+         " * The note above records these same parameters measured on hardware"),
+        ("N3DS_AR6014_NWM_AUTH_SWEEP:", "proved the geometry",
+         "/* N3DS_AR6014_NWM_AUTH_SWEEP: the geometry -- a pinned BSSID, a"),
+        ("fields with zero lengths, while", "sent 0x10",
+         " * fields with zero lengths, while the stock driver sent 0x10 (WPA2_PSK_AUTH) with 8/8."),
+        ("byte for byte as the control", "",
+         " * the stock command byte for byte as the control. */"),
+        ("WARNed six times in", "",
+         "             * net/wireless/sme.c:757 WARNed repeatedly, taking"),
+        ("association alone pinned row 0 for all", "",
+         "     * association alone pinned row 0 for all attempts of an earlier test and left"),
+        ("made 47 packets look like 47 dropped frames", "",
+         " * data frames, and in an earlier test that made 47 packets look like 47 dropped frames"),
+        ("raw count unreadable", "",
+         "     * made the raw count unreadable. */"),
+        ("Host discovery needs command 7's explicit channel list.", "",
+         "    /* Host discovery needs command 7's explicit channel list.  The earlier"),
+    )
+    for path in dst.rglob("*"):
+        if not path.is_file() or path.suffix not in (".c", ".h"):
+            continue
+        lines = path.read_text().splitlines(keepends=True)
+        changed = False
+        for i, line in enumerate(lines):
+            for first, second, newline in replacements:
+                if first in line and second in line:
+                    eol = "\n" if line.endswith("\n") else ""
+                    lines[i] = newline + eol
+                    changed = True
+                    break
+        if changed:
+            path.write_text("".join(lines))
+
+
 def fetch_octo_driver(dst):
     """Extract drivers/staging/ath6k_legacy from Octoblimp's kernel patch
     series at OCTO_SHA into dst, then apply the Cyano3DS delta on top."""
@@ -131,6 +180,7 @@ def fetch_octo_driver(dst):
 
         shutil.copytree(upstream, dst)
     (dst / DRIVER_SKIP).unlink(missing_ok=True)
+    scrub_upstream_comments(dst)
 
     if not DRIVER_PATCH.exists():
         die("missing driver delta %s" % DRIVER_PATCH)

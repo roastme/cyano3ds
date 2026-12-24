@@ -74,17 +74,14 @@ python3 "$REPO/port/scripts/fix-cm7-wpa-wext.py" "$CM7_DIR"
 # --- IME -------------------------------------------------------------------
 # The bottom screen is always landscape, so Gingerbread's InputMethodService
 # would run every text field in fullscreen "extract" mode; its extraction
-# fails on this port and the extract editor eats the keystrokes (that is why
-# typing a Wi-Fi password did nothing).  Always use the inline keyboard.
-# Source-only: applied here before the build, so a full droidcore
-# (including CI's fresh sync) carries the fix; no post-build jar patching.
+# fails on this port and the extract editor eats keystrokes.  Always use the
+# inline keyboard.  Source-only: applied here before the build, so a full
+# droidcore (including CI's fresh sync) carries the fix.
 python3 "$REPO/port/scripts/fix-cm7-ime.py" "$CM7_DIR"
 
 # --- installd --------------------------------------------------------------
 # installd's dexopt child must keep root: a non-root dexopt SIGSEGVs on this
-# port (status 0x000b), so installing an APK from inside Android failed even
-# though the boot init's root pre-dexopt worked.  Source-only: applied here
-# before the build; no post-build binary patching.
+# port (status 0x000b).  Source-only: applied here before the build.
 python3 "$REPO/port/scripts/fix-cm7-installd-dexopt-root.py" "$CM7_DIR"
 
 # --- ThrottleService -------------------------------------------------------

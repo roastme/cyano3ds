@@ -7,13 +7,8 @@ the stock CM apps.
 
 This document is the technical record of the CM7 port. For the display and
 Wi-Fi bring-up, see [DISPLAY.md](DISPLAY.md) and [WIFI.md](WIFI.md); for the
-hard limits, [SCOPE.md](SCOPE.md).
-
-**How to read it:** *Building*, *Build pitfalls* and each subsystem's first
-paragraph are the short version. The long register-level detail — the SMP
-analysis, the sensor axis derivation and calibration, and the camera
-`media_profiles.xml` history — is reference material; skip it on a first
-read and come back when something breaks.
+hard limits, [SCOPE.md](SCOPE.md). §2 of DISPLAY.md and the register-level
+sections here are reference material.
 
 **Status in one line:** boots to ADWLauncher + SystemUI with touch, buttons,
 audio, battery, lid sleep (emulator-verified), Wi-Fi (association + DHCP;
@@ -79,10 +74,9 @@ before the compile. Packaging (`build-cm7-source.sh`) only scans, packs the
 built tree unchanged, stages the built `init`/`init.rc`/`default.prop` and
 runs the read-only `verify-system-img.py`; `mksd.sh` verifies again before
 staging and refuses any image without the source-build stamp/markers with a
-rebuild-from-source message. There is no post-build image patching any
-more — a prebuilt image from before this change must be rebuilt from
-source, and the GitHub Actions workflows (nightly/push/manual, split
-build/package jobs) are the standard way to produce one; see
+rebuild-from-source message. Post-build image patching is not supported;
+the GitHub Actions workflows (nightly/push/manual, split build/package
+jobs) are the standard way to produce an image; see
 [BUILD.md](BUILD.md#ci-builds-github-actions).
 
 The CM fork of `external/svox` was removed from GitHub, so the manifest drops
@@ -166,13 +160,10 @@ register — plus, ideally, the SMP memory-barrier rebuild described at the
 end of this section. The L2 cache is a separate experiment, not part of
 enabling SMP. The rest of this section is the analysis behind that summary.
 
-**Status (merged into this tree from the former `all-cores` branch):
-compiled by CI (kernel-loader workflow) and installed on the New 3DS card;
-the first all-core hardware boot reached Android handover and froze.
-The card was updated with the rebuilt 5.11.22 kernel that
-adds the missing Octoblimp real-hardware fixes below; hardware retest
-pending.** (3Beans CM7 and CM6 SMP boots reach the launcher; the emulator
-does not exercise these hardware paths.)
+**Status: compiled by CI (kernel-loader workflow); the first all-core
+hardware boot reached Android handover and froze. Hardware retest pending
+after the Octoblimp real-hardware fixes below.** (3Beans CM7 and CM6 SMP
+boots reach the launcher; the emulator does not exercise these paths.)
 `port/scripts/patch-firm-loader-smp-eoi.py` adds the CPU1 SGI EOI to the
 loader (applied by `build-loader.sh` and to the installer FIRM copy);
 `fix-tls-slot.py`/`fix-vectors-rw.py` now *remove* the shared
@@ -197,9 +188,8 @@ all-core today: its FIRM loads `installer/nintendo3ds_{ktr,ctr}.dtb`
 (maxcpus stripped by `build-installer.sh`) and inflates its blocked-gzip
 ext4 images in parallel (`blocked-gzip.py` + index, `installer/init.sh`).
 **Hardware check:** boot `Cyano3DS.firm`, verify `Brought up 2/4 CPUs`,
-launcher, `CYANO3DS/selftest.txt`, lid cycles; the `maxcpus=1` DTB and the
-`zImage.bak-20261218-smp-broken` kernel on the card are the rollback pair
-if anything still wedges.
+launcher, `CYANO3DS/selftest.txt`, lid cycles; the `maxcpus=1` DTB is the
+rollback if anything still wedges.
 
 The hardware really is multi-core: 3dbrew lists the Old 3DS as **2x ARM11
 MPCore + 2x VFPv2 at 268 MHz** and the New 3DS as **4x MPCore/VFPv2, up to
@@ -430,9 +420,7 @@ bottom screen is always landscape, so every such field got the fullscreen
 keyboard appeared, typing into the Wi-Fi password field did nothing, and
 pasting worked. `onEvaluateFullscreenMode()` now always returns `false`.
 `port/scripts/fix-cm7-ime.py` patches the framework source and is run by
-`apply-cm7-device.sh`, so a full `droidcore` keeps it. (The former script
-that flipped the same return inside a prebuilt image's `framework.jar` is
-deleted; rebuild from source instead.)
+`apply-cm7-device.sh`, so a full `droidcore` keeps it.
 
 ## Motion sensors
 
@@ -458,10 +446,10 @@ Two IMUs are available:
   `in_anglvel_scale`, `in_anglvel_{x,y,z}_calibbias` and `in_anglvel_en`.
   `add-ctr-gyro.py` installs it and adds the DT node under `&i2c3`.
 
-A gyroscope does not read zero while sitting still. The L3GD20H in the KTR
-this was brought up on reports about `(-29, +10, -31)` LSB, and at 70 mdps/LSB
-that is 2 deg/s that Android integrates forever — a game's aim walks across the
-screen with the console on the table. `/bin/gyrocal` (built from
+A gyroscope does not read zero while sitting still. A typical L3GD20H offset
+of a few LSB at 70 mdps/LSB is a couple of deg/s that Android integrates
+forever — a game's aim walks across the screen with the console on the table.
+`/bin/gyrocal` (built from
 `port/userland/tests/gyrocal.c`, run by the init once the IIO nodes exist)
 restores the offset saved on the card, then powers the part, discards five
 samples while the filter settles, averages 64 more and writes the mean to
@@ -528,10 +516,9 @@ accelerometer's in `hid.cpp` and the accelerometer's vector is negated on the
 way in.
 
 This matters more than it looks: `WindowOrientationListener` in CM7 computes
-`-atan2(-x, y)`. With raw z on Android's y (an earlier version of the HAL) a
-console lying still on a table read `(0.39, -9.75, 0.35)` and the framework
-landed on 177.7 degrees, its `ROTATION_180` band - "reverse portrait" while the
-console sat on a table. With raw z on Android's z the tilt is 90 degrees, past
+`-atan2(-x, y)`. With raw z on Android's y, a console lying still on a table
+lands in the `ROTATION_180` band — "reverse portrait" while the console sits
+on a table. With raw z on Android's z the tilt is 90 degrees, past
 its `MAX_TILT` of 75, so orientation is ignored and the launcher stays in
 landscape. The map is `map_axis()` in the HAL source and the boot selftest
 prints both the raw and the mapped values plus the pose it infers. The HAL also

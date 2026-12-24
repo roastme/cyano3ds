@@ -26,10 +26,8 @@ ensure_debugfs() {
 	mount -t debugfs none /sys/kernel/debug 2>/dev/null
 }
 
-# Resolve system_server fresh at each use.  The old version captured SYS once
-# at startup and SIGQUIT-ed it at the end of a long probe with only an
-# existence check: if system_server died and the PID was reused meanwhile,
-# the dump went to an innocent process.
+# Resolve system_server fresh at each use: a cached PID could be reused by
+# an unrelated process during a long probe.
 find_sys() {
 	ps 2>/dev/null | awk '$NF == "system_server" { print $1; exit }'
 }
@@ -68,10 +66,8 @@ proc_starttime() {
 			printf "pid %s comm=%s state=%s cpu=%d\n", pid, comm, f[1], f[12] + f[13];
 	}' /proc/[0-9]*/stat 2>/dev/null
 	echo "--- service list ---"
-	# /system/bin/service is a *Dalvik* command in Android: it starts a whole new
-	# VM and reads am.jar off the SD card.  Doing that on every routine probe
-	# added seconds of CPU and a burst of SD reads to the exact window we are
-	# debugging (and tripled the probe cost).  Only the heavyweight stack/full
+	# /system/bin/service is a *Dalvik* command in Android: it starts a whole
+	# new VM and reads am.jar off the SD card.  Only the heavyweight stack/full
 	# snapshots need it; the quick path uses the kernel binder state instead.
 	if [ "$MODE" != "quick" ]; then
 		/system/bin/service list 2>&1 | head -60
@@ -223,10 +219,9 @@ if [ "$MODE" = "full" ] || [ "$MODE" = "am" ]; then
 fi
 
 if [ "$MODE" = "am" ]; then
-	# `am start` can print its verdict and then hang; this probe bounds it
-	# with sleep 20 + kill.  If "--- am start HOME ---" is empty in
-	# late-diag.txt, read the verdict from android-log.txt instead of
-	# removing the probe.
+	# `am start` can print its verdict and then hang; this probe bounds it with
+	# sleep 20 + kill.  If "--- am start HOME ---" is empty in late-diag.txt,
+	# read the verdict from android-log.txt instead.
 	# If this brings the UI up, ActivityManager is alive and only the
 	# systemReady -> startHomeActivity step never ran.
 	( /system/bin/am start -a android.intent.action.MAIN \

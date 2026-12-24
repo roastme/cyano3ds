@@ -262,15 +262,10 @@ MODULE_PARM_DESC(debug, "bring-up heartbeat/watchdog timers (default off)");
 /*
  * Wait for the panel to actually latch our previous selection.
  *
- * We are about to overwrite the back buffer (`next`), so we need the panel
- * to be scanning the front buffer (`idx == f->lcd_idx`), not the back buffer
- * it may still be reading from the flip before last.  PDC_SELECT_CURRENT
+ * We are about to overwrite the back buffer (`next`), so the panel must be
+ * scanning the front buffer (`idx == f->lcd_idx`).  PDC_SELECT_CURRENT
  * reports which buffer is on screen right now; the PDC latches a new
  * PDC_SELECT_NEXT only at VBlank (~16.7 ms).
- *
- * The old code tested the *opposite* condition (`CURRENT != idx`), so every
- * flip waited the full 20 ms timeout before blitting.  On a single ARM11 that
- * serialised the whole system and looked like a compositor freeze.
  *
  * Sleep rather than busy-wait: this runs from fb_pan_display() process
  * context (fb ioctl / fb_set_var, under console_lock, a sleepable mutex).
@@ -877,12 +872,10 @@ static void ctr_wd_sym(struct task_struct *p, unsigned long addr, char *buf, int
  * Diagnostic sink that does not need userspace.
  *
  * The stall watchdog runs in softirq context, where the FAT filesystem cannot
- * be touched (it may sleep).  Transcribing the top-screen dump by hand is not
- * an option, so the watchdog leaves a text message here and a small kthread
- * writes it to the SD card.  The kthread can sleep, so it uses the ordinary
- * file API; with CONFIG_PREEMPT the timer interrupt preempts the runaway
- * udelay() loop and the kthread keeps running, which is exactly what makes
- * this work when the machine looks frozen.
+ * be touched (it may sleep).  The watchdog leaves a text message here and a
+ * small kthread writes it to the SD card with the ordinary file API.  With
+ * CONFIG_PREEMPT the timer interrupt preempts a runaway udelay() loop and the
+ * kthread keeps running.
  */
 static DEFINE_SPINLOCK(ctr_diag_lock);
 static char ctr_diag_msg[1400];

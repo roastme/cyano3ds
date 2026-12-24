@@ -300,8 +300,8 @@ for name in ("nintendo3ds_ctr.dts", "nintendo3ds_ktr.dts"):
     # confusing/duplicated console output ("tty %d not allocated" style
     # warnings) during bring-up.
     #
-    # SMP (merged from the all-cores branch): no maxcpus word, so the kernel brings up every
-    # core the SCU reports (2 on Old 3DS, 4 on New 3DS; CONFIG_NR_CPUS=4).
+    # SMP: no maxcpus word, so the kernel brings up every core the SCU
+    # reports (2 on Old 3DS, 4 on New 3DS; CONFIG_NR_CPUS=4).
     # This is only safe with BOTH fixes from docs/CM7.md "CPU cores and SMP"
     # in hand: (1) the loader EOI of CPU1's boot-ROM SGI
     # (patch-firm-loader-smp-eoi.py, in firm_linux_loader's start.S - without
@@ -708,10 +708,10 @@ python3 "$PORT/scripts/add-ctr-sleep.py" "$KD"
 # on the control CPU, but that helper uses this_cpu_ptr(): the incoming CPU's
 # dynticks counter is left in extended quiescent state after hotplug online.
 # The 3DS light-sleep suspend parks and resuscitates every secondary on each
-# suspend; after the first wake CPU1/2/3 ran with RCU thinking they were
-# idle, and the second suspend's stop_machine hit "It is illegal to call this
-# from idle state" (kernel/rcu/tree.c:428, migration/1) on hardware.  Move
-# the call to rcu_cpu_starting() (runs on the incoming CPU, upstream 5.16).
+# suspend; without this, CPU1/2/3 run with RCU thinking they are idle and the
+# second suspend's stop_machine hits "It is illegal to call this from idle
+# state".  Move the call to rcu_cpu_starting() (runs on the incoming CPU,
+# upstream 5.16).
 python3 - "$KD" <<'PY'
 import sys, pathlib
 kd = pathlib.Path(sys.argv[1])
@@ -1301,7 +1301,7 @@ patch(p, "ctr_i2c_write_reg", i2c, "bus-2 panel I2C helper")
 
 # Repair trees patched before the bus-2 lookup was fixed (the marker above
 # makes patch() a no-op on them): the original code compared ->name against
-# a DT name that never matched, and the b1c49b7 rewrite pointed at the wrong
+# a DT name that never matched, and an earlier rewrite pointed at the wrong
 # controller (0x10148000, the IR/gyro/extrapad bus).
 s = p.read_text()
 old_strcmp_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
@@ -1368,9 +1368,8 @@ static const struct dev_pm_ops ctr_i2c_pm_ops = {
 patch(p, "ctr_i2c_resume", i2c_resume, "I2C controller resume after PDN")
 
 # 7b. Retry a NAKed transfer.  The 3DS MCU transiently NACKs one transfer
-#     (e.g. while servicing a pending interrupt; observed as ENXIO -6 on a
-#     single sleep IRQ_MASK byte while the next write succeeded).  libn3ds
-#     retries the address phase up to 8 times for the same reason.  Retry
+#     (e.g. while servicing a pending interrupt).  libn3ds retries the address
+#     phase up to 8 times for the same reason.  Retry
 #     NACKs (-ENXIO/-EIO) as a whole message; timeouts are not retried.
 p = kd / "drivers/platform/nintendo3ds/ctr_i2c.c"
 def i2c_retry(s):

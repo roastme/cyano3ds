@@ -1,8 +1,8 @@
 #!/bin/bash
 # build-ate.sh - patch AndroidTerm (ATE) so the landscape soft keyboard
 # appears, and sign the result.  Output-only development tool: it reads an
-# explicitly given source APK, writes one patched APK to --out, and never
-# touches any disk image.
+# explicit source APK, writes one patched APK to --out, and never touches a
+# disk image.
 #
 # The port's two screens are 320x240, so every activity is landscape.
 # Android 2.3's InputMethodService.onEvaluateFullscreenMode() returns true in
@@ -17,9 +17,8 @@
 # Android 2.3's verifier only accepts attribute-free PKCS#7 signatures, which
 # is why the signer here is signapk_lite.py and not jarsigner.
 #
-# Signing keys are never extracted from an image by this script: --key and
-# --cert are required explicit inputs (for example the testkey from the
-# build/target/product/security/ directory of your own source build).
+# --key and --cert are required explicit inputs (for example the testkey from
+# build/target/product/security/ of your own source build).
 #
 # Usage:
 #   port/userland/terminal/build-ate.sh --source-apk APK --out APK --key PEM --cert PEM

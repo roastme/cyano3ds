@@ -64,7 +64,7 @@ into the root of the SD card.
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
 | CPU | 804 MHz, **one core** on the New 3DS in the shipped release build (`maxcpus=1` in the release boot args). Multi-core (4 on New 3DS, 2 on Old 3DS) is implemented in this tree — loader SGI-EOI fix, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild flags — and awaits its build + hardware verification; see [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
 | Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware. WPA2 association and DHCP work; long-term link stability on hardware is unverified |
-| Sleep | Android owns the screen and keyguard, but automatic screen-off/lock and lid close sleep are **off by default** (`screen_off_timeout=-1`, beta4's phone-like power default disabled); opt in with **Settings → Cyano3DS** or `CYANO3DS/` card flags. Once enabled, a timeout, short POWER press or lid close blanks both panels and shows the stock slide lock screen; POWER, HOME and lid open wake it (touch does not). A held wakelock keeps the CPU up while the panels stay dark. Light screen-off sleep is the only safe suspend mode; deep PDN sleep is disabled (no FCRAM self-refresh) |
+| Sleep | Android owns the screen and keyguard, but automatic screen-off/lock and lid close sleep are **off by default** (`screen_off_timeout=-1`); opt in with **Settings → Cyano3DS** or `CYANO3DS/` card flags. Once enabled, a timeout, short POWER press or lid close blanks both panels and shows the stock slide lock screen; POWER, HOME and lid open wake it (touch does not). A held wakelock keeps the CPU up while the panels stay dark. Light screen-off sleep is the only safe suspend mode; deep PDN sleep is disabled (no FCRAM self-refresh) |
 | Camera | the MT9V113 kernel driver plus a real HAL. A source-built CM7 image builds the HAL in-tree as part of the product, so a freshly installed card has a working camera; the optional `CYANO3DS/libcameraservice.so` card file is a test override only and is not in the release zip (it is not needed). See [docs/CM7.md](docs/CM7.md#camera) |
 
 ## What does not work
@@ -76,13 +76,12 @@ into the root of the SD card.
 - **Deep PDN sleep is not hardware-validated and is off by default.**
   Light screen-off sleep is the default suspend state. Deep PDN sleep
   (`ctr_deep_sleep=1`) corrupts RAM on hardware because it does not put FCRAM
-  into self-refresh (see `PDN_FCRAM_CNT`) and woke immediately on the MCU
-  line in the 2026-12-22 test; 3Beans cannot model that power behaviour.
-- **Microphone capture is unreliable** (~40 % of the expected rate, then
-  silent after ~0.4 s in one hardware run).
+  into self-refresh (see `PDN_FCRAM_CNT`) and wakes immediately on the MCU
+  line; 3Beans cannot model that power behaviour.
+- **Microphone capture is unreliable** (about 40 % of the expected rate, then
+  silent after ~0.4 s).
 - **Wi-Fi link stability is unverified on hardware.** The WPA2 handshake
-  completes, but one hardware run lost the link ~2 s later, before DHCP
-  finished.
+  completes, but the link can drop ~2 s later, before DHCP finishes.
 - No Bluetooth, GPS or telephony.
 - **CM6 known issues:** silent microphone, a "Problem loading widget" toast,
   a `KeyCharacterMap` log error, and `dbus-daemon` restarting about every
@@ -168,14 +167,14 @@ Python 3 and a JDK. Nothing needs root except installing those packages with
 `apt`. Run `bash port/scripts/check-deps.sh <stage>` to list anything
 missing (with the apt package name) before a stage starts.
 
-Run the stages in this order. Step 3 (CM7.2) takes hours on the first run
-and is resumable; steps 4 and 5 need its output. The Wi-Fi firmware blobs
-(step 4 in [docs/BUILD.md](docs/BUILD.md)) must be in place before step 4
-here (the initramfs) or that stage refuses to build.
+Run the stages in this order. Step 3 (CM7.2) takes hours and is resumable;
+steps 4 and 5 need its output. The Wi-Fi firmware blobs (step 4 in
+[docs/BUILD.md](docs/BUILD.md)) must be in place before the initramfs stage
+or it refuses to build.
 
 ```bash
 # 1. kernel: install the 3DS port into a vanilla 5.11.22 tree and build
-KDIR=~/p3ds/src/linux-5.11.22
+KDIR=~/linux-5.11.22
 bash port/scripts/apply-linux3ds-delta.sh "$KDIR"  # 3DS platform port (tracked patch)
 bash port/scripts/apply-kernel-port.sh "$KDIR"     # Cyano3DS overlay
 bash port/scripts/build-kernel.sh "$KDIR"          # -> out/zImage, out/nintendo3ds_ktr.dtb

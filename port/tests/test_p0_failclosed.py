@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P0 fail-closed fixes from the improvement audit.
+"""P0 fail-closed fixes.
 
 Boot probes that could hang before Android starts are timeout-bounded
 and the hardware inventory is diag-only; Android init's exit status is
@@ -220,7 +220,7 @@ for _name in ("build-cm6-source.sh", "build-cm7-source.sh"):
 # as a required input, no local smali jars.
 for _name in ("mksd.sh", "build-cm6-source.sh", "build-cm7-source.sh"):
     _code = packaging[_name]
-    for _local in ("/mnt/" "Movies", "CM7_IMAGE", "sd-staging"):
+    for _local in ("/mnt/", "CM7_IMAGE", "sd-staging"):
         check(_local not in _code,
               f"{_name} depends on local-only input {_local}")
 

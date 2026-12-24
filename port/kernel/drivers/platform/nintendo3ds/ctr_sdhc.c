@@ -44,9 +44,8 @@ static void ctr_sdhc_respend_irq(struct ctr_sdhc *host);
 
 #define SDHC_SDIO_STAT_IOIRQ	BIT(0)
 #define SDHC_SDIO_MASK_ALL	0xc007
-/* N3DS_SDIO_POLL_REALTIME: this was 10 while the kernel clock ran 3x fast
- * (N3DS_TWD_PERIPHCLK), so the AR6014 IRQ fallback that Wi-Fi and wireless
- * adb were proven on really ran every 3.3 ms.  Keep that real cadence. */
+/* N3DS_SDIO_POLL_REALTIME: the AR6014 IRQ fallback runs every 3 ms; keep
+ * that real cadence. */
 #define SDHC_SDIO_POLL_MS	3
 
 /* N3DS_SDIO_INLINE_SHORT_PIO: all AR6014 register and HTC mailbox
@@ -557,19 +556,16 @@ static void ctr_sdhc_sdio_poll(struct timer_list *t)
 	 * N3DS_SDIO_IRQ_TIMER_FALLBACK: the physical card-IRQ edge is not
 	 * reliable on 3DS hardware.  With MMC_CAP_SDIO_IRQ set this signal
 	 * bypasses the CCCR pending read and dispatches the single ath6k
-	 * function directly.  This is the path used by the independently
-	 * hardware-proven AR6014 bring-up and prevents the WMI READY mailbox
-	 * notification from being lost after HTC setup.
+	 * function directly, preventing the WMI READY mailbox notification
+	 * from being lost after HTC setup.
 	 *
-	 * Signal unconditionally every SDHC_SDIO_POLL_MS while enabled, as in
-	 * the original bring-up.  Gating on SDHC_CARD_IRQ_STAT &
-	 * SDHC_SDIO_STAT_IOIRQ was tried and broke WMI scans on hardware:
-	 * scan-complete events were missed because the bit did not latch for
-	 * them, WMI Control Endpoint filled up, and scans timed out (scan
-	 * watchdog fired, "WMI Control Endpoint is FULL!!!").  The 3 ms
-	 * unconditional tick is the hardware-proven fallback; keep the
-	 * sdio_irq_on guard and the mod_timer reschedule, and leave the card
-	 * IRQ handler and enable_sdio_irq re-arm check untouched.
+	 * Signal unconditionally every SDHC_SDIO_POLL_MS while enabled.
+	 * Gating on SDHC_CARD_IRQ_STAT & SDHC_SDIO_STAT_IOIRQ was tried and
+	 * broke WMI scans on hardware: scan-complete events were missed because
+	 * the bit did not latch for them, WMI Control Endpoint filled up, and
+	 * scans timed out ("WMI Control Endpoint is FULL!!!").  Keep the
+	 * sdio_irq_on guard and mod_timer reschedule; leave the card IRQ
+	 * handler and enable_sdio_irq re-arm check untouched.
 	 */
 	mmc_signal_sdio_irq(host->mmc);
 	mod_timer(&host->sdio_timer,
@@ -950,9 +946,13 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 	}
 
 	mmc->ops = &ctr_sdhc_ops;
-	/* Phase 2 (WiFi bring-up): this controller only ever drives the permanently-attached AR6014G WiFi chip (see Kconfig help text), never a real removable card. The stock driver never called mmc_of_parse() so the device-tree non-removable property was silently ignored, and get_cd() checks a card-detect register bit that a soldered-on chip with no card slot never sets -- so the MMC core always believed no card was present and never probed it. Force MMC_CAP_NONREMOVABLE directly, matching this driver existing style of hardcoding caps rather than DT-parsing them. */
+	/* This controller only drives the permanently attached AR6014G Wi-Fi
+	 * chip (see Kconfig help), never a removable card.  The stock driver
+	 * never called mmc_of_parse(), so the DT non-removable property was
+	 * ignored, and get_cd() checks a card-detect bit that a soldered chip
+	 * never sets; force MMC_CAP_NONREMOVABLE directly. */
 	/* The physical card-IRQ edge is unreliable, but MMC_CAP_SDIO_IRQ is
-	 * still required so the 10 ms fallback can dispatch IRQ work without
+	 * still required so the 3 ms fallback can dispatch IRQ work without
 	 * depending on the card's CCCR pending indication. */
 	mmc->caps = MMC_CAP_4_BIT_DATA | MMC_CAP_NONREMOVABLE |
 		    MMC_CAP_SDIO_IRQ;

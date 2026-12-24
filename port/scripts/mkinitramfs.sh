@@ -133,11 +133,8 @@ say "Wi-Fi firmware (Atheros AR6014G / Octoblimp staging ath6k)"
 REPO_DIR="$REPO"
 # NWM_DIR overrides.  Default: firmware/ath6k/AR6002/nwm in the checkout.
 NWM="${NWM_DIR:-$REPO_DIR/firmware/ath6k/AR6002/nwm}"
-# N3DS_WIFI_FW_REQUIRED: the v0.3.0-beta CM7 card shipped without these
-# blobs (the beta2 worktree had no firmware/ directory, and the old warning
-# only went to the build log), so Wi-Fi could never come up: ath6k asked for
-# ath6k/AR6002/nwm/stub_data.bin and got -ENOENT.  Missing blobs are now a
-# build failure; the override is for initramfs-only bring-up work.
+# N3DS_WIFI_FW_REQUIRED: the four NWM blobs must be present; missing blobs are
+# a build failure.  The override is for initramfs-only bring-up work.
 if [ -f "$NWM/stub_data.bin" ] && [ -f "$NWM/stub_code.bin" ] && \
    [ -f "$NWM/main_type4.bin" ] && [ -f "$NWM/database.bin" ]; then
 	mkdir -p "$ROOT/lib/firmware/ath6k/AR6002/nwm"
@@ -329,8 +326,8 @@ arm-linux-gnueabi-gcc -static -O2 -Wall \
 arm-linux-gnueabi-gcc -static -O2 -Wall -I"$PORT/userland/tests" \
 	-o "$ROOT/bin/tscal" "$PORT/userland/tests/tscal.c" -lm
 # inputtest: simple on-screen touchscreen + button test.  /init runs it before
-# Android when CYANO3DS/inputtest is on the card (see the handover below),
-# so the user can verify evdev independently of Android's input pipeline.
+# Android when CYANO3DS/inputtest is on the card, so the user can verify evdev
+# independently of Android's input pipeline.
 arm-linux-gnueabi-gcc -static -O2 -Wall -I"$PORT/userland/tests" \
 	-o "$ROOT/bin/inputtest" "$PORT/userland/tests/inputtest.c"
 # powerkey: legacy short-press power-off daemon (EVIOCGRAB on KEY_POWER ->
@@ -339,9 +336,8 @@ arm-linux-gnueabi-gcc -static -O2 -Wall -I"$PORT/userland/tests" \
 arm-linux-gnueabi-gcc -static -O2 -Wall \
 	-o "$ROOT/bin/powerkey" "$PORT/userland/tests/powerkey.c"
 # alsaprobe: optional bionic ALSA PCM probe, built separately (arm-eabi,
-# links libasound).  /init runs it
-# just before Android (see the handover below) so a kernel PCM hang can be told
-# apart from a CM7 hardware/alsa_sound hang.  Skipped if it was not built.
+# links libasound).  /init runs it just before Android so a kernel PCM hang
+# can be told apart from a CM7 hardware/alsa_sound hang.  Skipped if not built.
 if [ -f "$OUT/alsaprobe" ]; then
 	install -m 755 "$OUT/alsaprobe" "$ROOT/bin/alsaprobe"
 fi
@@ -362,19 +358,13 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	install -m 755 "$AD/init" "$ROOT/bin/android-init"
 	install -m 644 "$AD/init.rc" "$ROOT/init.rc"
 	# Bring-up service tweaks:
-	#   * servicemanager: drop 'critical' (its crash-loop made init "reboot
-	#     into recovery") and run it as root (as 'system' it was not becoming
-	#     the binder context manager);
-	#   * media: run as root too, so logwrap can log and to rule out a uid
-	#     problem (AudioFlinger never got published, stalling system_server).
+	#   * servicemanager: drop 'critical' (its crash-loop made init reboot
+	#     into recovery) and run as root (needed to become binder context
+	#     manager);
+	#   * media: run as root too, so logwrap can log and AudioFlinger publishes.
 	python3 "$PORT/initramfs/patch-init-rc.py" "$ROOT/init.rc"
-	# The 3DS CM7 boot stage.
-	#
-	# Android owns the screen timeout and the stock lock screen now; the
-	# notification shade is left as the normal, working CM7 behaviour.  The
-	# Dalvik heap is already set in init.rc/default.prop by the flavor build.
-	# Bring-up: wrap zygote/servicemanager/media in /bin/logwrap so their exit
-	# status, signal and stderr are not swallowed by init.
+	# Wrap zygote/servicemanager/media in /bin/logwrap so exit status, signal
+	# and stderr are not swallowed by init.
 	sed -i 's|^service zygote /system/bin/app_process |service zygote /bin/logwrap /system/bin/app_process |' "$ROOT/init.rc"
 	grep -q "^service zygote /bin/logwrap " "$ROOT/init.rc" && echo "    init.rc: zygote wrapped in logwrap"
 	sed -i 's|^service servicemanager /system/bin/servicemanager|service servicemanager /bin/logwrap /system/bin/servicemanager|' "$ROOT/init.rc"
@@ -384,104 +374,27 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	# port/userland/storage/fakevold.c)
 	sed -i 's|^service vold /system/bin/vold|service vold /bin/fakevold|' "$ROOT/init.rc"
 	grep -q "^service vold /bin/fakevold" "$ROOT/init.rc" && echo "    init.rc: vold -> /bin/fakevold"
-	# TODO(cm9): ICS MountService also sends `cryptfs cryptocomplete`; the 2.3
-	# fakevold answers plain 200 there, which a CRYPT_KEEPER caller parses as
-	# ENCRYPTION_STATE_ERROR_UNKNOWN.  That does not block boot, so keep the
-	# CM7 protocol; check android-log.txt for that message before adding a new
-	# reply.
 	grep -q "^service media /bin/logwrap " "$ROOT/init.rc" && echo "    init.rc: media wrapped in logwrap"
 	# Media scanner: Android indexes the card only when MountService
-	# broadcasts ACTION_MEDIA_MOUNTED, and that broadcast comes from vold's
-	# "volume state change" event.  The card is mounted by the bring-up init
-	# before Android starts, so vold (fakevold) only reports it in "volume
-	# list": MountService stores the state and sends no broadcast, and one
-	# sent that early would be refused anyway ("Attempt to launch receivers
-	# of broadcast intent ... before boot completion",
-	# ActivityManagerService.verifyBroadcastLocked).  The external media
-	# database stayed empty, so the Music app had no library and the Gallery
-	# showed nothing although /mnt/sdcard was mounted and writable.  Ask for
-	# the scan once the framework reports boot completion (init answers the
-	# property trigger itself; a getprop poll from the bring-up init does not
-	# see the property area, so it cannot do this).
-	# Also in build-cm7-source.sh, so a boot stage built from scratch has it.
-	# The service name must be alphanumeric/underscore only: init's
-	# parse_service() rejects a hyphen ("invalid service name") and skips the
-	# whole line.  Keep it short too, so "init.svc.<name>" fits PROP_NAME_MAX
-	# and the service state is visible.
+	# broadcasts ACTION_MEDIA_MOUNTED.  The card is mounted by init before
+	# Android starts, so fakevold only reports it in "volume list" and no
+	# broadcast is sent.  Ask for the scan once the framework reports boot
+	# completion (init answers the property trigger itself).  The service
+	# name must be alphanumeric/underscore only (parse_service rejects a
+	# hyphen) and short enough that "init.svc.<name>" fits PROP_NAME_MAX.
 	if ! grep -q "media_mounted" "$ROOT/init.rc"; then
 		cat "$PORT/initramfs/init.rc/media_mounted" >> "$ROOT/init.rc"
 		echo "    init.rc: media_mounted after boot completes"
 	fi
-	# ---------------------------------------------------------------------
-	# N3DS_CM7_DHCP_PROPERTY_PUBLISHER is intentionally kept for cm9: ICS
-	# 4.0.4's DhcpStateMachine still calls NetworkUtils.runDhcp() ->
-	# libnetutils dhcp_do_request(), which waits for dhcp.<iface>.result and
-	# the same lease properties; netd does not replace that contract.  The
-	# staged cm9 init.rc emits the exact dhcpcd_wlan0 service line this
-	# wrapper rewrites (class late_start).
-	# ---------------------------------------------------------------------
-	#
-	# CM7 does not run dhcpcd the way it is documented to be run.  The
-	# framework does not fork it: WifiStateTracker calls
-	# NetworkUtils.runDhcp() -> system/core/libnetutils/dhcp_utils.c
-	# dhcp_do_request(), which does
-	#
-	#   property_set("ctl.start", "dhcpcd_wlan0:wlan0");
-	#   wait_for_property("dhcpcd_wlan0", "running", 10);   <-- step 1
-	#   wait_for_property("dhcp.wlan0.result", NULL, 30);   <-- step 2
-	#   ... then reads dhcp.wlan0.{ipaddress,mask,gateway,dns1,dns2,server,
-	#   leasetime} and requires result == "ok".
-	#
-	# Nothing in the system publishes those properties here.  The stock
-	# publisher is the dhcpcd hook /system/etc/dhcpcd/dhcpcd-hooks/
-	# 95-configured ("setprop dhcp.${interface}.result ok"), and dhcpcd does
-	# run it ("executing `...dhcpcd-run-hooks', reason BOUND" right after
-	# the lease).  It cannot work reliably, because
-	# external/dhcpcd/dhcpcd.c:649 calls switchUser() as the *first* statement
-	# of main():
-	#
-	#   setgroups({AID_INET=3003, AID_SHELL=2000});
-	#   setgid(AID_DHCP); setuid(AID_DHCP);            /* uid 1014 */
-	#
-	# and init's property ACL (system/core/init/property_service.c:77) allows
-	# the "dhcp." prefix only to AID_SYSTEM (1000) or AID_ROOT -- the check is
-	# on the peer's uid *and* its single primary gid, and dhcpcd's primary gid
-	# is 1014 while its supplementary groups are 3003/2000.  So the hook's
-	# setprops are refused (but see the property_perms note below).
-	#
-	# Without a root publisher the log reads:
-	#
-	#   dhcpcd: offered 192.168.1.100 from 192.168.1.1
-	#   dhcpcd: acknowledged 192.168.1.100 from 192.168.1.1
-	#   dhcpcd: leased 192.168.1.100 for 86400 seconds
-	#   dhcpcd: adding IP address 192.168.1.100/24
-	#   WifiStateTracker: DHCP request failed: Timed out waiting for DHCP to finish
-	#
-	# -- DHCP works, the interface is configured, and the framework never
-	# hears about it, so it disconnects the Wi-Fi it just authenticated.
-	#
-	# Fix: run dhcpcd as before (it keeps CAP_NET_ADMIN/NET_RAW after
-	# switchUser() and configures the interface itself), but publish the
-	# properties ourselves from a *root* context, which init's ACL always
-	# allows (check_perms() returns 1 immediately for uid 0).  The hook we
-	# install (-c) runs as dhcpcd's uid and only records the lease into a
-	# file; the service wrapper waits for that file -- or, if the file never
-	# arrives, for dhcpcd to have configured the interface -- and does the
-	# setprops.  The wrapper also sets "dhcpcd_wlan0=running" so step 1 does
-	# not depend on anything setting a property of that bare name, and it
-	# skips the stock 95-configured hook so a *stopped* client cannot set
-	# result=failed underneath a request that is still waiting for "ok".
-	#
-	# (init's property_perms table does also list {"dhcp.", AID_DHCP, 0}, so
-	# some of the hook's setprops do land: a stopping client's stock hook can
-	# still publish result=failed.  Publishing from root is about ordering and
-	# ownership as much as the ACL: one publisher, one writer, no race with a
-	# dying client.)
-	#
-	# (Octoblimp's port solves the same problem the same way for the same
-	# framework generation: scripts/android_udhcpc.sh + a "service dhcpcd" in
-	# its init.rc that translate a busybox udhcpc lease into dhcp.<iface>.*
-	# with setprop.)
+	# CM7 starts dhcpcd via ctl.start dhcpcd_wlan0:wlan0 and waits for
+	# dhcpcd_wlan0=running and dhcp.wlan0.result=ok plus the dhcp.wlan0.*
+	# lease properties.  The stock 95-configured hook cannot set them:
+	# dhcpcd switchUser()s to uid 1014, and init's property ACL only allows
+	# dhcp.* to uid 0/1000.  Run dhcpcd as before, but publish the properties
+	# from a root wrapper using the lease file written by our hook (or the
+	# interface state as fallback), skip the stock hook so a stopping client
+	# cannot publish result=failed, and set dhcpcd_wlan0=running from the
+	# wrapper.
 	install -m 755 "$PORT/initramfs/bin/dhcpcd-hook.sh" "$ROOT/bin/dhcpcd-hook.sh"
 
 	install -m 755 "$PORT/initramfs/bin/dhcpcd_wlan0.sh" "$ROOT/bin/dhcpcd_wlan0.sh"
@@ -496,10 +409,6 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	if grep -q "^service dhcpcd /bin/dhcpcd_wlan0.sh" "$ROOT/init.rc"; then
 		echo "    init.rc: dhcpcd -> /bin/dhcpcd_wlan0.sh (property publisher)"
 	fi
-	# TODO(cm9): no memguard for ICS (CM6's userspace oom_adj FIFO / LMK is a
-	# 2.3-era path; ICS relies on the kernel lowmemorykiller driver).  Watch
-	# CYANO3DS/android-log.txt for repeated system_server/launcher OOM kills on
-	# 217 MB before porting it; the CM7/CM6 behaviour is left unchanged.
 	if [ "$ANDROID_FLAVOR" = cm6 ]; then
 		install -m 755 "$PORT/initramfs/bin/memguard" "$ROOT/bin/memguard"
 		# No modem: the radio interface layer daemon is declared but never
@@ -507,9 +416,9 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 		# that are only started on demand.
 		awk '{print} /^service ril-daemon/{print "    disabled"}' \
 			"$ROOT/init.rc" > "$ROOT/init.rc.new" && mv "$ROOT/init.rc.new" "$ROOT/init.rc"
-		# The rootfs lives in RAM for good.  Bench tools that only diagnostic
-		# boots ever ran cost ~5 MB of the 128 MB, so the Froyo image drops them
-		# (tscal stays: the touch calibration is the same on both flavors).
+		# The Froyo rootfs lives in RAM on a 128 MB console, so drop
+		# diagnostic-only bench tools (tscal stays: touch calibration is the
+		# same on both flavors).
 		for T in pcmtest inputtest tsdump tsmark rt hbfb trace androidtest; do
 			rm -f "$ROOT/bin/$T"
 		done
@@ -517,15 +426,9 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 		echo "    memguard: zram swap + oom_adj relay + low-memory killer (init.rc service)"
 	fi
 	install -m 644 "$AD/default.prop" "$ROOT/default.prop"
-	# ro.secure=0 (the SDK/emulator default) makes every background ANR pop an
-	# AppNotRespondingDialog.  That window carries FLAG_SYSTEM_ERROR, and Android's
-	# WindowManagerService.findTargetWindow() drops *all* pointer events that do
-	# not land on an error window while one exists ("No window to dispatch
-	# pointer action").  On this slow single core the com.android.mms broadcast
-	# receiver ANRs every boot, so the dialog was swallowing every touch.  A
-	# secure build kills the background app instead of showing the dialog, which
-	# keeps input alive.  "ro.*" can only be set once, so replace the line, do
-	# not append a duplicate.
+	# ro.secure=0 makes background ANR dialogs swallow all touch input on this
+	# slow single core; ro.secure=1 kills the background app instead.  "ro.*"
+	# can only be set once, so replace the line, do not append a duplicate.
 	sed -i 's/^ro\.secure=.*/ro.secure=1/' "$ROOT/default.prop"
 	# Turn the SDK/emulator debug build flags off.  ro.debuggable=1 makes every
 	# app process start a JDWP debugger thread and enables extra runtime
@@ -616,13 +519,11 @@ ls -l "$OUT/initramfs.cpio.gz" | awk '{print "   ", $5, "bytes", $9}'
 # ---------------------------------------------------------------------------
 say "checking the busybox applets the init script uses"
 # Only a handful of applets are compiled into the static busybox; using one that
-# is not there fails *silently* at runtime on the console (see the find/-name
-# episode).  Fail the build instead.
+# is not there fails silently at runtime on the console.  Fail the build instead.
 NEEDED="$INIT_APPLETS"
 APPLET_LIST=/tmp/busybox-applets-$$
-# The busybox is armel: on an x86 host it only runs under qemu-user (the
-# qemu-user-static package in BUILD.md step 0).  Without this, --list fails
-# silently and every applet looks missing.
+# The busybox is armel: on an x86 host it only runs under qemu-user
+# (qemu-user-static in BUILD.md step 0).  Without this, --list fails silently.
 BB_RUN=("$BB")
 if ! "$BB" --list >/dev/null 2>&1; then
 	command -v qemu-arm-static >/dev/null || {

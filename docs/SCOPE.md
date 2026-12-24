@@ -77,8 +77,7 @@ way. Details: [CM7.md](CM7.md#camera).
 **Gingerbread (API 10) is the last Android release that works out of the box.
 Ice Cream Sandwich (API 15) is not part of this tree.**
 
-The older claim that ICS "requires an ARMv7 CPU, a hardware ES2 GPU and
-≥340 MB" was too strong. The real constraint is narrower:
+The real constraints are narrower:
 
 - **No GLES2 driver exists** (and PICA200 cannot implement one), so HWUI is
   built out (`USE_OPENGL_RENDERER` unset) and every window is composed by Skia

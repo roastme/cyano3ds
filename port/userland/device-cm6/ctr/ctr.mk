@@ -63,11 +63,10 @@ PRODUCT_PROPERTY_OVERRIDES += \
     dalvik.vm.execution-mode=int:fast
 
 # /default.prop is loaded before build.prop, so these early values must be
-# right from the first process.  Exactly the additions the packaging step
-# used to append to the built default.prop (see out/cm6-init/default.prop);
-# product config is parsed before build/core/main.mk's variant default
-# block, and none of these keys collide with the variant defaults.  In
-# particular dalvik.vm.dexopt-data-only=1 keeps the port's single
+# right from the first process.  Product config is parsed before
+# build/core/main.mk's variant default block, and none of these keys collide
+# with the variant defaults.  In particular
+# dalvik.vm.dexopt-data-only=1 keeps the port's single
 # /data/dalvik-cache authoritative instead of the throwaway /cache tmpfs.
 ADDITIONAL_DEFAULT_PROPERTIES += \
     ro.sf.lcd_density=120 \

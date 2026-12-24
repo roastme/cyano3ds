@@ -5,16 +5,12 @@
 # interface state -- and is the only thing that can set net.dns*, which bionic
 # and the framework read for name resolution and which uid 1014 is refused.
 #
-# The interface fallback is what makes the publication independent of dhcpcd's
-# hook mechanism: the 21:5x boot proved the hook can be announced by dhcpcd
-# and still produce nothing at all, and nothing in the framework's contract
-# requires that file.  dhcpcd configuring wlan0 is the one thing this system
-# has always done reliably ("leased 192.168.1.100", "adding route 0.0.0.0/0 via
-# 192.168.1.1" in every capture).
+# The interface fallback makes publication independent of dhcpcd's hook
+# mechanism: dhcpcd may announce the hook yet produce no lease file, and
+# nothing in the framework's contract requires that file.  dhcpcd
+# configuring wlan0 is the reliable part.
 #
-# Honesty rules for what gets published (the previous version invented a
-# /24 mask, used the gateway as DNS and a day-long lease when the real values
-# were unknown, and still published result=ok):
+# Publication rules:
 #   * only values actually read (lease file, lease packet, or kernel route
 #     state) are published; an unknown field is left unset, never guessed;
 #   * result=ok is published only once a validated lease source yields a

@@ -2,8 +2,8 @@
 """
 fix-smp-hardware.py - real-hardware SMP stability fixes for the ARM11 MPCore.
 
-Ports the remaining Octoblimp/Android3DS hardware hardening that is needed
-once all 2/4 cores run (3Beans cannot reproduce any of these):
+Ports the remaining Octoblimp/Android3DS hardware hardening needed once all
+2/4 cores run:
 
   * arch/arm/vfp/vfphw.S (N3DS_VFP11_EX_SAVE): VFP11 raises exceptions
     imprecisely, so a thread can be scheduled out with FPEXC.EX set.  The

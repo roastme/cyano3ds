@@ -55,8 +55,7 @@ APPLIED=0
 # apply_adj PID ADJ: legacy oom_adj (-17..15) -> oom_score_adj.
 # The FIFO is written by system_server (uid 1000), but validate strictly
 # anyway: PID must be all digits, ADJ an optional single leading '-' followed
-# by digits, in range.  The old "no characters except digits and '-'
-# anywhere" check let "1-2", "--5" and friends through to shell arithmetic.
+# by digits, in range.
 apply_adj() {
 	case "$1" in
 		''|*[!0-9]*) return ;;
@@ -151,9 +150,8 @@ kill_one() {
 		[ "$S" -ge "$1" ] 2>/dev/null || continue
 		read -r SZ RSS REST < "$D/statm" 2>/dev/null || continue
 		# RSS 0: already past exit_mm (killed, waiting to be reaped).  A kill
-		# frees nothing and the next pass picks the same pid again, so the
-		# live victims wait.  The CM6 log showed this as the same pid killed
-		# 2-3 times in a row with rss=0kB while MemAvailable sat near 10 MB.
+		# frees nothing and the next pass would pick the same pid again, so
+		# skip it and let live victims be chosen.
 		[ "${RSS:-0}" -gt 0 ] || continue
 		if [ "$S" -gt "$BESTS" ] || { [ "$S" -eq "$BESTS" ] && [ "${RSS:-0}" -gt "$BESTR" ]; }; then
 			BESTP=$P

@@ -17,11 +17,6 @@
 #        panic=0 (no reboot loop on a fatal panic); servicemanager runs as
 #        root, not critical; append the Froyo 3DS on init/on boot + Wi-Fi
 #        services.
-#        (The former CM6 mount regexes used ^\s*, which also swallowed
-#        the preceding blank line and left the rootfs-remount and
-#        apanic_threads lines active; this script anchors on [ \t] only,
-#        so those lines are commented as intended.  Every other line is
-#        byte-identical to the former generated cm6-init/init.rc.)
 #   cm7: ANDROID_CACHE=/data; comment yaffs2/yfs2/ext4/squashfs/rootfs
 #        mounts, apanic, hung_task and lowmemorykiller writes; drop
 #        ueventd/dbus/bluetooth*/flash_recovery/setup_fs services and

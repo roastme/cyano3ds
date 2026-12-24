@@ -243,11 +243,11 @@ cat "$SUMS" | sed 's/^/  /'
 
 say "installer FIRM"
 [ -d "$LOADER" ] || die "$LOADER is missing ($LOADER_HINT)"
-export PATH="$SRC/.venv-firmtool/bin:$HOME/p3ds/local/usr/bin:$PATH"
+export PATH="$SRC/.venv-firmtool/bin:$PATH"
 command -v firmtool >/dev/null || die "firmtool is not on PATH (run build-loader.sh)"
 command -v arm-none-eabi-gcc >/dev/null || die "arm-none-eabi-gcc is not on PATH"
-# A relocated Debian toolchain (as under $HOME/p3ds/local/usr) does not find
-# its newlib specs from the configured /usr prefix.  Point -B at the specs.
+# A relocated Debian toolchain does not find its newlib specs from the
+# configured /usr prefix.  Point -B at the specs.
 CCDIR="$(dirname "$(command -v arm-none-eabi-gcc)")"
 NEWLIB="$CCDIR/../lib/arm-none-eabi/newlib"
 [ -f "$NEWLIB/nano.specs" ] || die "cannot find nano.specs under $NEWLIB"

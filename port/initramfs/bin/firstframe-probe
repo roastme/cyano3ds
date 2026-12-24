@@ -1,9 +1,7 @@
 #!/bin/sh
 # Capture SystemServer just before/after its systemReady handoff, without the
 # recurring ps/service/dumpsys workload of lateprobe.  The delays are measured
-# from init's SD mount (early in boot).  The boot now reaches
-# ActivityManager "Start running!" / the home activity around t=90-120 s, so
-# sample well past that to see whether the launcher ever draws and flips.
+# from init's SD mount (early in boot).
 D="${1:-/mnt/sd/CYANO3DS}"
 [ -d "$D" ] || exit 0
 n=0

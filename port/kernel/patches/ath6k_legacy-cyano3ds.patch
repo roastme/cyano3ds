@@ -98,17 +98,6 @@ diff -ruN a/os/linux/ar6000_drv.c b/os/linux/ar6000_drv.c
 diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
 --- a/os/linux/cfg80211.c
 +++ b/os/linux/cfg80211.c
-@@ -40,8 +40,8 @@
-  * command-8, command-17, and filter order only at connect submission.
-  * N3DS_AR6014_CONNECT_SCAN_DWELL_REGRESSION: the #245->#247 split
-  * accidentally replaced the disassembly-verified 20 ms home/active/passive
-- * dwell recovered at 0x0012ad70 (documented in HANDOFF.md's #245 entry,
-- * command 8 with periods 0xffff and dwell 20 ms) with an invented 105 ms
-+ * dwell recovered at 0x0012ad70 (command 8 with periods 0xffff and dwell
-+ * 20 ms) with an invented 105 ms
-  * value, on the mistaken theory that it needed to exceed a beacon interval.
-  * That caused every real-hardware WPA2 connect to end in NWM disconnect
-  * reason 1 (NO_NETWORK_AVAIL) about 4.5s later, even though the identical
 @@ -378,13 +378,19 @@
  struct n3ds_connect_variant {
      const char *name;
@@ -126,12 +115,12 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
 +#define N3DS_AUTH_KEEP    0xff
 +#define N3DS_CRYPTO_KEEP  0xff
 +
- /* N3DS_AR6014_NWM_AUTH_SWEEP: #253 proved the geometry -- a pinned BSSID, a
+ /* N3DS_AR6014_NWM_AUTH_SWEEP: the geometry -- a pinned BSSID, a
   * single channel and CONNECT_PROFILE_MATCH_DONE are what make NWM associate
   * at all -- so those are held fixed here and no longer swept.  What varies
 @@ -396,26 +402,108 @@
   * PSK to answer it, which is exactly the observed failure.  Row 3 reproduces
-  * #256 byte for byte as the control. */
+  * the stock command byte for byte as the control. */
  static const struct n3ds_connect_variant n3ds_connect_variants[] = {
 -    { "nwm-auth",    0, 4, 1, 1, 1, CONNECT_PROFILE_MATCH_DONE },
 -    { "nwm-open",    0, 0, 1, 1, 1, CONNECT_PROFILE_MATCH_DONE },
@@ -271,7 +260,7 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
  
      /* N3DS_AR6014_NWM_AUTH_SWEEP: latch the previous variant only if the
 -     * association it produced actually carried EAPOL.  Latching on
--     * association alone pinned row 0 for all 19 attempts of #256 and left
+-     * association alone pinned row 0 for all attempts of an earlier test and left
 -     * every other row untried on hardware. */
 +     * association it produced actually carried EAPOL.  Associating is not
 +     * winning: the connected-but-silent rows are the ones that hand WPA to
@@ -544,7 +533,7 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
              .bssid = bssid,
              .req_ie = assocReqIe,
              .req_ie_len = assocReqLen,
-@@ -1131,6 +1333,126 @@
+@@ -1131,6 +1333,125 @@
       * ASSOC_FAILED or BSS_DISCONNECTED, so those were swallowed even while a
       * connect was pending. */
  
@@ -554,10 +543,9 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
 +     * left -- the target only listens on the channel the host handed it -- so
 +     * one stale channel hint (the AP moved, the host's BSS entry is older than
 +     * the AP's own re-scan, the target was left on another channel by the
-+     * preceding 13-channel scan) turns every attempt into a guaranteed
-+     * failure: byte-identical WMI_CONNECTs that associate in 56 ms on one
-+     * boot can report NO_NETWORK_AVAIL four times and AUTH_FAILED twice, with
-+     * nothing delivered at all, on the next.
++     * preceding scan) turns every attempt into a guaranteed failure:
++     * byte-identical WMI_CONNECTs can report NO_NETWORK_AVAIL or AUTH_FAILED
++     * with nothing delivered at all.
 +     *
 +     * Spend up to N3DS_NO_NETWORK_RETRIES_MAX retries re-submitting the same
 +     * command with the channel table handed back to the target (numChannels 0)
@@ -671,7 +659,7 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
      if (reason == DISCONNECT_CMD && ar->arAutoAuthStage &&
          ar->smeState == SME_CONNECTING &&
          ar->arDot11AuthMode == OPEN_AUTH) {
-@@ -1216,6 +1538,7 @@
+@@ -1216,6 +1537,7 @@
  void
  ar6k_cfg80211_scan_node(void *arg, bss_t *ni)
  {
@@ -679,17 +667,17 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
      struct wiphy *wiphy = (struct wiphy *)arg;
      u16 size;
      unsigned char *ieeemgmtbuf = NULL;
-@@ -1279,12 +1602,39 @@
+@@ -1279,12 +1601,39 @@
       * The harvester stores its conservative estimate in signed ni_rssi. */
      signal = (s32)ni->ni_rssi * 100;
  
 +    /* N3DS_AR6014_SCAN_CENSUS: print every BSS the target hands up with the
 +     * channel it claims and its signal estimate.  A connect attempt that dies
 +     * with NO_NETWORK_AVAIL is ambiguous between "we cannot hear the AP" and
-+     * "the AP refuses us" (identical WMI_CONNECT bytes can associate in
-+     * 56 ms on one boot and get 1.5 s of nothing on the next), and this line
-+     * is what separates the two in a capture: signal in the -40s means the radio path is fine and the AP is
-+     * refusing, -80s or worse means coverage/tuning. */
++     * "the AP refuses us" (identical WMI_CONNECT bytes can associate on one
++     * attempt and get no frames on the next), and this line separates the two
++     * in a capture: signal in the -40s means the radio path is fine and the AP
++     * is refusing, -80s or worse means coverage/tuning. */
 +    {
 +        static atomic_t n3ds_scan_log_left = ATOMIC_INIT(32);
 +
@@ -722,7 +710,7 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
  
      kfree (ieeemgmtbuf);
  }
-@@ -1532,6 +1882,7 @@
+@@ -1532,6 +1881,7 @@
      struct ar_key *key = NULL;
      u8 key_usage;
      u8 key_type;
@@ -730,7 +718,7 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
      int status = 0;
  
      AR_DEBUG_PRINTF(ATH_DEBUG_INFO, ("%s:\n", __func__));
-@@ -1555,10 +1906,31 @@
+@@ -1555,10 +1905,31 @@
      key = &ar->keys[key_index];
      A_MEMZERO(key, sizeof(struct ar_key));
  
@@ -765,7 +753,7 @@ diff -ruN a/os/linux/cfg80211.c b/os/linux/cfg80211.c
      }
  
      if(params) {
-@@ -1604,9 +1976,14 @@
+@@ -1604,9 +1975,14 @@
                      key_usage, key->seq_len));
  
      ar->arDefTxKeyIndex = key_index;

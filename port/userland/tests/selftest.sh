@@ -1,6 +1,6 @@
 #!/bin/sh
-# selftest - on-device checks of the port's subsystems (after Android3DS/
-# Octoblimp's habit of testing every fix), one PASS/FAIL/INFO line each.
+# selftest - on-device checks of the port's subsystems, one PASS/FAIL/INFO
+# line each.
 #
 # The bring-up init runs it a few minutes after Android starts and copies the
 # result to SD:/CYANO3DS/selftest.txt, so a real-hardware boot reports on lid
@@ -38,10 +38,8 @@ echo "kernel: $(cat /proc/version 2>/dev/null)"
 echo "--- clocksource / high-resolution timers ---"
 CS=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource 2>/dev/null)
 # jiffies is deliberate: precise 1 ms hrtimers saturate the single core
-# under Android, so no HRES-valid clocksource is registered (the old
-# ctr_time.c probe that verified the counter and then declined to
-# register was removed).  ctr-mpcore-wdt still passes on a
-# card running an older kernel that has it.
+# under Android, so no HRES-valid clocksource is registered.
+# ctr-mpcore-wdt still passes on an older kernel that has it.
 case "$CS" in
 	ctr-mpcore-wdt) pass "clocksource $CS (MPCore watchdog, 32-bit)" ;;
 	jiffies) pass "clocksource jiffies (by design: HRT saturates Android)" ;;

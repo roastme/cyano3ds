@@ -2,8 +2,8 @@
 
 Wi-Fi works in Android (CM7.2): the console joins open and WPA/WPA2-Personal
 networks, gets a DHCP lease and hands it to Android. Long-term link
-stability on real hardware is not yet fully verified (one hardware run lost
-the link ~2 s after association, before DHCP finished — see §7 for the scan
+stability on real hardware is not yet fully verified (the link can drop
+~2 s after association, before DHCP finishes — see §7 for the scan
 behaviour that addresses this).
 
 **TL;DR.** The chip is an Atheros **AR6014G** (AR6002/"hw2" family) on its
@@ -118,15 +118,14 @@ The step-by-step dump/carve/copy procedure lives in
 (and [port/gm9/README.md](../port/gm9/README.md) for the GodMode9 side).
 In short: dump the NWM `.code` with GodMode9, carve the six Xtensa blocks
 with `port/scripts/nwm-extract.py`, and install `stub_data.bin`,
-`stub_code.bin`, `main_type4.bin` (not Type1 — newer revisions hang,
-above) and `database.bin` under `firmware/ath6k/AR6002/nwm/` (or point
-`NWM_DIR` there). Cyano3DS ships none of this: it is Nintendo firmware,
-dumped from your own console.
+`stub_code.bin`, `main_type4.bin` and `database.bin` under
+`firmware/ath6k/AR6002/nwm/` (or point `NWM_DIR` there). Cyano3DS ships
+none of this: it is Nintendo firmware, dumped from your own console.
 
 ## 4. How the AR6014 boots: memory map and upload order
 
-The four NWM blocks correspond to the AR6002 SDK's own files, confirmed by
-byte comparison with the generic AR6002 set in `linux-firmware`, and the
+The four NWM blocks correspond to the AR6002 SDK's own files (confirmed by
+byte comparison with the generic AR6002 set in `linux-firmware`), and the
 upload sequence/addresses were recovered from Nintendo's ARM11 downloader
 (Thumb-2 disassembly of the literal pool at `.code` offset 0x2b9d0):
 
@@ -152,9 +151,6 @@ The **host-interest struct is at `0x00520000`**.  `host_interest_s` is only
   0x520000, size 0x20000).
 * **DSi AR6013 firmware header**: `Part 2 RAM vars/base/size = (00520000h,
   00520000h, 00020000h)`.
-
-(Values near `0x520400` found by scanning the NWM blocks are coincidences:
-the Main blocks are LZ-compressed payloads, not raw Xtensa images.)
 
 The AR6002-family bring-up differs from AR6003 in ways that matter:
 sleep-clocks disabled, `CPU_CLOCK_STANDARD` at **40/44 MHz** (not 80/88),
@@ -189,13 +185,12 @@ The supplicant and `dhcpcd` configs ship with the device tree
 
 * **SDIO IRQ fallback timer.**  The 3 ms `ctr_sdhc_sdio_poll()` timer calls
   `mmc_signal_sdio_irq(host->mmc)` unconditionally on every tick while
-  `host->sdio_irq_on` is set (and reschedules itself); this is the
-  hardware-proven path from the original AR6014 bring-up.  Gating that call on
-  `SDHC_CARD_IRQ_STAT & SDHC_SDIO_STAT_IOIRQ` (commit `c8e6715`) was tried and
-  reverted: on 3DS hardware the bit did not latch for WMI scan-complete
-  events, so AR6K never drained them, scans hit the 20 s watchdog and the WMI
-  Control Endpoint filled up (`WMI Control Endpoint is FULL!!!`, dropped
-  control packets, `wpa_supplicant: Scan timeout`).  The card-IRQ handler
+  `host->sdio_irq_on` is set (and reschedules itself).  Gating that call on
+  `SDHC_CARD_IRQ_STAT & SDHC_SDIO_STAT_IOIRQ` was tried and reverted: on 3DS
+  hardware the bit did not latch for WMI scan-complete events, so AR6K never
+  drained them, scans hit the 20 s watchdog and the WMI Control Endpoint
+  filled up (`WMI Control Endpoint is FULL!!!`, dropped control packets,
+  `wpa_supplicant: Scan timeout`).  The card-IRQ handler
   `ctr_sdhc_sdio_irq()` and the `enable_sdio_irq()` re-arm check are unchanged.
 * **Key format.**  The AR6014 firmware accepts several `WMI_ADD_CIPHER_KEY`
   layouts but only one keeps the link: the 45-byte form with PTK usage 0 and

@@ -8,10 +8,9 @@
 + * N3DS_SCAN_WHILE_CONNECTED: while the station is associated, the NWM
 + * firmware leaves the AP's channel to walk the scan list; buffered frames
 + * miss their deadlines and the firmware tears the link down (reason=3) right
-+ * after the 4-way handshake, because CM7 asks for a scan in the same second
-+ * it connects.  Suppressing the hardware scan keeps the BSS table
-+ * (SIOCGIWSCAN serves it) and the association.  Set to 1 to restore the old
-+ * scan-anywhere behaviour for an A/B boot.
++ * after the 4-way handshake when CM7 scans.  Suppressing the hardware scan
++ * keeps the BSS table (SIOCGIWSCAN serves it) and the association.  Set to 1
++ * to restore the old scan-anywhere behaviour for an A/B boot.
 + */
 +int ar6014_scan_connected = 0;
 +static int n3ds_connected_scan_skips;

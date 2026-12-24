@@ -22,19 +22,12 @@ SDDEV=""
 FBTXT=/tmp/boot.txt
 : > "$FBTXT"
 
-# MINDIAG=1: bring-up experiment.  Keep only the cheap always-on loggers
+# MINDIAG=1: minimal-load diagnostics.  Keep only the cheap always-on loggers
 # (kmsgdump -> kmsg.log, logdump -> android-log.txt, heartbeat, hbfb) and the
-# kernel-side ctr-diag sink.  The aggressive userspace probes (lateprobe loop
-# + flusher, appwatch, and the /dev-mode loop) are heavy process forkers that
-# add a burst of load exactly where the framework starts; the last-state log
-# showed their little tools (awk/sed/cat/dmesg) running right up to the freeze.
-# This boot tests whether they are part of what stops the machine.  Default to
-# the full probes for diagnostics; set MINDIAG=1 in the environment to force
-# the light set for a minimal-load boot.  (Note: it must be *empty* by default -
-# the enable checks are [ -z "$MINDIAG" ], so a literal "0" would falsely
-# select the light set.)
-# The build host's environment is not inherited by the booted initramfs.  The
-# build-time MINIMAL_DIAGNOSTICS=1 option leaves a marker for this runtime check.
+# kernel-side ctr-diag sink; skip the heavy userspace probes (lateprobe loop +
+# flusher, appwatch, /dev-mode loop).  Empty by default: the enable checks are
+# [ -z "$MINDIAG" ].  The build-time MINIMAL_DIAGNOSTICS=1 option leaves
+# /etc/3ds-minimal-diagnostics for this runtime check.
 MINDIAG="${MINDIAG:-}"
 [ -f /etc/3ds-minimal-diagnostics ] && MINDIAG=1
 
@@ -245,9 +238,9 @@ say "ext4 partition: $( [ "$EXT4" = 1 ] && echo "$EXT4DEV -> /mnt/ext4" || echo 
 # losing the last minute on a power cut was the biggest everyday complaint;
 # Android also spends the first minutes re-dexopting into that RAM /data.  So
 # refuse the old FAT-only boot with instructions instead of appearing to work.
-# Bring-up and the emulator rigs keep the old path with CYANO3DS/allow-fat-boot
-# (documented in docs/INSTALL.md), and the installer's own initramfs is a
-# different file, so it is never affected by this.
+# Bring-up and emulator runs can keep the old path with
+# CYANO3DS/allow-fat-boot (docs/INSTALL.md); the installer's initramfs is a
+# separate file and is not affected by this.
 # --------------------------------------------------------------------------
 if [ "$EXT4" != 1 ] && [ ! -e /mnt/sd/CYANO3DS/allow-fat-boot ]; then
 	say ""
@@ -325,9 +318,7 @@ if [ -n "$SDDEV" ]; then
 	if ( : > "$LOGDIR/.write-test" ) 2>/dev/null; then
 		rm -f "$LOGDIR/.write-test"
 		# Each boot gets clean logs: move the previous boot's files into
-		# lastboot/ so an analysis never mixes two boots (the timestamps of
-		# the last two runs were impossible to line up when the files were
-		# appended across boots).
+		# lastboot/ so an analysis never mixes two boots.
 		rm -rf "$LOGDIR/lastboot" 2>/dev/null
 		mkdir -p "$LOGDIR/lastboot" 2>/dev/null
 		# tombstones/ and crash-N/ are boot output too: leaving them in
@@ -360,9 +351,8 @@ if [ -n "$SDDEV" ]; then
 			say "SD write test: FAILED - wrote data, read back something else"
 		fi
 		rm -f "$LOGDIR/.write-test"
-		# Stream kernel messages as they arrive, with fsync after every drain:
-		# an exception immediately before a hang must not stay in the page
-		# cache (a plain `cat` lost exactly that on the previous boot).
+		# Stream kernel messages as they arrive, with fsync after every drain
+		# so an exception immediately before a hang is not left in page cache.
 		mkdir -p /mnt/probe 2>/dev/null
 		# Loggers write to tmpfs, NOT the card: the ARM9->SD write path has been
 		# seen to wedge under load and block *every* SD writer at once (the
@@ -372,10 +362,9 @@ if [ -n "$SDDEV" ]; then
 		if [ -x /bin/kmsgdump ]; then
 			# Supervisor: restart the reader if it exits, and keep its
 			# stderr (/mnt/probe/kmsgdump.log, flushed to the card) so a
-			# repeat of the 10:22:10 log stop leaves evidence of why
-			# (fd error, open failure, write error) or the reader's
-			# periodic alive lines.  kmsgdump appends on restart rather
-			# than replaying the whole ring.
+			# stopped reader leaves evidence of why (fd error, open
+			# failure, write error) or its periodic alive lines.  kmsgdump
+			# appends on restart rather than replaying the whole ring.
 			(
 				while true; do
 					kmsgdump /mnt/probe/kmsg.log "$LOGDIR/kmsg-oops.txt"
@@ -449,13 +438,11 @@ else
 	say "(hardware inventory skipped; create CYANO3DS/diag for the bring-up dumps)"
 fi
 
-# Optional backlight levels from the card, so the brightness can be changed
-# without the Settings UI (A/B testing, a dark room, a broken touch screen):
+# Optional backlight levels from the card:
 #   CYANO3DS/brightness      0..255, both panels
 #   CYANO3DS/brightness_top  0..255, top (kernel console) panel only, wins
-# The kernel driver is passive until a level is written, so with no flag the
-# firmware's brightness is left exactly as it was.  Values are clamped by the
-# driver; 0 means "smallest safe duty" on purpose (see ctr_backlight.c).
+# The kernel driver is passive until a level is written; values are clamped by
+# the driver, and 0 means "smallest safe duty" on purpose (see ctr_backlight.c).
 if [ -d /sys/class/backlight ]; then
 	set_bl() {
 		b=/sys/class/backlight/$1/brightness
@@ -811,10 +798,6 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				# boot-loops.  The root pre-dexopt
 				# below does not SIGSEGV, so delete the app caches here and let
 				# it rebuild them against the new signature.
-				# TODO(cm9): a CM7-built services.jar overlay must not be used
-				# on 4.0.4 (framework boot loop / ClassNotFoundException in
-				# android-log.txt).  The card file is opt-in and this is the
-				# disabled tmpfs fallback; keep the CM7 behaviour for now.
 				if [ -f /mnt/sd/CYANO3DS/services.jar ]; then
 					if cp -f /mnt/sd/CYANO3DS/services.jar \
 							/system/framework/services.jar; then
@@ -1383,10 +1366,10 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		#   dhcpcd: open `/data/misc/dhcp/dhcpcd-wlan0.pid': No such file or directory
 		#   WifiStateTracker: DHCP request failed: Timed out waiting for dhcpcd to start
 		#   WifiStateTracker: EVENT_INTERFACE_CONFIGURATION_FAILED -> disconnect()
-		# so a Wi-Fi link that had associated, completed the 4-way handshake and
-		# installed its keys was torn down eleven seconds later, every time.  The
-		# saved data tar carries misc/{wifi,keystore,...} but no misc/dhcp, and
-		# /data is a fresh tmpfs each boot, so create it here.
+		# so a Wi-Fi link that had associated, completed the 4-way handshake
+		# and installed its keys was torn down.  The saved data tar carries
+		# misc/{wifi,keystore,...} but no misc/dhcp, and /data is a fresh
+		# tmpfs each boot, so create it here.
 		mkdir -p /data/misc/dhcp 2>/dev/null \
 			&& say "/data/misc/dhcp created for dhcpcd" \
 			|| say "/data/misc/dhcp mkdir FAILED"
@@ -1513,11 +1496,8 @@ done
 if [ $# -gt 0 ]; then
 	save "$STATE" "$RUN/dataflush-state.stamp" "$@" || rc=1
 fi
-# TODO(cm9): /data/app-private is 2.3-only; ICS keeps native libs in
-# /data/app-lib and secured APKs in /data/app-asec.  Those dirs still land in
-# the state tar (wildcard loop above), so leave the CM7 set unchanged; if
-# installed apps lose libs after a reboot, read dataflush.log to see which tar
-# was saved before moving them into the APPS set.
+# The state tar keeps the CM7 app dirs (app, app-private); if installed apps
+# lose libs after a reboot, read dataflush.log to see which tar was saved.
 set --
 for d in app app-private; do
 	[ -e "$d" ] && set -- "$@" "$d"
@@ -1749,11 +1729,6 @@ SD
 		# directory, with or without dalvik.vm.dexopt-data-only.  Android's init
 		# later mkdir()s /cache/dalvik-cache; that EEXISTs on the symlink and
 		# leaves it in place (its chown/chmod follow the link to /data).
-		# TODO(cm9): AOSP 4.0.4 installd always writes /data/dalvik-cache;
-		# only CM's dexopt-data-only patch can route system dex to /cache.
-		# Keep the CM7 alias (build-cm9-source.sh sets the property).  On the
-		# real CM9 image, look in android-log.txt/dexopt.log for dexopt errors
-		# naming /cache/dalvik-cache before changing this.
 		rm -rf /cache/dalvik-cache 2>/dev/null
 		ln -s /data/dalvik-cache /cache/dalvik-cache 2>/dev/null
 		# Persist the root pre-dexopt result across boots.  /data is a tmpfs, so
@@ -1820,11 +1795,9 @@ SD
 		# above only covers the FAT /data case, so do this for both.
 		# The installer copies /system with `cp -a`, which keeps the files'
 		# own timestamps, so name+size+mtime alone can be identical across two
-		# *different* builds (a reinstall with a fresh image did exactly that: new
-		# system.img, same signature, stale VM-build-19 odex left in place ->
-		# the boot loop below).  So also pin the card image itself (size+mtime
-		# change whenever the user drops a new android/system.img) and the
-		# build config, which is hashed by content.
+		# different builds.  Also pin the card image itself (size+mtime change
+		# whenever the user drops a new android/system.img) and the build
+		# config, which is hashed by content.
 		# The manual invalidation below exists only because the pre-dexopt
 		# loop trusts a cache's magic byte and would reuse a stale odex.  With
 		# the pass skipped (PRE_DEXOPT=0) the framework's own dependency
@@ -2310,9 +2283,6 @@ GBCXML
 				sleep 75
 				timeout 25 /system/bin/dumpsys window         > "$LOGDIR/dumpsys-window.txt"   2>&1
 				timeout 25 /system/bin/dumpsys activity       > "$LOGDIR/dumpsys-activity.txt" 2>&1
-				# TODO(cm9): confirm SurfaceFlinger is still registered under
-				# that binder name on the real CM9 image; "Can't find service"
-				# in dumpsys-sf.txt means the probe needs the 4.0 service name.
 				timeout 25 /system/bin/dumpsys SurfaceFlinger > "$LOGDIR/dumpsys-sf.txt"       2>&1
 				# Power state: mPowerState shows whether the screen timed out
 				# (SCREEN_ON_BIT / SCREEN_BRIGHT_BIT), which gates wake-key and
@@ -2679,10 +2649,7 @@ GBCXML
 			# later glob entries then skip the BCP jars as "already valid".
 			# Derive the list from the exported BCP: dexopt cuts the child VM's
 			# classpath just before the jar being optimized, so every earlier
-			# BCP jar must already have a valid odex.  On ICS the old hardcoded
-			# list skipped core-junit (and apache-xml/filterfw), leaving it with
-			# no cache while later jars were optimized; the child VM then tried
-			# to optimize core-junit recursively and Dalvik refused it.
+			# BCP jar must already have a valid odex.
 			BCP_FIRST=""
 			for b in $(echo "$BOOTCLASSPATH" | tr ':' ' '); do
 				[ -f "$b" ] || continue
@@ -3002,10 +2969,9 @@ GBCXML
 		# records is init's own; a fifo keeps the tee streaming (init's
 		# early output to the top screen and the log, as before).  The
 		# subshell is backgrounded because open_devnull_stdio() closes
-		# init's stdio very early and the pipeline returning used to be
-		# the cue to continue to sysmon below - a foreground wait here
-		# would block that for the whole Android session.  The status
-		# lines are therefore printed when init actually exits.
+		# init's stdio very early; a foreground wait here would block
+		# sysmon for the whole Android session.  The status lines are
+		# therefore printed when init actually exits.
 		(
 			fifo=/mnt/probe/android-init.fifo
 			rm -f "$fifo" 2>/dev/null

@@ -3,10 +3,10 @@
  * gyrocal.c - measure the gyroscope's zero-rate offset and hand it to the
  * kernel driver
  *
- * A console lying still does not read zero: the L3GD20H in this unit reports
- * about (-29, +10, -31) LSB, and at 70 mdps/LSB that is 2 deg/s of drift that
- * Android would integrate forever (a game's aim slowly walks across the
- * screen with the console on the table).  ctr_gyro.c subtracts
+ * A console lying still does not read zero: a typical gyro offset of a few
+ * LSB at 70 mdps/LSB is a couple of deg/s of drift that Android would
+ * integrate forever (a game's aim slowly walks across the screen with the
+ * console on the table).  ctr_gyro.c subtracts
  * in_anglvel_*_calibbias from every raw read, so this tool only has to measure
  * the offset once and write it back:
  *

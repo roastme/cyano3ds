@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
 """Panic hardening and CPU-hotplug RCU fix.
 
-An oops used to become an immediate panic (CM init.rc panic_on_oops=1),
-stopping kmsgdump before the oops head reached the SD card.  The second
-light-sleep suspend also ran the ARM11 MPCore park/unpark CPU-hotplug path;
-5.11's rcutree_prepare_cpu() adjusted the control CPU's dynticks counter
-instead of the incoming CPU's, leaving resuscitated CPUs in RCU extended
-quiescent state (the hardware log's rcu_momentary_dyntick_idle warning in
-multi_cpu_stop(), CPU1/migration/1).  Backport the upstream RCU and
+An oops used to panic immediately (init.rc panic_on_oops=1), stopping kmsgdump
+before the oops head reached the SD card.  The second light-sleep suspend also
+ran the CPU-hotplug path; 5.11's rcutree_prepare_cpu() adjusted the control
+CPU's dynticks counter instead of the incoming CPU's, leaving resuscitated
+CPUs in RCU extended quiescent state.  Backport the upstream RCU and
 stop_machine fixes rather than skipping CPU freeze.
 """
 import pathlib

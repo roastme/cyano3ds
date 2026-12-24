@@ -35,11 +35,11 @@ The kernel scripts still need the kernel tree path (`$KDIR` / first argument),
 so pass it explicitly as the commands below do.
 
 ```bash
-REPO=~/cyano3ds               # this checkout
-KDIR=~/p3ds/src/linux-5.11.22  # vanilla Linux 5.11.22 + the 3DS port (see step 1)
-SRCDIR=~/p3ds/src             # small linux-3ds repos live here (see step 3)
+REPO=$PWD                     # this checkout
+KDIR=~/linux-5.11.22          # vanilla Linux 5.11.22 + the 3DS port (see step 1)
+SRCDIR=~/linux-3ds            # small linux-3ds repos live here (see step 3)
 OUT=$REPO/out                 # every build artifact lands here
-CM7_DIR=~/p3ds/cm7            # CM7.2 source tree (step 5); about 90 GB with out/
+CM7_DIR=~/cm7                 # CM7.2 source tree (step 5); about 90 GB with out/
 LOCAL=~/.cache/cm7-rootless   # Ubuntu 12.04 chroot + tools (step 5); about 4 GB
 ```
 
@@ -88,9 +88,8 @@ sudo apt-get install -y --no-install-recommends \
   there is nothing to install by hand. Override the source with
   `FIRMTOOL_REPO=`.
 - `python3-venv` is required for that venv.
-- A JDK is no longer needed to pack the initramfs: the former keep-awake
-  helper and its smali jar are gone (the stock Android timeout/lock screen are
-  used). Java is still needed to rebuild the Android system image from source.
+- A JDK is not needed to pack the initramfs; it is only needed to rebuild
+  the Android system image from source.
 
 Three things are set up once in the checkout (none of them is in git):
 
@@ -151,17 +150,15 @@ The kernel is **vanilla Linux 5.11.22** with two patch layers on top:
 
 `linux-3ds/linux` is a single squashed 5.11 snapshot, not a history: its
 `Makefile` says 5.11.0-rc1, but the tree is actually `v5.11-rc2` plus the
-delta. The delta was extracted with
+delta, extracted with
 
 ```bash
 git diff --no-renames v5.11-rc2 7071ec29f -- . \
 	':(exclude)Makefile' ':(exclude).github' ':(exclude).gitignore'
 ```
 
-(the excluded files only carry linux-3ds' stale `EXTRAVERSION = -rc1`, its
-own CI workflow and the `.gitignore` entry for it). On pristine 5.11.22 the
-patch applies with `patch -p1` and one offset (MAINTAINERS, −8 lines); no
-hunks are rejected.
+On pristine 5.11.22 the patch applies with `patch -p1` and one offset
+(MAINTAINERS, −8 lines); no hunks are rejected.
 
 Clone/download the vanilla tree once (the loader script clones its own two
 small repos itself in step 3):
@@ -228,12 +225,9 @@ poll) expire on the 1 ms tick.  That is deliberate, not an oversight:
   both clockevent and clocksource).
 - The ARM9 timers at `0x10003000` are ARM9-only IO; an ARM11 read of
   them does not return data.
-- A driver based on the MPCore watchdog timer existed (`ctr_time.c`,
-  the `ctr-mpcore-wdt` clocksource) and was measured to saturate the
-  single ARM11 core with precise 1 ms hrtimers under Android.
-  It was first parked unregistered, then removed entirely (it probed the
-  counter for 10 ms at every boot and then unmapped it again); the code
-  is recoverable from git history.
+- A driver based on the MPCore watchdog timer (`ctr_time.c`,
+  `ctr-mpcore-wdt` clocksource) was measured to saturate the single ARM11
+  core with precise 1 ms hrtimers under Android and has been removed;
   `apply-kernel-port.sh` §11 removes any leftovers from older applies.
 - At HZ=1000 a tick-mode hrtimer still expires every 1 ms, inside the
   MIC FIFO's ~3.9 ms window; that is what makes tick expiry usable.

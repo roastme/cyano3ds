@@ -55,13 +55,8 @@ while true; do
 	fi
 	echo "<4>[hb $n] t=$up flips=$fl sys=$st/$wc top=$tcm($top)=$topn $tst $twc syscall=$tsy kmsgdump=$km logdump=$ld" > /dev/kmsg 2>/dev/null
 	# NOTE: the top-screen liveness bar is drawn by a *separate* /bin/hbfb
-	# --loop process started from /init, not from here: this line's printk can
-	# block on console_lock, and the indicator must survive that.
-	# Log-only heartbeat.  It is deliberately NOT drawn on the bottom screen:
-	# that panel belongs to Android now, and clearing/repainting it every 6 s
-	# wiped whatever the framework had composited (and raced SurfaceFlinger
-	# for the single panel).  The kernel log is the record; the top screen is
-	# the console.
+	# --loop process started from /init: this line's printk can block on
+	# console_lock.  This is log-only; the bottom panel belongs to Android.
 	n=$((n+1))
 	sleep 6
 done

@@ -24,9 +24,8 @@ die() { echo "error: $*" >&2; exit 1; }
 [ -f "$FW/source/vdev/sdcard.c" ] || die "no arm9linuxfw tree at $FW"
 [ -f "$PORT/arm9linuxfw/sdcard.c" ] || die "missing $PORT/arm9linuxfw/sdcard.c"
 
-# NOTE: match the actual upstream *define*, not the bare string - the patched
-# file mentions VIRTIO_BLK_F_RO in its comments, so a plain grep always matched
-# and clobbered source/vdev/sdcard.c.upstream with the patched version.
+# NOTE: match the actual upstream *define* (`^#define VIRTIO_BLK_F_RO`), not
+# the bare string (the patched file mentions it in comments).
 if grep -q '^#define VIRTIO_BLK_F_RO' "$FW/source/vdev/sdcard.c"; then
 	cp "$FW/source/vdev/sdcard.c" "$FW/source/vdev/sdcard.c.upstream"
 	install -m 644 "$PORT/arm9linuxfw/sdcard.c" "$FW/source/vdev/sdcard.c"

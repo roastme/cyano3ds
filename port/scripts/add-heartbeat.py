@@ -2,8 +2,8 @@
 """Very early ARM11 heartbeat for the Nintendo 3DS port.
 
 The kernel console only appears about 4 seconds into boot, so a crash before
-that leaves the loader's last message frozen on the top screen and tells us
-nothing at all - which is exactly the failure mode reported from hardware.
+that leaves the loader's last message frozen on the top screen with no
+diagnostics.
 
 This makes the zImage decompressor paint a bright green band across the top of
 the top screen (physical VRAM 0x18000000, 24bpp BGR, 720-byte stride) as the

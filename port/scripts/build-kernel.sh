@@ -167,22 +167,9 @@ scripts/config --enable  PREEMPT              \
 # even though SMP now gives us the softlockup detector as well.
 scripts/config --enable  DETECT_HUNG_TASK          \
 	       --set-val DEFAULT_HUNG_TASK_TIMEOUT 20
-# Lock debugging, off by default.  A hard freeze with *no* report at all (no
-# hung-task, no softlockup, every SD writer stopped at once) is what lockdep
-# catches: pxi_txrx() in ctr_pxi.c sleeping under the block layer's
-# rcu_read_lock is one (fixed by fix-pxi-notify-defer.py).  These options make
-# the 3DS boot ~3-4x slower (about 10 minutes to the launcher), so enable them
-# only when hunting a kernel bug.
-#scripts/config --enable  DEBUG_KERNEL          \
-#	       --enable  LOCKDEP               \
-#	       --enable  PROVE_LOCKING         \
-#	       --enable  DEBUG_LOCK_ALLOC      \
-#	       --enable  DEBUG_SPINLOCK        \
-#	       --enable  DEBUG_MUTEXES         \
-#	       --enable  DEBUG_ATOMIC_SLEEP
-# Keep the heavy options off by default (LOCKDEP=1 turns them on for a
-# dedicated deadlock-hunting build): full lockdep slows the boot ~3-4x
-# and can hide timing-dependent freezes.
+# Lock debugging, off by default: full lockdep slows boot ~3-4x and can hide
+# timing-dependent freezes.  LOCKDEP=1 turns these on for a dedicated
+# deadlock-hunting build.
 if [ -n "${LOCKDEP:-}" ]; then
 	echo "==> LOCKDEP diagnostic build (deadlock detection) - expect a slow boot"
 	scripts/config --enable  DEBUG_KERNEL          \
@@ -216,11 +203,8 @@ else
 		       --disable DEBUG_MUTEXES         \
 		       --disable LOCKDEP
 fi
-# DEBUG_ATOMIC_SLEEP is cheap and reports EVERY "sleeping function called
-# from invalid context" with a stack trace, whereas full lockdep printed only
-# the first site (ctr_pxi.c:82) and then turned itself off.  Keep it on so the
-# *next* such site can be found without hiding the freeze behind lockdep's
-# slowdown.
+# DEBUG_ATOMIC_SLEEP is cheap and reports every "sleeping function called
+# from invalid context" with a stack trace.  Keep it on.
 scripts/config --enable DEBUG_KERNEL --enable DEBUG_ATOMIC_SLEEP
 # Enabling DEBUG_KERNEL makes olddefconfig switch on the debug options that
 # default to y under it; none of them is needed on the 268 MHz core, and
@@ -292,7 +276,6 @@ cp arch/arm/boot/zImage "$OUT/zImage"
 cp arch/arm/boot/dts/nintendo3ds_ktr.dtb "$OUT/" 2>/dev/null || true
 # Both trees are built; the Old 3DS (CM6) card needs the CTR one.
 cp arch/arm/boot/dts/nintendo3ds_ctr.dtb "$OUT/" 2>/dev/null || true
-cp ctr_lcd_fb_stamp 2>/dev/null || true
 
 # Rollback DTBs: copies of the just-built trees with maxcpus=1 restored in
 # /chosen/bootargs, for booting a pre-TLS-rebuild Android image (or a known

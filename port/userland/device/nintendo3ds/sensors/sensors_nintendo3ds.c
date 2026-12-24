@@ -52,9 +52,9 @@
  *
  * so in both cases raw x is the D-pad-left axis, raw y the D-pad-up axis and
  * raw z the out-of-screen axis.  The selftest confirms the layout: a console
- * lying flat on a table reports raw = (650, 580, -16276), i.e. one g on raw z
- * alone, and |raw| = 9.75 m/s^2 with the driver's scale, so the registers hold
- * the LIS331's 12-bit values left-justified (1024/g << 4 = 16384/g).
+ * lying flat on a table reports one g on raw z alone and |raw| ~ 9.75 m/s^2
+ * with the driver's scale, so the registers hold the LIS331's 12-bit values
+ * left-justified (1024/g << 4 = 16384/g).
  *
  * Android wants its own frame (x+ right, y+ up, z+ out of the screen) and, for
  * the accelerometer, the *up* vector - the direction of the sky, so a console
@@ -749,9 +749,8 @@ static int find_sensor(struct sensors_ctx *ctx, int handle)
  */
 /* Name the pose the way a person holding the console would, so the log says
  * why WindowOrientationListener rotated (or refused to).  A console lying flat
- * reads ~1 g on Android z, which puts the tilt past the listener's MAX_TILT of
- * 75 degrees, so it ignores orientation entirely and the launcher stays in
- * landscape - that is the pose that must not rotate. */
+ * reads ~1 g on Android z, past the listener's MAX_TILT of 75 degrees, so it
+ * ignores orientation and the launcher stays in landscape. */
 static const char *pose_name(const float v[3])
 {
 	float ax = fabsf(v[0]), ay = fabsf(v[1]), az = fabsf(v[2]);

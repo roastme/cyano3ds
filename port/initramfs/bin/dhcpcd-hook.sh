@@ -20,10 +20,8 @@ skip_hooks=configured
 export skip_hooks
 
 # dhcpcd sanitizes PATH to /usr/bin:/usr/sbin:/bin:/sbin (strings of its
-# binary), so every unqualified command below (echo, mkdir, mv, rm, setprop,
-# getprop) was "not found": the redirections still created zero-byte files
-# (hook.ran, wlan0.lease.env.tmp.PID), which is why the root half never saw
-# the lease file.  Android's shell/applets live in /system/bin and
+# binary), so unqualified commands below (echo, mkdir, mv, rm, setprop,
+# getprop) are "not found".  Android's shell/applets live in /system/bin and
 # /system/xbin; put those back before the first command.
 PATH=/system/xbin:/system/bin:/bin:/sbin
 export PATH

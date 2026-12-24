@@ -15,10 +15,7 @@
 # (ADDITIONAL_DEFAULT_PROPERTIES in ctr.mk).
 #
 # ro.product.name is cyanogen_ctr, matching PRODUCT_NAME in
-# vendor/cm6/products/cyanogen_ctr.mk and the old source-built image's
-# effective value.  Keys the old CM6 image/scripts never set (google
-# location features switches, dalvik.vm.heapgrowthlimit - unused by
-# Froyo) are intentionally absent here.
+# vendor/cm6/products/cyanogen_ctr.mk.
 #
 
 ro.product.model=Nintendo 3DS

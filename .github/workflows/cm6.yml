@@ -14,7 +14,7 @@
 #     port/cm6-manifest/default.xml, so the job creates a tiny local manifest
 #     repo and runs `repo init -u file://...` against it (the same thing the
 #     local tree was made with);
-#   * it is cheaper than CM7: recent runs took roughly 45-50 minutes.
+#   * it is cheaper than CM7.
 #
 # The workflow is split into two jobs:
 #

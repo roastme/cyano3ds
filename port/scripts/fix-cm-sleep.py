@@ -3,7 +3,7 @@
 #                   sleep/wake flow, and flush logs/data on power-menu shutdown
 #                   (CM6 Froyo and CM7 Gingerbread source trees).
 #
-# The kernel now reports EV_SW / SW_LID from the shell sensor (Phase C).  Stock
+# The kernel reports EV_SW / SW_LID from the shell sensor.  Stock
 # Gingerbread/Froyo PhoneWindowManager treats SW_LID as a laptop keyboard
 # slider: on lid close it forces config_lidOpenRotation and hard-keyboard
 # visibility, and its "awake" bookkeeping is not a normal screen-off.  On a
@@ -31,7 +31,7 @@
 # radio/MountService waits already happened earlier in the same method, so
 # they are not repeated, and the reboot path is left untouched.
 #
-# The physical POWER button now belongs to Android (since commit 113c190).
+# The physical POWER button belongs to Android.
 # A switchable cyano3ds_power_mode setting ("legacy" | "android", default
 # "legacy") controls both power key handling and keyguard suppression:
 #   * In legacy mode (null or anything other than "android"),

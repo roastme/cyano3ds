@@ -1,12 +1,8 @@
 #!/usr/bin/env python3
-"""I2C: ctr_i2c.c must report a missing device (and recover the bus).
+"""I2C: ctr_i2c.c must report a missing device and recover the bus.
 
-ctr_i2c.c looked at the ACK bit only after data bytes, so a read from an
-address with no device returned FF and looked like a successful transfer, and a
-NAK left the controller paused without a STOP.  That is why the gyroscope at
-0x69 "probed" and then failed, and why i2cdetect showed devices that are not
-there.  fix-i2c-ack.py patches the linux-3ds driver; the panel below runs it
-against a tree built from its own pre-patch fragments.
+fix-i2c-ack.py patches the linux-3ds driver; the test runs it against a tree
+built from its own pre-patch fragments.
 """
 import importlib.util
 import tempfile

@@ -182,9 +182,8 @@ static void test_kuser_tls(void)
 static void test_ashmem_big(void)
 {
 	/* The exact allocation dalvik's GC makes (vm/alloc/MarkSweep.c:
-	 * ashmem_create_region("dalvik-heap-markstack", 700416)).  It works
-	 * for the VM heap but fails at zygote's first GC, so isolate whether
-	 * it is the size or the process state. */
+	 * ashmem_create_region("dalvik-heap-markstack", 700416)); isolate
+	 * whether the failure is size or process state. */
 	const size_t size = 700416;
 	char name[ASHMEM_NAME_LEN] = "dalvik-heap-markstack";
 	int fd = open("/dev/ashmem", O_RDWR);
@@ -322,8 +321,7 @@ static void test_logger(void)
 		return;
 	}
 	/* Classic 2009 ABI: write ONLY [priority][tag NUL][text]; the kernel
-	 * adds the logger_entry header.  Sending a header too is what made the
-	 * (then-buggy) driver drop the first 20 bytes of every Android line. */
+	 * adds the logger_entry header. */
 	len = 1 + sizeof(tag) + sizeof(text);
 	memset(buf, 0, sizeof(buf));
 	buf[0] = '4';			/* ANDROID_LOG_INFO */
@@ -338,10 +336,9 @@ static void test_logger(void)
 }
 
 /*
- * The mark-stack failure in zygote looked like a permission problem on
- * /dev/ashmem, so check that a non-root process can open the kernel interfaces
- * at all.  uid 1000 (system) is what the framework's system_server runs as;
- * this is run while still root from the bring-up initramfs.
+ * Check that a non-root process can open the kernel interfaces at all.
+ * uid 1000 (system) is what the framework's system_server runs as; this is
+ * run while still root from the bring-up initramfs.
  */
 static void test_nonroot_access(void)
 {
@@ -417,11 +414,8 @@ static void test_fb(const char *path)
 
 /*
  * cacheflush(2) - what libpixelflinger does right after JIT-ing a scanline.
- *
- * The framework hangs with SurfaceFlinger parked on the cacheflush syscall
- * return address (libc.so+0xd35c) right after PixelFlinger logs its first
- * generated scanline, so exercise the syscall directly here, before Android
- * starts.  Print before *and* after every call so a hang names the exact case.
+ * Exercise the syscall directly before Android starts; print before and after
+ * every call so a hang names the exact case.
  */
 static void test_cacheflush(void)
 {

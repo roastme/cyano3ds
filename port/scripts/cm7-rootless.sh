@@ -113,9 +113,9 @@ stage_bootstrap() {
 	say "bootstrap: debootstrap precise into $CHROOT (fakeroot stage 1, proot stage 2)"
 	[ -x "$PROOT" ] || die "run the tools stage first"
 	if ! grep -q precise "$CHROOT/etc/lsb-release" 2>/dev/null; then
-		# Stage 1 only.  fakeroot, not proot: proot's tar/dpkg-deb extraction
-		# fails silently on this debootstrap (rc 2 after "Extracting adduser").
-		# The chroot lives on local disk: debootstrap refuses a FUSE target.
+		# Stage 1 only: fakeroot, not proot (proot's tar/dpkg-deb extraction
+		# fails on this debootstrap).  The chroot must be on local disk;
+		# debootstrap refuses a FUSE target.
 		mkdir -p "$CHROOT"
 		fakeroot /bin/sh "$DBS" --foreign --arch=amd64 \
 			--keyring="$KEYRING" precise "$CHROOT" "$UBUNTU_MIRROR"

@@ -2,13 +2,8 @@
 /*
  * inputtest.c - simple on-screen touchscreen + button test (Nintendo 3DS port)
  *
- * WHY
- * ---
- * Android's input pipeline on this port has been fighting us (the notification
- * shade, focus, the screen-off timer), so "does the hardware work?" and "does
- * Android deliver the events?" got mixed together.  This tool answers the
- * first question on its own, before Android starts, and shows the answer
- * directly on the bottom screen:
+ * Tests the input hardware directly, before Android starts, and shows the
+ * result on the bottom screen:
  *
  *   * every touch sample moves a crosshair in the touch box and is printed as
  *     raw ABS_X / ABS_Y / ABS_PRESSURE;

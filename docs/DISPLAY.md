@@ -8,9 +8,7 @@ the bootloader's panel timing and scanout format (24bpp BGR, stride 720)
 and writes only the two framebuffer addresses and the flip bit — rewriting
 the format or timing registers garbles the panel.
 
-First-read path: this summary, then §1 Orientation, §3 The mapping, §4
-(trust the table) and §5. §2 is the evidence trail and can be skipped until
-something looks wrong; §6 is the hardware test; §7 covers backlight.
+§2 is the evidence trail; §6 is the hardware test; §7 covers backlight.
 
 Sources: 3dbrew/libctru, and the readable drivers (`firm_linux_loader`, `libctru`).
 
@@ -396,20 +394,18 @@ before Android starts).
 
 ### Automatic brightness (time-of-day policy)
 
-**Off in the released builds.**  The feature works, but its five
-steps were worse than the manual slider, so `framework-res.apk` now ships
+**Off in the released builds.**  The time-of-day policy is not a real lux
+meter and its steps were worse than the manual slider, so the resource
+overlay under `port/userland/device/nintendo3ds/overlay/` ships
 `config_automatic_brightness_available=false`: CM7 does not register the
-HAL's light device, Settings shows no checkbox, and the initramfs no longer
-seeds `light_decrease`.  The HAL and its `CYANO3DS/auto_brightness` flag are
-still there for experiments; the rest of this section describes what they do
+HAL's light device, Settings shows no checkbox, and the initramfs does not
+seed `light_decrease`.  The HAL and its `CYANO3DS/auto_brightness` flag
+remain for experiments; the rest of this section describes what they do
 and how to turn it back on.
 
-To re-enable, flip the bool (and keep the arrays) in the resource overlay
-under `port/userland/device/nintendo3ds/overlay/` — where the same bool is
-`false` in the released builds — then rebuild from source
-(`apply-cm7-device.sh` + `make droidcore`). There is no longer a script
-that patches a prebuilt `framework-res.apk`; the overlay is the only
-supported route, and packaging verifies the resulting image read-only.
+To re-enable, flip the bool (and keep the arrays) in the overlay, then
+rebuild from source (`apply-cm7-device.sh` + `make droidcore`). Packaging
+verifies the resulting image read-only.
 
 **There is no ambient-light sensor this kernel can read**, so automatic
 brightness here is a **time-of-day policy**, not a light loop:

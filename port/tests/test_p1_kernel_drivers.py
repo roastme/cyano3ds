@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""P1 kernel-drivers segment from the improvement audit.
+"""P1 kernel-drivers fixes.
 
 SDHC: set_ios no longer mdelays under the host spinlock, probe failure
 paths disable the clock they enabled, the driver has a .remove, and

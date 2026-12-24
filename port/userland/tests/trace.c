@@ -2,12 +2,11 @@
 /*
  * trace.c - a very small ptrace syscall tracer, for the 3DS bring-up
  *
- * Android's `init` segfaults on this port before it manages to log
- * anything (no kernel message, no /dev/log entry, and its klog path needs a
- * mknod that only works once the port gives it a tmpfs /dev).  Guessing which
- * syscall upsets it had already cost several boots, so this is the tool that
- * removes the guessing: it runs the program under ptrace and prints every
- * syscall, then the faulting PC/LR/SP and the fault address.
+ * Android's `init` segfaults on this port before it manages to log anything
+ * (no kernel message, no /dev/log entry, and its klog path needs a mknod that
+ * only works once the port gives it a tmpfs /dev).  This tool runs the
+ * program under ptrace and prints every syscall, then the faulting PC/LR/SP
+ * and the fault address.
  *
  * ARMs are the same architecture here (host == guest == ARM EABI), so the
  * trace is exact, and because the traced process runs normally (we only stop

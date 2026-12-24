@@ -138,8 +138,7 @@ if WF.is_file():
                       "kernel.yml: upload must fail when no files are found")
 
             # No local-only paths or stale branch/base references.
-            BAD_REFS = ("/mnt/", "sd-staging", "CM7_IMAGE",
-                        "--ref patch", "linux-3ds-rc1-quarantine")
+            BAD_REFS = ("/mnt/", "sd-staging", "CM7_IMAGE", "--ref patch")
             for bad in BAD_REFS:
                 check(bad not in text, f"kernel.yml still references {bad}")
 

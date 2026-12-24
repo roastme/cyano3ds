@@ -99,13 +99,11 @@ WIFI_DRIVER_MODULE_PATH     := "/system/lib/modules/ar6000.ko"
 WIFI_DRIVER_MODULE_ARG      := ""
 
 # CM7's WEXT wpa_supplicant defaults to the TI/AR6k vendor "combo scan"
-# (SIOCSIWPRIV "cscan"), which a mainline cfg80211 driver does not implement,
-# so every scan failed and the stack never reached "connected".  AOSP/CM's
+# (SIOCSIWPRIV "cscan"), which cfg80211 does not implement.
 # BOARD_WEXT_NO_COMBO_SCAN=true selects the standard SIOCSIWSCAN/SIOCGIWSCAN
-# path, which cfg80211's wext-compat (CONFIG_CFG80211_WEXT=y) does implement.
-# The matching CM7 source patch (fix-cm7-wpa-wext.py) additionally removes the
-# vendor-command failures that made WifiStateTracker power-cycle the interface
-# in an endless on/off loop.
+# path (cfg80211 wext-compat, CONFIG_CFG80211_WEXT=y).  The matching CM7
+# source patch (fix-cm7-wpa-wext.py) removes vendor-command failures that made
+# WifiStateTracker power-cycle the interface.
 BOARD_WEXT_NO_COMBO_SCAN    := true
 
 # --- Dalvik ----------------------------------------------------------------

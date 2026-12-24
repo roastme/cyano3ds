@@ -20,9 +20,9 @@ Two rules keep the Android builds honest:
   `scan-cm-source.py` before packing and the read-only
   `verify-system-img.py` after packing (and `mksd.sh` verifies before
   staging). They never modify a compiled binary, jar, APK, `build.prop`,
-  `init.rc` or ext4 image. The former post-build image patchers are deleted;
-  an image built before this change must be rebuilt from source — `mksd.sh`
-  refuses it (missing source-build stamp/markers) instead of patching it.
+  `init.rc` or ext4 image. Post-build image patching is not supported:
+  rebuild from source; `mksd.sh` refuses images without the source-build
+  stamp/markers.
 
 Run the registry check with:
 
@@ -79,10 +79,8 @@ python3 port/tests/test_patch_idempotence.py
 ## CyanogenMod source scripts
 
 Applied to the freshly synced source tree by the `apply-cm*-device.sh`
-driver, before `make`. Config that used to be rewritten at pack time
-(`build.prop` overrides, `default.prop` additions, `qwerty.kl`, the source-
-build stamp) now lives in the tracked device trees / product files these
-drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
+driver, before `make`. Config lives in the tracked device trees / product
+files these drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
 `PRODUCT_COPY_FILES`), so the built `root/` is already correct.
 
 | Script | Applied by | Purpose | Tests |

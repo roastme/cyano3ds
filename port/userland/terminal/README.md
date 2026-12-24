@@ -3,10 +3,9 @@
 `build-ate.sh` is an **output-only development tool**: it reads an
 explicitly given AndroidTerm APK, patches its smali so tapping the terminal
 in the port's landscape-only 320x240 display brings up LatinIME, signs the
-result with an explicitly given key, and writes one standalone APK to
-`--out`. It never reads from or writes to any disk image, has no
-image-bake mode, and never extracts a signing key from an image. It is not part of the
-release image path (packaging never calls it).
+result with an explicitly given key/cert, and writes one standalone APK to
+`--out`. It never reads or writes a disk image and is not part of the
+release image path.
 
 For a normal card you do not need this tool at all: the framework source
 fix (`port/scripts/fix-cm7-ime.py` on CM7, `fix-cm6-ime.py` on CM6, both
@@ -81,8 +80,7 @@ depending on `SignerInfo.authenticatedAttributes`:
 So `signapk_lite.py` builds `MANIFEST.MF`/`CERT.SF` (SHA1, Java's 72-byte line
 wrapping) and signs `CERT.SF` with `openssl smime -sign -binary -noattr`.
 
-## Evidence
+## Signing
 
-A `jarsigner`-signed APK lost the package entirely in
-`CYANO3DS/android-log.txt`; a signature made with this script keeps the
-keyboard after boot.
+`PackageParser` on this ROM rejects `jarsigner`-signed packages; a signature
+made with this script keeps the keyboard after boot.
