@@ -1,27 +1,144 @@
 --- a/os/linux/cfg80211.c
 +++ b/os/linux/cfg80211.c
-@@ -2711,9 +2711,23 @@
- 		return -EIO;
+@@ -2686,41 +2686,71 @@
+ 	return false;
+ }
+ 
++static bool ar6k_rate_is_valid(s32 rate)
++{
++	u8 mcs;
++	bool sgi;
++
++	return is_rate_legacy(rate) || is_rate_ht20(rate, &mcs, &sgi) ||
++	       is_rate_ht40(rate, &mcs, &sgi);
++}
++
++/* Max legacy rate advertised by the connected BSS's rate IEs (kbps). */
++static s32 ar6k_bss_max_legacy_rate(bss_t *bss)
++{
++	const u8 *ies[2];
++	s32 best = 0;
++	int i, j;
++
++	ies[0] = bss->ni_cie.ie_rates;
++	ies[1] = bss->ni_cie.ie_xrates;
++	for (i = 0; i < 2; i++) {
++		u8 len;
++
++		if (!ies[i])
++			continue;
++		len = ies[i][1];
++		if (len > 32)
++			len = 32;
++		for (j = 0; j < len; j++) {
++			s32 rate = (ies[i][2 + j] & 0x7f) * 500;
++
++			if (rate > best && is_rate_legacy(rate))
++				best = rate;
++		}
++	}
++	return best;
++}
++
+ static int ar6k_get_station(struct wiphy *wiphy, struct net_device *dev,
+ 			    const u8 *mac, struct station_info *sinfo)
+ {
+ 	struct ar6_softc *ar = ar6k_priv(dev);
+-	long left;
+-	bool sgi;
++	bss_t *bss = NULL;
++	bool sgi = false;
+ 	s32 rate;
+-	int ret;
+-	u8 mcs;
++	u8 mcs = 0;
+ 
+ 	if (memcmp(mac, ar->arBssid, ETH_ALEN) != 0)
+ 		return -ENOENT;
+ 
+-	if (down_interruptible(&ar->arSem))
+-		return -EBUSY;
+-
+-	ar->statsUpdatePending = true;
+-
+-	ret = wmi_get_stats_cmd(ar->arWmi);
+-
+-	if (ret != 0) {
+-		up(&ar->arSem);
+-		return -EIO;
+-	}
+-
+-	left = wait_event_interruptible_timeout(arEvent,
+-						ar->statsUpdatePending == false,
+-						wmitimeout * HZ);
+-
+-	up(&ar->arSem);
+-
+-	if (left == 0)
+-		return -ETIMEDOUT;
+-	else if (left < 0)
+-		return left;
++	/*
++	 * N3DS_GET_STATION_CACHED: the NWM firmware never answers
++	 * WMI_GET_STATISTICS_CMDID with WMI_REPORT_STATISTICS_EVENTID (no
++	 * CMDERROR for cmd 0x10 either -- the reply simply never comes).
++	 * Waiting even 100 ms held arSem and then returned -ETIMEDOUT, so
++	 * every CM7 WifiHW DRIVER RSSI/LINKSPEED/RSSI-APPROX poll failed
++	 * and queued the supplicant and binder calls behind arSem.
++	 *
++	 * Return what the driver already caches, with no WMI command and no
++	 * wait: signal from the connected BSS node in the scan table (kept
++	 * fresh by the target's bssInfo events) with arTargetStats as the
++	 * fallback, and rate from arTargetStats, arBitRate, or the max legacy
++	 * rate in the connected BSS's rate IEs.  This makes SIOCGIWSTATS and
++	 * SIOCGIWRATE succeed immediately in the common case.
++	 */
++	if (ar->arWmi)
++		bss = wmi_find_node(ar->arWmi, ar->arBssid);
+ 
+ 	if (ar->arTargetStats.rx_bytes) {
+ 		sinfo->rx_bytes = ar->arTargetStats.rx_bytes;
+@@ -2736,10 +2766,24 @@
+ 		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
  	}
  
-+	/*
-+	 * N3DS_GET_STATION_TIMEOUT: the NWM firmware never answers
-+	 * WMI_GET_STATISTICS_CMDID with WMI_REPORT_STATISTICS_EVENTID (no
-+	 * CMDERROR for cmd 0x10 either -- the reply simply never comes), so
-+	 * waiting wmitimeout (2 s) here made every SIOCGIWSTATS/SIOCGIWRATE
-+	 * from wpa_supplicant cost the full 2 s and fail with -ETIMEDOUT,
-+	 * all of it holding arSem.  CM7's WifiHW polls RSSI + LINKSPEED +
-+	 * RSSI-APPROX back to back, so the supplicant thread and every
-+	 * binder call queued behind arSem (Settings Wi-Fi page and the
-+	 * settings widget ANR'd on it, Dec 12 boot) and WifiHW's own
-+	 * command timeout fired ret=-2 for minutes at a time.  Cap the
-+	 * wait at 100 ms: a stats reply that does arrive is millisecond
-+	 * scale, and a miss now fails fast instead of stalling the driver.
-+	 */
- 	left = wait_event_interruptible_timeout(arEvent,
- 						ar->statsUpdatePending == false,
--						wmitimeout * HZ);
-+						msecs_to_jiffies(100));
+-	sinfo->signal = ar->arTargetStats.cs_rssi;
+-	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++	if (bss && bss->ni_rssi) {
++		sinfo->signal = bss->ni_rssi;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++	} else if (ar->arTargetStats.cs_rssi) {
++		sinfo->signal = ar->arTargetStats.cs_rssi;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++	} else if (ar->arRssi) {
++		sinfo->signal = ar->arRssi;
++		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_SIGNAL);
++	}
  
- 	up(&ar->arSem);
+ 	rate = ar->arTargetStats.tx_unicast_rate;
++	if (!ar6k_rate_is_valid(rate))
++		rate = ar->arBitRate;
++	if (!ar6k_rate_is_valid(rate) && bss)
++		rate = ar6k_bss_max_legacy_rate(bss);
++	if (!ar6k_rate_is_valid(rate))
++		rate = 1000;	/* same 1 Mbps default as ioctl_giwrate */
+ 
+ 	if (is_rate_legacy(rate)) {
+ 		sinfo->txrate.legacy = rate / 100;
+@@ -2762,13 +2806,13 @@
+ 
+ 		sinfo->txrate.bw = RATE_INFO_BW_40;
+ 		sinfo->txrate.flags |= RATE_INFO_FLAGS_MCS;
+-	} else {
+-		WARN(1, "invalid rate: %d", rate);
+-		return 0;
+ 	}
+ 
+ 	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
+ 
++	if (bss)
++		wmi_node_return(ar->arWmi, bss);
++
+ 	return 0;
+ }
  

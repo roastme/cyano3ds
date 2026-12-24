@@ -41,6 +41,7 @@
 #include <errno.h>
 #include <time.h>
 #include <poll.h>
+#include <sys/stat.h>
 
 #define READ_CHUNK 8192
 #define OOPS_TAIL (256 * 1024)
@@ -102,7 +103,9 @@ int main(int argc, char **argv)
 	unsigned char buf[READ_CHUNK];
 	const char *path = argc > 1 ? argv[1] : "/mnt/sd/CYANO3DS/kmsg.log";
 	off_t dropped = 0;
-	time_t oops_until = 0, next_copy = 0;
+	time_t oops_until = 0, next_copy = 0, last_status = 0;
+	unsigned long long total_bytes = 0;
+	int append = 0;
 	int fd, out;
 
 	if (argc > 2)
@@ -113,17 +116,32 @@ int main(int argc, char **argv)
 		fprintf(stderr, "kmsgdump: cannot open /dev/kmsg: %s\n", strerror(errno));
 		return 1;
 	}
-	/* 0 = oldest record still in the ring buffer */
-	if (lseek(fd, 0, SEEK_SET) == (off_t)-1)
-		fprintf(stderr, "kmsgdump: lseek(0) failed: %s\n", strerror(errno));
+	/*
+	 * If a previous kmsgdump left a non-empty log (supervisor restart),
+	 * append and start at the *new* records instead of replaying the whole
+	 * ring into a truncated file.  A fresh boot has no file yet, so seek
+	 * to the oldest record and capture the complete boot log.
+	 */
+	{
+		struct stat st;
 
-	out = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (stat(path, &st) == 0 && st.st_size > 0)
+			append = 1;
+	}
+	if (lseek(fd, 0, append ? SEEK_END : SEEK_SET) == (off_t)-1)
+		fprintf(stderr, "kmsgdump: lseek(%s) failed: %s\n",
+			append ? "end" : "0", strerror(errno));
+
+	out = open(path, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC),
+		   0644);
 	if (out < 0) {
 		fprintf(stderr, "kmsgdump: cannot open %s: %s\n", path, strerror(errno));
 		return 1;
 	}
 
-	fprintf(stderr, "kmsgdump: streaming /dev/kmsg -> %s\n", path);
+	fprintf(stderr, "kmsgdump: streaming /dev/kmsg -> %s%s\n", path,
+		append ? " (append after restart)" : "");
+	last_status = time(NULL);
 
 	for (;;) {
 		int got = 0;
@@ -151,6 +169,8 @@ int main(int argc, char **argv)
 				}
 				off += w;
 			}
+			if (off > 0)
+				total_bytes += (unsigned long long)off;
 			got = 1;
 		}
 		if (n < 0 && errno == EPIPE)	/* ring buffer overrun indicator */
@@ -161,6 +181,22 @@ int main(int argc, char **argv)
 		if (dropped && (dropped % 50) == 1)
 			fprintf(stderr, "kmsgdump: %lld overruns so far\n",
 				(long long)dropped);
+
+		/*
+		 * Periodic liveness line into the supervisor's stderr log, so a
+		 * caller that finds kmsg.log stopped can tell "reader died" from
+		 * "reader alive but no kernel messages" (or "reader wedged").
+		 */
+		{
+			time_t now = time(NULL);
+
+			if (now - last_status >= 60) {
+				last_status = now;
+				fprintf(stderr,
+					"kmsgdump: alive t=%ld bytes=%llu dropped=%lld\n",
+					(long)now, total_bytes, (long long)dropped);
+			}
+		}
 
 		if (oops_until) {
 			time_t now = time(NULL);

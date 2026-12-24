@@ -370,11 +370,22 @@ if [ -n "$SDDEV" ]; then
 		# probe cannot even save its samples).  A single slow flusher below
 		# mirrors tmpfs -> SD, so a wedged write can only stall the flusher.
 		if [ -x /bin/kmsgdump ]; then
-			# Second argument: where an oops is mirrored the moment its
-			# header appears (the 10 s flusher is too slow for a panic).
-			kmsgdump /mnt/probe/kmsg.log "$LOGDIR/kmsg-oops.txt" 2>/dev/null &
+			# Supervisor: restart the reader if it exits, and keep its
+			# stderr (/mnt/probe/kmsgdump.log, flushed to the card) so a
+			# repeat of the 10:22:10 log stop leaves evidence of why
+			# (fd error, open failure, write error) or the reader's
+			# periodic alive lines.  kmsgdump appends on restart rather
+			# than replaying the whole ring.
+			(
+				while true; do
+					kmsgdump /mnt/probe/kmsg.log "$LOGDIR/kmsg-oops.txt"
+					st=$?
+					echo "kmsgdump exited status $st at $(date), restarting" >> /mnt/probe/kmsgdump.log
+					sleep 1
+				done
+			) >> /mnt/probe/kmsgdump.log 2>&1 &
 		else
-			cat /dev/kmsg > /mnt/probe/kmsg.log 2>/dev/null &
+			cat /dev/kmsg > /mnt/probe/kmsg.log 2>/mnt/probe/kmsgdump.log &
 		fi
 		dmesg > "$LOGDIR/dmesg-at-init.log" 2>/dev/null
 		# Minimal mode removes the recurring probes, but keep three isolated
@@ -663,7 +674,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				[ -s /data/anr/traces.txt ] && \
 					flush_one /data/anr/traces.txt "$LOGDIR/traces.txt"
 				cap_file /mnt/probe/flips.log
-				for f in flips.log dataflush.log; do
+				for f in flips.log dataflush.log kmsgdump.log; do
 					cap_file "$LOGDIR/$f"
 				done
 				sync
@@ -2945,7 +2956,7 @@ GBCXML
 			while true; do
 				{
 					echo "=== ps $(date) ==="
-					ps
+					/bin/timeout 5 ps || echo "(ps timed out or failed)"
 				} > /mnt/probe/ps.txt 2>&1
 				# The single log flusher mirrors ps.txt and
 				# android-init.log to the card atomically; do not copy
@@ -2974,7 +2985,7 @@ GBCXML
 						{
 							echo "=== system_server died (death #$deaths) at $(date) ==="
 							echo "uptime: $(cat /proc/uptime 2>/dev/null)"
-							echo "--- ps ---"; ps
+							echo "--- ps ---"; /bin/timeout 5 ps || echo "(ps timed out or failed)"
 							echo "--- zygote present? $(pidof zygote 2>/dev/null) ---"
 							echo "--- dmesg tail ---"; dmesg | tail -200
 						} > "$D/report.txt" 2>&1

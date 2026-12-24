@@ -19,6 +19,15 @@
 skip_hooks=configured
 export skip_hooks
 
+# dhcpcd sanitizes PATH to /usr/bin:/usr/sbin:/bin:/sbin (strings of its
+# binary), so every unqualified command below (echo, mkdir, mv, rm, setprop,
+# getprop) was "not found": the redirections still created zero-byte files
+# (hook.ran, wlan0.lease.env.tmp.PID), which is why the root half never saw
+# the lease file.  Android's shell/applets live in /system/bin and
+# /system/xbin; put those back before the first command.
+PATH=/system/xbin:/system/bin:/bin:/sbin
+export PATH
+
 MARK=/data/misc/dhcp/hook.ran
 
 # Two traces, both working as uid 1014:
@@ -137,7 +146,7 @@ BOUND|RENEW|REBIND|REBOOT)
 		echo "new_domain_name_servers='${dns_list}'"
 		echo "new_dhcp_server_identifier='${s_server}'"
 		echo "new_dhcp_lease_time='${s_lease}'"
-	) > "$LEASETMP" 2>/dev/null && \
+	) > "$LEASETMP" 2>/dev/null && [ -s "$LEASETMP" ] && \
 	   mv -f "$LEASETMP" /data/misc/dhcp/wlan0.lease.env 2>/dev/null; then
 		log "lease file written"
 	else

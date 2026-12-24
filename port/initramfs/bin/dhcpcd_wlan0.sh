@@ -99,7 +99,18 @@ lease_val() {
 
 i=0
 last_pub="__never__"
+last_lease_sig=""
+last_pkt_sig=""
+last_if_sig=""
+lf_ip=""; lf_mask=""; lf_gw=""; lf_dns1=""; lf_dns2=""; lf_lease=""; lf_server=""
+pkt_ip=""; pkt_mask=""; pkt_gw=""; pkt_dns1=""; pkt_dns2=""; pkt_lease=""; pkt_server=""
 ip=""
+mask=""
+gw=""
+dns1=""
+dns2=""
+lease=""
+server=""
 while true; do
 	ip=""
 	mask=""
@@ -112,75 +123,106 @@ while true; do
 	# The hook writes this file tmp+rename, but parse-and-validate anyway:
 	# a torn or incomplete file must not be sourced as root, and its
 	# fields must be complete (real ip + mask) before they count as a lease.
+	# Parse/log only when the file's size or mtime changes: the hook writes
+	# it on renewal, not on every loop pass.
 	if [ -s "$LEASE" ]; then
-		lip=$(lease_val new_ip_address "$LEASE")
-		lmask=$(lease_val new_subnet_mask "$LEASE")
-		if valid_ipv4 "$lip" && valid_ipv4 "$lmask"; then
-			ip="$lip"
-			mask="$lmask"
-			lgw=$(lease_val new_routers "$LEASE")
-			lgw="${lgw%% *}"
-			valid_ipv4 "$lgw" && gw="$lgw"
-			ldns=$(lease_val new_domain_name_servers "$LEASE")
-			ld1="${ldns%% *}"
-			valid_ipv4 "$ld1" && dns1="$ld1"
-			case "$ldns" in
-			*" "*)
-				lrest="${ldns#* }"
-				ld2="${lrest%% *}"
-				valid_ipv4 "$ld2" && dns2="$ld2"
-				;;
-			esac
-			lserver=$(lease_val new_dhcp_server_identifier "$LEASE")
-			valid_ipv4 "$lserver" && server="$lserver"
-			lleasetime=$(lease_val new_dhcp_lease_time "$LEASE")
-			case "$lleasetime" in
-			''|*[!0-9]*) ;;
-			*) lease="$lleasetime" ;;
-			esac
-			L "lease file: ip=$ip mask=$mask gw=$gw dns=$dns1 $dns2 lease=$lease server=$server"
-		else
-			L "lease file incomplete/invalid (ip=$lip mask=$lmask), ignoring"
+		lsig=$($BB stat -c '%s:%Y' "$LEASE" 2>/dev/null)
+		if [ -z "$lsig" ] || [ "$lsig" != "$last_lease_sig" ]; then
+			last_lease_sig="$lsig"
+			lf_ip=""; lf_mask=""; lf_gw=""; lf_dns1=""
+			lf_dns2=""; lf_lease=""; lf_server=""
+			lip=$(lease_val new_ip_address "$LEASE")
+			lmask=$(lease_val new_subnet_mask "$LEASE")
+			if valid_ipv4 "$lip" && valid_ipv4 "$lmask"; then
+				lf_ip="$lip"; lf_mask="$lmask"
+				lgw=$(lease_val new_routers "$LEASE")
+				lgw="${lgw%% *}"
+				valid_ipv4 "$lgw" && lf_gw="$lgw"
+				ldns=$(lease_val new_domain_name_servers "$LEASE")
+				ld1="${ldns%% *}"
+				valid_ipv4 "$ld1" && lf_dns1="$ld1"
+				case "$ldns" in
+				*" "*)
+					lrest="${ldns#* }"
+					ld2="${lrest%% *}"
+					valid_ipv4 "$ld2" && lf_dns2="$ld2"
+					;;
+				esac
+				lserver=$(lease_val new_dhcp_server_identifier "$LEASE")
+				valid_ipv4 "$lserver" && lf_server="$lserver"
+				lleasetime=$(lease_val new_dhcp_lease_time "$LEASE")
+				case "$lleasetime" in
+				''|*[!0-9]*) ;;
+				*) lf_lease="$lleasetime" ;;
+				esac
+				L "lease file: ip=$lf_ip mask=$lf_mask gw=$lf_gw dns=$lf_dns1 $lf_dns2 lease=$lf_lease server=$lf_server"
+			else
+				L "lease file incomplete/invalid (ip=$lip mask=$lmask), ignoring"
+			fi
 		fi
+		ip="$lf_ip"; mask="$lf_mask"; gw="$lf_gw"; dns1="$lf_dns1"
+		dns2="$lf_dns2"; lease="$lf_lease"; server="$lf_server"
+	else
+		last_lease_sig=""
+		lf_ip=""; lf_mask=""; lf_gw=""; lf_dns1=""
+		lf_dns2=""; lf_lease=""; lf_server=""
 	fi
 
 	# The dhcpcd hook may not run; dhcpcd always writes the DHCPACK itself.
 	# Read it: yiaddr at offset 16, magic cookie 99.130.83.99 at 236, then
 	# the options (1 mask, 3 routers, 6 DNS, 51 lease time, 54 server id).
+	# Parse only when the packet file changes, and keep the validated fields
+	# cached; the old code re-ran od+awk and logged the whole lease every
+	# second.
 	if [ -z "$ip" ] && [ -s "$LEASEPKT" ]; then
-		# (through a file, not eval "$(...)": no nested quoting for the
-		# ROM's old ash)
-		$BB od -An -v -tu1 "$LEASEPKT" 2>/dev/null | $BB awk '
-			function q(o) { return b[o] "." b[o+1] "." b[o+2] "." b[o+3] }
-			{ for (k = 1; k <= NF; k++) b[n++] = $k }
-			END {
-				if (n < 241 || b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99)
-					exit
-				printf "ip=%s\n", q(16)
-				i = 240
-				while (i + 1 < n && b[i] != 255) {
-					if (b[i] == 0) { i++; continue }
-					t = b[i]; l = b[i+1]; v = i + 2
-					if (t == 1 && l >= 4) printf "mask=%s\n", q(v)
-					else if (t == 3 && l >= 4) printf "gw=%s\n", q(v)
-					else if (t == 6 && l >= 4) {
-						printf "dns1=%s\n", q(v)
-						if (l >= 8) printf "dns2=%s\n", q(v + 4)
+		psig=$($BB stat -c '%s:%Y' "$LEASEPKT" 2>/dev/null)
+		if [ -z "$psig" ] || [ "$psig" != "$last_pkt_sig" ]; then
+			last_pkt_sig="$psig"
+			pkt_ip=""; pkt_mask=""; pkt_gw=""; pkt_dns1=""
+			pkt_dns2=""; pkt_lease=""; pkt_server=""
+			# (through a file, not eval "$(...)": no nested quoting for the
+			# ROM's old ash)
+			$BB od -An -v -tu1 "$LEASEPKT" 2>/dev/null | $BB awk '
+				function q(o) { return b[o] "." b[o+1] "." b[o+2] "." b[o+3] }
+				{ for (k = 1; k <= NF; k++) b[n++] = $k }
+				END {
+					if (n < 241 || b[236] != 99 || b[237] != 130 || b[238] != 83 || b[239] != 99)
+						exit
+					printf "ip=%s\n", q(16)
+					i = 240
+					while (i + 1 < n && b[i] != 255) {
+						if (b[i] == 0) { i++; continue }
+						t = b[i]; l = b[i+1]; v = i + 2
+						if (t == 1 && l >= 4) printf "mask=%s\n", q(v)
+						else if (t == 3 && l >= 4) printf "gw=%s\n", q(v)
+						else if (t == 6 && l >= 4) {
+							printf "dns1=%s\n", q(v)
+							if (l >= 8) printf "dns2=%s\n", q(v + 4)
+						}
+						else if (t == 51 && l == 4) printf "lease=%d\n", ((b[v] * 256 + b[v+1]) * 256 + b[v+2]) * 256 + b[v+3]
+						else if (t == 54 && l >= 4) printf "server=%s\n", q(v)
+						i = v + l
 					}
-					else if (t == 51 && l == 4) printf "lease=%d\n", ((b[v] * 256 + b[v+1]) * 256 + b[v+2]) * 256 + b[v+3]
-					else if (t == 54 && l >= 4) printf "server=%s\n", q(v)
-					i = v + l
-				}
-			}' > "$ACKENV" 2>/dev/null
-		[ -s "$ACKENV" ] && . "$ACKENV"
-		# The packet awk only emits numeric dotted quads, but validate
-		# before trusting it anyway, and require a mask: without one the
-		# packet is not a complete lease.
-		if ! valid_ipv4 "$ip" || ! valid_ipv4 "$mask"; then
+				}' > "$ACKENV" 2>/dev/null
 			ip=""; mask=""; gw=""; dns1=""; dns2=""; lease=""; server=""
-		else
-			L "lease packet: ip=$ip mask=$mask gw=$gw dns=$dns1 $dns2 lease=$lease server=$server"
+			[ -s "$ACKENV" ] && . "$ACKENV"
+			# The packet awk only emits numeric dotted quads, but validate
+			# before trusting it anyway, and require a mask: without one the
+			# packet is not a complete lease.
+			if ! valid_ipv4 "$ip" || ! valid_ipv4 "$mask"; then
+				ip=""; mask=""; gw=""; dns1=""; dns2=""; lease=""; server=""
+			else
+				pkt_ip="$ip"; pkt_mask="$mask"; pkt_gw="$gw"; pkt_dns1="$dns1"
+				pkt_dns2="$dns2"; pkt_lease="$lease"; pkt_server="$server"
+				L "lease packet: ip=$ip mask=$mask gw=$gw dns=$dns1 $dns2 lease=$lease server=$server"
+			fi
 		fi
+		if [ -n "$pkt_ip" ]; then
+			ip="$pkt_ip"; mask="$pkt_mask"; gw="$pkt_gw"; dns1="$pkt_dns1"
+			dns2="$pkt_dns2"; lease="$pkt_lease"; server="$pkt_server"
+		fi
+	else
+		last_pkt_sig=""
 	fi
 
 	# Fallback: ask the kernel what address dhcpcd put on the interface.  Only
@@ -206,7 +248,11 @@ while true; do
 			mh=$($BB awk -v i="$IFACE" '$1==i && $2!="00000000" && $3=="00000000" {print $8; exit}' /proc/net/route 2>/dev/null)
 			[ -n "$gwh" ] && gw=$(hexip "$gwh")
 			[ -n "$mh" ] && mask=$(hexip "$mh")
-			L "interface fallback: ip=$ip mask=$mask gw=$gw (fields not read are left unset)"
+			ifsign="$ip|$mask|$gw"
+			if [ "$ifsign" != "$last_if_sig" ]; then
+				last_if_sig="$ifsign"
+				L "interface fallback: ip=$ip mask=$mask gw=$gw (fields not read are left unset)"
+			fi
 		fi
 	fi
 

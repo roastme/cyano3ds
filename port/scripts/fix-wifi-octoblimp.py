@@ -46,9 +46,10 @@ DRIVER_PATCH = PORT_KERNEL / "patches/ath6k_legacy-cyano3ds.patch"
 # Applied after DRIVER_PATCH: keeps the association when CM7 scans (see the
 # patch header).  Separate file so the big Octoblimp delta stays untouched.
 SCAN_PATCH = PORT_KERNEL / "patches/ath6k_legacy-scan-while-connected.patch"
-# Applied after SCAN_PATCH: caps ar6k_get_station's stats wait (the NWM
-# firmware never answers WMI_GET_STATISTICS, so every RSSI/LINKSPEED poll
-# stalled 2 s holding arSem -- see the patch header).
+# Applied after SCAN_PATCH: replaces ar6k_get_station's WMI stats wait with
+# cached connected-BSS / target stats (the NWM firmware never answers
+# WMI_GET_STATISTICS, so every RSSI/LINKSPEED poll stalled holding arSem --
+# see the patch header).
 GET_STATION_PATCH = PORT_KERNEL / "patches/ath6k_legacy-get-station-timeout.patch"
 
 OCTO_URL = "https://github.com/Octoblimp/Android-Eclair-3DS.git"
