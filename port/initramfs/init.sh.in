@@ -407,11 +407,23 @@ else
 	say "no mountable SD card found - logging to the screens only"
 fi
 
-# The power button belongs to Android now.  The kernel's mcu_buttons input
-# device reports KEY_POWER (WAKE in qwerty.kl), so PhoneWindowManager handles a
-# short press as sleep/wake to the stock lock screen and a long press as the
-# power menu.  Nothing in the initramfs grabs the device any more; the MCU
-# hardware long-hold stays as the emergency force-off.
+# Early power-mode check (card override only; /data is not mounted yet).
+# Start /bin/powerkey early unless CYANO3DS/power-mode explicitly selects
+# android, so short-press clean power-off works during boot and even if
+# system_server ANRs.  After /data is mounted, if Settings.System selects
+# android mode, POWERKEY_PID is stopped before Android's EventHub starts.
+POWERKEY_PID=""
+EARLY_POWER_MODE=""
+if [ -f "$LOGDIR/power-mode" ]; then
+	EARLY_POWER_MODE=$(head -c 32 "$LOGDIR/power-mode" 2>/dev/null | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+fi
+if [ "$EARLY_POWER_MODE" != "android" ] && [ -x /bin/powerkey ]; then
+	/bin/powerkey >/mnt/probe/powerkey.log 2>&1 &
+	POWERKEY_PID=$!
+	say "powerkey: started early (pid $POWERKEY_PID, EVIOCGRAB on KEY_POWER -> /bin/shutdown)"
+elif [ "$EARLY_POWER_MODE" = "android" ]; then
+	say "powerkey: skipped (CYANO3DS/power-mode=android)"
+fi
 
 # The hardware inventory below is diagnostic only: on a normal boot it
 # costs seconds of sysfs/dmesg scraping (and a wedged bus driver could
@@ -1070,10 +1082,56 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		UI_CALIBRATE=$(settings_get cyano3ds_calibrate)
 		UI_INPUTTEST=$(settings_get cyano3ds_inputtest)
 		UI_SUSPEND_MODE=$(settings_get cyano3ds_suspend_mode)
+		UI_POWER_MODE=$(settings_get cyano3ds_power_mode)
 		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
 			say "Settings.System cyano3ds_* keys read from settings.db"
 		else
 			say "Settings.System cyano3ds_* keys unavailable (no settings.db or sqlite3 yet; card flags only)"
+		fi
+
+		# Resolve power mode: legacy (default) vs android (phone-like).
+		# Precedence: CYANO3DS/power-mode > Settings.System cyano3ds_power_mode > legacy.
+		POWER_MODE="legacy"
+		POWER_MODE_SRC="built-in default (legacy)"
+		if [ -f "$LOGDIR/power-mode" ]; then
+			pmv=$(head -c 32 "$LOGDIR/power-mode" 2>/dev/null | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+			case "$pmv" in
+				android)
+					POWER_MODE="android"
+					POWER_MODE_SRC="CYANO3DS/power-mode" ;;
+				legacy)
+					POWER_MODE="legacy"
+					POWER_MODE_SRC="CYANO3DS/power-mode" ;;
+				*)
+					say "power-mode: '$pmv' rejected (want legacy or android); using legacy" ;;
+			esac
+		elif [ -n "$UI_POWER_MODE" ]; then
+			pmv=$(echo "$UI_POWER_MODE" | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+			case "$pmv" in
+				android)
+					POWER_MODE="android"
+					POWER_MODE_SRC="Settings.System cyano3ds_power_mode" ;;
+				legacy)
+					POWER_MODE="legacy"
+					POWER_MODE_SRC="Settings.System cyano3ds_power_mode" ;;
+				*)
+					say "cyano3ds_power_mode: '$pmv' rejected (want legacy or android); using legacy" ;;
+			esac
+		fi
+		say "power mode: $POWER_MODE ($POWER_MODE_SRC)"
+		if [ "$POWER_MODE" = "android" ]; then
+			if [ -n "$POWERKEY_PID" ]; then
+				kill "$POWERKEY_PID" 2>/dev/null
+				wait "$POWERKEY_PID" 2>/dev/null || true
+				say "powerkey: stopped (pid $POWERKEY_PID) for android power mode"
+				POWERKEY_PID=""
+			fi
+		else
+			if [ -z "$POWERKEY_PID" ] && [ -x /bin/powerkey ]; then
+				/bin/powerkey >/mnt/probe/powerkey.log 2>&1 &
+				POWERKEY_PID=$!
+				say "powerkey: started (pid $POWERKEY_PID) for legacy power mode"
+			fi
 		fi
 
 		# Live Android log on the top-screen console, like Android3DS/Octoblimp's
@@ -1184,6 +1242,10 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 			else
 				say "screen-timeout: '$v' rejected (want -1 or 1..2147483647)"
 			fi
+		fi
+		if [ -z "$SCREEN_TIMEOUT" ] && [ "$POWER_MODE" = "legacy" ]; then
+			SCREEN_TIMEOUT="-1"
+			SCREEN_TIMEOUT_SRC="legacy power mode (forced never)"
 		fi
 		if [ -z "$SCREEN_TIMEOUT" ] && valid_screen_timeout "$UI_SCREEN_TIMEOUT"; then
 			SCREEN_TIMEOUT=$UI_SCREEN_TIMEOUT
@@ -1548,34 +1610,56 @@ echo "pre-shutdown: power off" > /dev/kmsg 2>/dev/null
 poweroff -f
 PSD
 		chmod 755 /bin/pre-shutdown
-		# Lid sleep is OFF by default (opt-in via the Cyano3DS settings screen
-		# or CYANO3DS/lid-sleep): ctr_lid.c lid_enabled=0 at boot, so a lid shut
-		# during boot cannot stop Android coming up.  A CYANO3DS/lid-sleep file
-		# enables it unless its trimmed content is 0/off/false; otherwise
-		# Settings.System cyano3ds_lid_sleep=1 opts in.
-		LID_SLEEP=0
-		LID_SLEEP_SRC="disabled by default (opt-in via Cyano3DS settings or CYANO3DS/lid-sleep)"
-		if [ -e "$LOGDIR/lid-sleep" ]; then
-			lv=$(head -c 32 "$LOGDIR/lid-sleep" 2>/dev/null | tr -d ' \t\r\n')
-			case "$lv" in
-				''|0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee])
-					LID_SLEEP_SRC="disabled by CYANO3DS/lid-sleep=$lv" ;;
-				*)
-					LID_SLEEP=1
-					LID_SLEEP_SRC="enabled by CYANO3DS/lid-sleep" ;;
-			esac
-		elif is_true "$UI_LID_SLEEP"; then
+		# Lid sleep policy depends on POWER_MODE:
+		#   legacy (default): kernel-direct ctr_lid.c sleep_on_close=1 (armed ON
+		#                     by default 15 s after bootCompleted unless disabled
+		#                     via CYANO3DS/lid-sleep=0 or cyano3ds_lid_sleep=0).
+		#                     lid_enabled stays 0 (no SW_LID, no lock screen).
+		#   android (opt-in): Android SW_LID via lid_enabled=1 (armed OFF by
+		#                     default; opt-in via CYANO3DS/lid-sleep=1 or
+		#                     cyano3ds_lid_sleep=1).  sleep_on_close stays 0.
+		if [ "$POWER_MODE" = "legacy" ]; then
 			LID_SLEEP=1
-			LID_SLEEP_SRC="enabled by Settings.System cyano3ds_lid_sleep=$UI_LID_SLEEP"
+			LID_SYSFS="sleep_on_close"
+			LID_SLEEP_SRC="enabled by default (legacy mode: kernel-direct sleep_on_close)"
+			if [ -e "$LOGDIR/lid-sleep" ]; then
+				lv=$(head -c 32 "$LOGDIR/lid-sleep" 2>/dev/null | tr -d ' \t\r\n')
+				case "$lv" in
+					''|0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee])
+						LID_SLEEP=0
+						LID_SLEEP_SRC="disabled by CYANO3DS/lid-sleep=$lv" ;;
+					*)
+						LID_SLEEP=1
+						LID_SLEEP_SRC="enabled by CYANO3DS/lid-sleep" ;;
+				esac
+			elif is_false "$UI_LID_SLEEP"; then
+				LID_SLEEP=0
+				LID_SLEEP_SRC="disabled by Settings.System cyano3ds_lid_sleep=$UI_LID_SLEEP"
+			fi
+		else
+			LID_SLEEP=0
+			LID_SYSFS="lid_enabled"
+			LID_SLEEP_SRC="disabled by default (android mode: opt-in via Cyano3DS settings or CYANO3DS/lid-sleep)"
+			if [ -e "$LOGDIR/lid-sleep" ]; then
+				lv=$(head -c 32 "$LOGDIR/lid-sleep" 2>/dev/null | tr -d ' \t\r\n')
+				case "$lv" in
+					''|0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee])
+						LID_SLEEP_SRC="disabled by CYANO3DS/lid-sleep=$lv" ;;
+					*)
+						LID_SLEEP=1
+						LID_SLEEP_SRC="enabled by CYANO3DS/lid-sleep" ;;
+				esac
+			elif is_true "$UI_LID_SLEEP"; then
+				LID_SLEEP=1
+				LID_SLEEP_SRC="enabled by Settings.System cyano3ds_lid_sleep=$UI_LID_SLEEP"
+			fi
 		fi
 		say "lid sleep: $LID_SLEEP_SRC"
 		if [ "$LID_SLEEP" = 1 ]; then
-			# Arm it 15 s after Android reports boot completed; the driver
-			# then emits the current lid state as SW_LID, so a shut lid goes
-			# through Android's normal screen-off flow.  (getprop cannot read
-			# Android's properties from this init, so the signal is
-			# PowerManagerService's log line.)  After 30 minutes without it,
-			# arm anyway.
+			# Arm it 15 s after Android reports boot completed.
+			# (getprop cannot read Android's properties from this init, so the
+			# signal is PowerManagerService's log line.)  After 30 minutes
+			# without it, arm anyway.
 			(
 				i=0
 				while [ $i -lt 1800 ]; do
@@ -1584,25 +1668,22 @@ PSD
 					sleep 2
 				done
 				sleep 15
-				for f in /sys/bus/platform/devices/*mcu-lid*/lid_enabled; do
+				for f in /sys/bus/platform/devices/*mcu-lid*/"$LID_SYSFS"; do
 					[ -e "$f" ] || continue
 					echo 1 > "$f" 2>/dev/null
-					echo "lid sensor armed (boot completed $i s after the wait began, +15 s; lid $(cat "${f%/*}/closed" 2>/dev/null))" > /dev/kmsg 2>/dev/null
+					echo "lid sensor armed ($LID_SYSFS=1; boot completed $i s after the wait began, +15 s; lid $(cat "${f%/*}/closed" 2>/dev/null))" > /dev/kmsg 2>/dev/null
 				done
 			) &
-			say "lid sleep: lid_enabled armed 15 s after Android boot completes"
+			say "lid sleep: $LID_SYSFS armed 15 s after Android boot completes"
 		fi
-		# /bin/shutdown: legacy clean power-off for any caller that still uses
-		# it (the short-press daemon is gone).  Android's power menu uses
-		# /bin/pre-shutdown instead: Android has already broadcast
-		# ACTION_SHUTDOWN and stopped its processes there, so that path does
-		# not repeat the broadcast/kill loop below.  This helper still does
-		# the orderly version for leftovers: broadcast ACTION_SHUTDOWN, stop
-		# the Android processes, flush /data, sync, then power off.  The MCU
-		# hardware long-hold remains the emergency force-off.
+		# /bin/shutdown: clean power-off for /bin/powerkey (legacy mode) or
+		# any caller that needs a full shutdown from outside Android.
+		# Broadcasts ACTION_SHUTDOWN, stops Android processes, copies tmpfs
+		# logs to the card (tmp+rename), flushes /data, syncs, then powers off.
+		# Android's power menu uses /bin/pre-shutdown instead (Android already
+		# broadcast ACTION_SHUTDOWN and stopped its processes there).
 		cat > /bin/shutdown <<'SD'
 #!/bin/sh
-# legacy clean shutdown helper (the power button is Android's now)
 echo "shutdown: requested" > /dev/kmsg 2>/dev/null
 # 1. let Android save state (best effort; the system may already be down)
 if [ -x /system/bin/am ]; then
@@ -1622,11 +1703,17 @@ for sig in TERM KILL; do
 	done
 	[ "$sig" = TERM ] && sleep 2
 done
-# 3. persist /data and flush the card
+# 3. copy tmpfs logs to the card (tmp+rename), matching /bin/pre-shutdown
+for f in kmsg.log android-log.txt; do
+	[ -f /mnt/probe/$f ] || continue
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+done
+# 4. persist /data and flush the card
 [ -x /bin/dataflush ] && /bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
 sync
 sleep 1
-# 4. power off (kernel pm_power_off -> MCU)
+# 5. power off (kernel pm_power_off -> MCU)
 echo "shutdown: power off" > /dev/kmsg 2>/dev/null
 poweroff -f
 SD

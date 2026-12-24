@@ -241,11 +241,10 @@ echo "list=$(valid_list 10.0.0.1 bogus 8.8.8.8 999.1.1.1)"
                  "list=10.0.0.1 8.8.8.8"]:
         check(want in out, f"DHCP hook validator: missing {want!r} in:\n{out}{r.stderr}")
 
-# --- no keep-awake helper, no short-press daemon, no stay-on wake lock --------
+# --- no keep-awake helper, no stay-on wake lock -----------------------------
 for gone, what in [
     ("PortHelper", "PortHelper kept in the init"),
     ("porthelper.jar", "porthelper.jar still installed/started"),
-    ("powerkey", "the short-press shutdown daemon is still referenced"),
     ("svc power stayon true", "stayon true still holds a wake lock while charging"),
     ("SCREEN_TIMEOUT=-1", "the screen timeout is still forced to -1"),
     ("disableKeyguard", "the init still disables the stock keyguard"),
@@ -264,11 +263,16 @@ check("VALUES ('screen_off_timeout', '-1')" in init and
       "no one-time -1 default migration (or a stale 60000 migration remains)")
 
 # --- lid sensor arming + generic pre-suspend hook sysfs wiring ----------------
-check("*/lid_enabled" in init and "*/presuspend_hook" in init,
-      "init does not wire lid_enabled / presuspend_hook")
-check("sleep_on_close" not in init and "sleep_hook" not in init and
-      "/bin/lid-sleep-hook" not in init,
-      "init still uses the old lid sleep_on_close/sleep_hook names")
+check("LID_SYSFS=\"sleep_on_close\"" in init and
+      "LID_SYSFS=\"lid_enabled\"" in init and
+      "*/\"$LID_SYSFS\"" in init and
+      "*/presuspend_hook" in init,
+      "init does not wire switchable sleep_on_close / lid_enabled and presuspend_hook")
+check("sleep_hook" not in init and "/bin/lid-sleep-hook" not in init,
+      "init still uses the old lid sleep_hook name")
+check("/bin/powerkey" in init and "POWERKEY_PID" in init and
+      "POWER_MODE" in init,
+      "init does not manage /bin/powerkey based on POWER_MODE")
 check("/bin/presuspend" in init and "/bin/pre-shutdown" in init,
       "the generic pre-suspend or final shutdown helper is not installed")
 

@@ -397,6 +397,7 @@ default. Choose a timeout or lid sleep in the stock **Settings → Cyano3DS**
 screen (or stock Display timeout); `Settings.System cyano3ds_*` values are
 applied on the next restart, with a one-time migration marker
 (`/data/.cyano3ds_screen_awake`) preserving an explicit user timeout. `CYANO3DS/screen-timeout`
+`CYANO3DS/power-mode` (`legacy` default or `android`), `CYANO3DS/screen-timeout`
 (milliseconds, or `-1` for never) and `CYANO3DS/lid-sleep` are card-level
 overrides that win over the settings screen, written into `settings.db` before
 Android starts, or after `bootCompleted` on a fresh first boot. A timeout,

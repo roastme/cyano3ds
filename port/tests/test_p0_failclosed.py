@@ -74,9 +74,11 @@ check('for f in kmsg.log android-log.txt' in hook and
       "/bin/presuspend does not flush the logs to the card with tmp+rename")
 check("/bin/presuspend" in init and "presuspend_hook" in init,
       "the generic pre-suspend hook is not wired into the lid driver's presuspend_hook")
-check("lid-sleep-hook" not in init and "sleep_on_close" not in init and
-      "sleep_hook" not in init,
-      "the old lid sleep hook/sysfs names are still referenced in /init")
+check("lid-sleep-hook" not in init and "sleep_hook" not in init,
+      "the old lid sleep hook name is still referenced in /init")
+check("sleep_on_close" in init and "lid_enabled" in init and
+      "POWER_MODE" in init,
+      "init does not wire switchable legacy sleep_on_close / android lid_enabled")
 
 # Final shutdown from Android's power menu: flush + sync + poweroff, with no
 # duplicate ACTION_SHUTDOWN broadcast / process-kill loop (Android does those).

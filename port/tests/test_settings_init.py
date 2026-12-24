@@ -35,13 +35,13 @@ check('"SELECT value FROM system WHERE name=\'$1\' LIMIT 1;"' in init[settings_g
       "settings_get does not query Settings.System by key name")
 keys = ["brightness", "brightness_top", "screen_timeout", "animation_scale",
         "jit", "console_log", "diag", "selftest", "lid_sleep", "calibrate",
-        "inputtest", "suspend_mode"]
+        "inputtest", "suspend_mode", "power_mode"]
 for key in keys:
     check(f"settings_get cyano3ds_{key}" in init[settings_get_at:clvl_at],
           f"Settings.System key cyano3ds_{key} is not read at boot")
 for var in ["UI_SCREEN_TIMEOUT", "UI_ANIM_SCALE", "UI_JIT", "UI_BRIGHTNESS",
             "UI_BRIGHTNESS_TOP", "UI_CONSOLE_LOG", "UI_DIAG", "UI_SELFTEST",
-            "UI_LID_SLEEP", "UI_CALIBRATE", "UI_INPUTTEST"]:
+            "UI_LID_SLEEP", "UI_CALIBRATE", "UI_INPUTTEST", "UI_POWER_MODE"]:
     check(f"{var}=$(settings_get" in init[settings_get_at:clvl_at],
           f"{var} is not populated from Settings.System")
 check("Settings.System cyano3ds_* keys read" in init[settings_get_at:clvl_at] and
@@ -71,11 +71,14 @@ check('if [ -z "$DIAG" ] && [ ! -e "$LOGDIR/diag" ] && is_true "$UI_DIAG"' in in
 check("early hardware inventory stays card-only" in init,
       "the card-only early hardware inventory is not documented")
 
-lid_at = init.index("LID_SLEEP=0")
-check('if [ -e "$LOGDIR/lid-sleep" ]' in init[lid_at:] and
-      'elif is_true "$UI_LID_SLEEP"' in init[lid_at:] and
-      'if [ "$LID_SLEEP" = 1 ]; then' in init[lid_at:],
-      "lid sleep is not off by default / opt-in / gated on LID_SLEEP=1")
+lid_at = init.index('if [ "$POWER_MODE" = "legacy" ]; then')
+lid_end = init.index('say "lid sleep: $LID_SLEEP_SRC"', lid_at)
+check('LID_SYSFS="sleep_on_close"' in init[lid_at:lid_end] and
+      'LID_SYSFS="lid_enabled"' in init[lid_at:lid_end] and
+      'elif is_false "$UI_LID_SLEEP"' in init[lid_at:lid_end] and
+      'elif is_true "$UI_LID_SLEEP"' in init[lid_at:lid_end] and
+      'if [ "$LID_SLEEP" = 1 ]; then' in init[lid_end:],
+      "lid sleep does not handle legacy default-ON / android opt-in")
 check("lid sleep: $LID_SLEEP_SRC" in init[lid_at:],
       "lid sleep source/disabled reason is not logged")
 
@@ -140,7 +143,7 @@ def extract(text, start, end):
 helpers = extract(init, "valid_screen_timeout() {", "\nmount -t proc")
 settings_get_fn = extract(init, "settings_get() {", "\n\t\tUI_SCREEN_TIMEOUT=")
 clvl_block = extract(init, '\t\tCLVL=""', "\n\t\t# Start capturing Android's own logs")
-lid_block = extract(init, "\t\tLID_SLEEP=0", '\n\t\tsay "lid sleep: $LID_SLEEP_SRC"')
+lid_block = extract(init, '\t\tif [ "$POWER_MODE" = "legacy" ]; then', '\n\t\tsay "lid sleep: $LID_SLEEP_SRC"')
 timeout_block = extract(init, "\t\tTIMEOUT_MARK=/data/.cyano3ds_screen_awake", "\n\t\t# Auto-rotate screen.").replace(
     "\t\tTIMEOUT_MARK=/data/.cyano3ds_screen_awake\n", "", 1)
 anim_block = extract(init, "\t\tANIM_SCALE=0", "\n\t\t# Automatic brightness")
@@ -162,7 +165,7 @@ CREATE TABLE system (name TEXT UNIQUE ON CONFLICT REPLACE, value TEXT);
 runner = ["busybox", "sh"] if have("busybox") else ["sh"]
 
 
-def scenario(td, db_rows, card_files, fail_sqlite=False):
+def scenario(td, db_rows, card_files, fail_sqlite=False, power_mode="android"):
     td = pathlib.Path(td)
     card = td / "card"
     card.mkdir(parents=True, exist_ok=True)
@@ -183,6 +186,7 @@ def scenario(td, db_rows, card_files, fail_sqlite=False):
 LOGDIR="{card}"
 SETTINGS_DB="{sdb}"
 TIMEOUT_MARK="{mark}"
+POWER_MODE="{power_mode}"
 SQ="{shim_path}"
 set_bl() {{ echo "BL $1=$2"; }}
 say() {{ echo "$*"; }}

@@ -159,16 +159,35 @@ STOCK_CM6_KEYGUARD = (
 # they must survive the legacy gate so "android" mode still works.
 STOCK_CM7_POWER = "                    interceptPowerKeyDown(!isScreenOn || hungUp);\n"
 STOCK_CM6_POWER = "                        mShouldTurnOffOnKeyUp = true;\n"
+STOCK_SYSTEM_READY = (
+    "    public void systemReady() {\n"
+    "        // tell the keyguard\n"
+    "        mKeyguardMediator.onSystemReady();\n"
+)
+STOCK_ENABLE_KEYGUARD = (
+    "    public void enableKeyguard(boolean enabled) {\n"
+    "        mKeyguardMediator.setKeyguardEnabled(enabled);\n"
+    "    }\n"
+)
+STOCK_SCREEN_OFF = (
+    "    public void screenTurnedOff(int why) {\n"
+    "        EventLog.writeEvent(70000, 0);\n"
+    "        mKeyguardMediator.onScreenTurnedOff(why);\n"
+)
 
 STOCK_PWM = {
     "cm7": (STOCK_CM7_LID + "\n" + STOCK_CM7_READLID + "\n"
             + STOCK_ADJUST + "\n" + STOCK_UPDATE + "\n"
             + STOCK_CM7_INTERCEPT_START + STOCK_CM7_KEYGUARD + "\n"
-            + STOCK_CM7_POWER),
+            + STOCK_CM7_POWER + "\n"
+            + STOCK_SYSTEM_READY + "\n" + STOCK_ENABLE_KEYGUARD + "\n"
+            + STOCK_SCREEN_OFF),
     "cm6": (STOCK_CM6_LID + "\n" + STOCK_CM6_READLID + "\n"
             + STOCK_ADJUST + "\n" + STOCK_UPDATE + "\n"
             + STOCK_CM6_INTERCEPT_START + STOCK_CM6_KEYGUARD + "\n"
-            + STOCK_CM6_POWER),
+            + STOCK_CM6_POWER + "\n"
+            + STOCK_SYSTEM_READY + "\n" + STOCK_ENABLE_KEYGUARD + "\n"
+            + STOCK_SCREEN_OFF),
 }
 
 
@@ -201,7 +220,8 @@ for flavor in ("cm6", "cm7"):
               "%s: fix-cm-sleep.py failed on stock tree: %s %s"
               % (flavor, r1.stdout, r1.stderr))
         pwm1, st1 = pwm.read_bytes(), st.read_bytes()
-        for marker in (fix.LID_SLEEP, fix.LID_CONFIG, fix.POWER_KEY):
+        for marker in (fix.LID_SLEEP, fix.LID_CONFIG, fix.POWER_KEY,
+                       fix.KEYGUARD):
             check(marker in pwm.read_text(),
                   "%s: PhoneWindowManager lacks marker %s" % (flavor, marker))
         check(fix.SHUTDOWN in st.read_text(),
@@ -212,15 +232,24 @@ for flavor in ("cm6", "cm7"):
         check("mKeyguardMediator.doLidChangeTq(" not in pwm_text,
               "%s: lid handler still calls doLidChangeTq" % flavor)
 
-        # Legacy power button: read cyano3ds_power_key on every key event,
-        # default to shutdown when null or not "android", and launch
-        # /bin/pre-shutdown once on a background thread.
+        # Power mode + power key: read cyano3ds_power_mode (default legacy)
+        # and cyano3ds_power_key (android mode sub-option, default android).
+        check('Settings.System.getString(\n'
+              '                mContext.getContentResolver(), "cyano3ds_power_mode")'
+              in pwm_text,
+              "%s: PhoneWindowManager does not read cyano3ds_power_mode" % flavor)
         check('Settings.System.getString(\n'
               '                mContext.getContentResolver(), "cyano3ds_power_key")'
               in pwm_text,
               "%s: PhoneWindowManager does not read cyano3ds_power_key" % flavor)
-        check('return !"android".equals(mode);' in pwm_text,
-              "%s: legacy power key is not the default" % flavor)
+        check('return !"android".equals(mode);' in pwm_text
+              and 'return "shutdown".equals(mode);' in pwm_text,
+              "%s: power mode/key defaults are wrong" % flavor)
+        check('mKeyguardMediator.setKeyguardEnabled(false);' in pwm_text
+              and 'mKeyguardMediator.setKeyguardEnabled(enabled && !cyano3dsLegacyPowerMode());'
+              in pwm_text,
+              "%s: PhoneWindowManager does not suppress keyguard in legacy mode"
+              % flavor)
         check('&& cyano3dsLegacyPowerKey()' in pwm_text
               and 'return 0;' in pwm_text
               and ('mPowerKeyHandled = true;' if flavor == "cm7"

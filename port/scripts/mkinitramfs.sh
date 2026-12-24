@@ -333,6 +333,11 @@ arm-linux-gnueabi-gcc -static -O2 -Wall -I"$PORT/userland/tests" \
 # so the user can verify evdev independently of Android's input pipeline.
 arm-linux-gnueabi-gcc -static -O2 -Wall -I"$PORT/userland/tests" \
 	-o "$ROOT/bin/inputtest" "$PORT/userland/tests/inputtest.c"
+# powerkey: legacy short-press power-off daemon (EVIOCGRAB on KEY_POWER ->
+# /bin/shutdown).  Started early in legacy mode; stopped before EventHub in
+# android mode.
+arm-linux-gnueabi-gcc -static -O2 -Wall \
+	-o "$ROOT/bin/powerkey" "$PORT/userland/tests/powerkey.c"
 # alsaprobe: optional bionic ALSA PCM probe, built separately (arm-eabi,
 # links libasound).  /init runs it
 # just before Android (see the handover below) so a kernel PCM hang can be told
@@ -343,7 +348,7 @@ fi
 ls -l "$ROOT/bin/fbtest" "$ROOT/bin/fbsay" "$ROOT/bin/logdump" \
       "$ROOT/bin/kmsgdump" "$ROOT/bin/androidtest" \
       "$ROOT/bin/hbfb" "$ROOT/bin/tsdump" "$ROOT/bin/tsmark" "$ROOT/bin/tscal" \
-      "$ROOT/bin/inputtest" \
+      "$ROOT/bin/inputtest" "$ROOT/bin/powerkey" \
       | awk '{print "   ", $5, $9}'
 
 # ---------------------------------------------------------------------------
@@ -660,7 +665,7 @@ grep -q "fbsay running" "$V/init" || {
 file "$V/bin/busybox" | grep -q "ELF" || {
 	echo "FAIL: /bin/busybox is not an ELF (did a redirect follow the symlink?)" >&2
 	exit 1; }
-[ -x "$V/bin/fbsay" ] && [ -x "$V/bin/fbtest" ] || {
+[ -x "$V/bin/fbsay" ] && [ -x "$V/bin/fbtest" ] && [ -x "$V/bin/powerkey" ] || {
 	echo "FAIL: test tools missing" >&2; exit 1; }
 
 echo "    /init is a real $(stat -c%s "$V/init") byte script, busybox is an ELF, tools present"

@@ -59,6 +59,7 @@ LID_SLEEP = "[3ds] lid sleep via PowerManager"
 LID_CONFIG = "[3ds] lid does not drive keyboard/rotation"
 SHUTDOWN = "[3ds] pre-shutdown via Runtime.exec"
 POWER_KEY = "[3ds] legacy power button shutdown"
+KEYGUARD = "[3ds] legacy keyguard suppression"
 PWM_CM6 = ("frameworks/policies/base/phone/com/android/internal/policy/impl/"
            "PhoneWindowManager.java")
 PWM_CM7 = ("frameworks/base/policy/src/com/android/internal/policy/impl/"
@@ -67,11 +68,11 @@ SHUTDOWN_JAVA = ("frameworks/base/core/java/com/android/internal/app/"
                  "ShutdownThread.java")
 
 SLEEP_CM6 = [
-    _check(PWM_CM6, all_of=(LID_SLEEP, LID_CONFIG, POWER_KEY)),
+    _check(PWM_CM6, all_of=(LID_SLEEP, LID_CONFIG, POWER_KEY, KEYGUARD)),
     _check(SHUTDOWN_JAVA, all_of=(SHUTDOWN,)),
 ]
 SLEEP_CM7 = [
-    _check(PWM_CM7, all_of=(LID_SLEEP, LID_CONFIG, POWER_KEY)),
+    _check(PWM_CM7, all_of=(LID_SLEEP, LID_CONFIG, POWER_KEY, KEYGUARD)),
     _check(SHUTDOWN_JAVA, all_of=(SHUTDOWN,)),
 ]
 
@@ -153,11 +154,12 @@ CHECKS_CM7 = [
                    "libjpeg")),
     _check("packages/apps/Settings/src/com/android/settings/Cyano3DS.java",
            all_of=("[3ds] Cyano3DS settings", "cyano3ds_screen_timeout",
-                   "cyano3ds_lid_sleep", "cyano3ds_power_key",
-                   "cyano3ds_calibrate")),
+                   "cyano3ds_power_mode", "cyano3ds_lid_sleep",
+                   "cyano3ds_power_key", "cyano3ds_calibrate")),
     _check("packages/apps/Settings/res/xml/cyano3ds_settings.xml",
            all_of=("[3ds] Cyano3DS settings", "cyano3ds_brightness_top",
-                   "cyano3ds_suspend_mode", "cyano3ds_power_key")),
+                   "cyano3ds_power_mode", "cyano3ds_suspend_mode",
+                   "cyano3ds_power_key")),
     _check("packages/apps/Settings/res/xml/settings.xml",
            all_of=("[3ds] Cyano3DS settings", "com.android.settings.Cyano3DS")),
     _check("packages/apps/Settings/AndroidManifest.xml",

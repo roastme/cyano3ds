@@ -109,9 +109,10 @@ with tempfile.TemporaryDirectory() as td:
     for key in ("cyano3ds_brightness", "cyano3ds_brightness_top",
                 "cyano3ds_screen_timeout", "cyano3ds_animation_scale",
                 "cyano3ds_jit", "cyano3ds_console_log", "cyano3ds_diag",
-                "cyano3ds_selftest", "cyano3ds_lid_sleep",
-                "cyano3ds_suspend_mode", "cyano3ds_power_key",
-                "cyano3ds_calibrate", "cyano3ds_inputtest"):
+                "cyano3ds_selftest", "cyano3ds_power_mode",
+                "cyano3ds_lid_sleep", "cyano3ds_suspend_mode",
+                "cyano3ds_power_key", "cyano3ds_calibrate",
+                "cyano3ds_inputtest"):
         check(key in java and key in xml,
               f"key {key} is missing from generated Java or preference XML")
 
@@ -130,24 +131,40 @@ with tempfile.TemporaryDirectory() as td:
                  'name="cyano3ds_animation_scale_entries"',
                  'name="cyano3ds_console_log_entries"',
                  'name="cyano3ds_suspend_mode_entries"',
+                 'name="cyano3ds_power_mode_entries"',
+                 '<item>Legacy 3DS (default)</item>',
+                 '<item>Android (phone-like)</item>',
                  'name="cyano3ds_power_key_entries"',
-                 '<item>Power off (legacy)</item>',
-                 '<item>Android (screen off / power menu)</item>'):
+                 '<item>Android (screen off / power menu)</item>',
+                 '<item>Power off (shutdown)</item>'):
         check(text in strings, f"cyano3ds_strings.xml is missing {text!r}")
-    check('<string-array name="cyano3ds_power_key_values">\n'
-          '        <item>shutdown</item>\n'
+    check('<string-array name="cyano3ds_power_mode_values">\n'
+          '        <item>legacy</item>\n'
           '        <item>android</item>\n'
           '    </string-array>' in strings,
+          "cyano3ds_power_mode values are missing or in the wrong order")
+    check('<string-array name="cyano3ds_power_key_values">\n'
+          '        <item>android</item>\n'
+          '        <item>shutdown</item>\n'
+          '    </string-array>' in strings,
           "cyano3ds_power_key values are missing or in the wrong order")
+    check('android:key="cyano3ds_power_mode"' in xml
+          and 'android:defaultValue="legacy"' in xml
+          and '@array/cyano3ds_power_mode_entries' in xml
+          and '@array/cyano3ds_power_mode_values' in xml,
+          "preference XML does not define the legacy-default power mode list")
     check('android:key="cyano3ds_power_key"' in xml
-          and 'android:defaultValue="shutdown"' in xml
+          and 'android:defaultValue="android"' in xml
           and '@array/cyano3ds_power_key_entries' in xml
           and '@array/cyano3ds_power_key_values' in xml,
-          "preference XML does not define the legacy-default power key list")
-    check('DEFAULT_POWER_KEY = "shutdown"' in java
+          "preference XML does not define the android-default power key list")
+    check('DEFAULT_POWER_MODE = "legacy"' in java
+          and 'KEY_POWER_MODE = "cyano3ds_power_mode"' in java
+          and 'DEFAULT_POWER_KEY = "android"' in java
           and 'KEY_POWER_KEY = "cyano3ds_power_key"' in java
-          and 'initList(mPowerKey, cr, DEFAULT_POWER_KEY, true)' in java,
-          "Cyano3DS.java does not default cyano3ds_power_key to shutdown")
+          and 'initList(mPowerKey, cr, DEFAULT_POWER_KEY, true)' in java
+          and 'mPowerKey.setEnabled(isAndroid);' in java,
+          "Cyano3DS.java does not wire cyano3ds_power_mode / cyano3ds_power_key defaults")
     check("android:persistent=\"false\"" in xml,
           "preference XML does not mark Settings.System-backed prefs persistent=false")
     check("android:selectable=\"false\"" in xml,

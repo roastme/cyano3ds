@@ -36,9 +36,11 @@ for needle in ["/bin/presuspend", "/bin/pre-shutdown", "/bin/dataflush periodic"
                "echo 0 > /proc/sys/kernel/panic_on_oops",
                "echo 0 > /proc/sys/kernel/panic"]:
     check(needle in init, f"initramfs /init lacks {needle!r}")
-for gone in ("porthelper", "powerkey", "lid-sleep-hook", "sleep_on_close",
-             "svc power stayon true"):
+for gone in ("porthelper", "lid-sleep-hook", "svc power stayon true"):
     check(gone not in init, f"initramfs /init still contains the removed {gone!r} path")
+check("bin/powerkey" in files, "initramfs is missing /bin/powerkey")
+check("sleep_on_close" in init and "lid_enabled" in init,
+      "initramfs /init does not wire switchable sleep_on_close / lid_enabled")
 check(b"service vold /bin/fakevold" in files.get("init.rc", (0, b""))[1], "initramfs init.rc still starts vold")
 for name, (mode, _) in files.items():
     if name == "init" or name.startswith("bin/") and name in ("bin/fakevold", "bin/pcmtest", "bin/selftest"):

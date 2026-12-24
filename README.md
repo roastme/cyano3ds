@@ -109,7 +109,14 @@ The platform limits behind most of this are collected in
 
 POWER is Android's: a short press sleeps/wakes to the stock lock screen, a
 long press opens the power menu. Automatic screen timeout is off by default,
-and lid close sleep is opt-in in Settings → Cyano3DS (or `CYANO3DS/lid-sleep`);
+Power & sleep mode defaults to **Legacy 3DS** (`cyano3ds_power_mode=legacy`,
+overridable with `CYANO3DS/power-mode`): `/bin/powerkey` grabs `KEY_POWER` for
+short-press clean shutdown (`/bin/shutdown`), closing the lid uses kernel-direct
+`sleep_on_close=1` (no lock screen, instant wake, on by default unless disabled
+via `CYANO3DS/lid-sleep=0` or Settings), and the screen stays on (`-1` unless
+`CYANO3DS/screen-timeout` is set). Switching to **Android** mode stops
+`powerkey` before Android starts and hands `KEY_POWER`, screen timeout, the
+stock lock screen, and opt-in `SW_LID` lid sleep back to Android;
 when enabled, opening the lid wakes it. Touch does not wake (stock behaviour).
 See [docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics).
 
@@ -150,7 +157,8 @@ Cyano3DS setting, then the built-in default.
 | `brightness_top` | 0–255 | top/console panel only; wins over `brightness` |
 | `auto_brightness` | `off`, `night=`, `day=`, `scale=`, `fixed=`, `dawn=`, `sunrise=`, `dusk=`, `nightfall=`, `tz=`, `hour=` | time-of-day automatic-brightness curve; see [docs/DISPLAY.md](docs/DISPLAY.md#automatic-brightness-time-of-day-policy) |
 | `screen-timeout` | milliseconds, `-1` = never | Optional override of Android's screen-off timeout; with no card flag the Cyano3DS default is `-1` (never auto-sleep/lock), or the value chosen in Settings → Cyano3DS. See [docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics) |
-| `lid-sleep` | empty, `0`/`off`/`false`, or any other value | Opt in/out of sleep on lid close (off by default); with no file, the Settings → Cyano3DS choice or default off applies |
+| `power-mode` | `legacy` or `android` | Override `Settings.System cyano3ds_power_mode` (`legacy` default: `powerkey` shutdown, kernel `sleep_on_close=1`, no lock screen, screen stays on; `android`: stock phone-like power menu, timeout, lock screen, opt-in `SW_LID` lid sleep) |
+| `lid-sleep` | empty, `0`/`off`/`false`, or any other value | Opt in/out of sleep on lid close (on by default in `legacy` mode via `sleep_on_close`; off by default in `android` mode via `lid_enabled`) |
 
 ## Building
 

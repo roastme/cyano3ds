@@ -32,11 +32,16 @@
 # they are not repeated, and the reboot path is left untouched.
 #
 # The physical POWER button now belongs to Android (since commit 113c190).
-# To restore the legacy short-press clean power-off, PhoneWindowManager reads
-# Settings.System "cyano3ds_power_key" on each key event: null or anything
-# other than "android" means legacy mode, where the stock power key
-# screen-off/wake/long-press handling is suppressed and /bin/pre-shutdown is
-# launched once on a background thread.  "android" keeps the stock behaviour.
+# A switchable cyano3ds_power_mode setting ("legacy" | "android", default
+# "legacy") controls both power key handling and keyguard suppression:
+#   * In legacy mode (null or anything other than "android"),
+#     PhoneWindowManager suppresses the keyguard (mKeyguardMediator.setKeyguardEnabled(false)
+#     before onSystemReady() and onScreenTurnedOff(), plus enableKeyguard()
+#     gated off) and keeps the power-key gate as a harmless fallback behind
+#     /bin/powerkey's EVIOCGRAB.
+#   * In android mode, the keyguard is left stock and cyano3ds_power_key
+#     defaults to Android screen-off/power-menu unless explicitly set to
+#     "shutdown".
 #
 # No extra power.c / autosleep patch: CM6/CM7 set_screen_state() writes
 # mem/on to /sys/power/state and the kernel track handles 'on' cancel and
@@ -60,6 +65,7 @@ LID_SLEEP = "[3ds] lid sleep via PowerManager"
 LID_CONFIG = "[3ds] lid does not drive keyboard/rotation"
 SHUTDOWN = "[3ds] pre-shutdown via Runtime.exec"
 POWER_KEY = "[3ds] legacy power button shutdown"
+KEYGUARD = "[3ds] legacy keyguard suppression"
 
 PWM_REL = {
     "cm7": ("frameworks/base/policy/src/com/android/internal/policy/impl/"
@@ -286,18 +292,27 @@ CM6_KEYGUARD = (
 )
 
 POWER_KEY_HELPERS = (
-    "    // [3ds] legacy power button shutdown: restore the pre-power-button-\n"
-    "    // enhancement behaviour by default.  Read the setting on every key\n"
-    "    // event so a change in Cyano3DS settings takes effect immediately\n"
-    "    // without restarting system_server.  Null or anything other than\n"
-    "    // \"android\" means legacy shutdown; /bin/pre-shutdown (initramfs)\n"
-    "    // flushes the card logs and /data, syncs and powers off.\n"
+    "    // [3ds] legacy power button shutdown: switchable via Settings.System\n"
+    "    // \"cyano3ds_power_mode\" (\"legacy\" | \"android\", default \"legacy\").\n"
+    "    // In legacy mode, /bin/powerkey normally owns KEY_POWER via EVIOCGRAB;\n"
+    "    // this gate stays as a harmless fallback and suppresses the keyguard.\n"
+    "    // In android mode, \"cyano3ds_power_key\" defaults to Android power\n"
+    "    // behavior unless explicitly set to \"shutdown\".\n"
     "    private static boolean mCyano3dsPowerShutdownStarted = false;\n"
     "\n"
+    "    private boolean cyano3dsLegacyPowerMode() {\n"
+    "        String mode = Settings.System.getString(\n"
+    "                mContext.getContentResolver(), \"cyano3ds_power_mode\");\n"
+    "        return !\"android\".equals(mode);\n"
+    "    }\n"
+    "\n"
     "    private boolean cyano3dsLegacyPowerKey() {\n"
+    "        if (cyano3dsLegacyPowerMode()) {\n"
+    "            return true;\n"
+    "        }\n"
     "        String mode = Settings.System.getString(\n"
     "                mContext.getContentResolver(), \"cyano3ds_power_key\");\n"
-    "        return !\"android\".equals(mode);\n"
+    "        return \"shutdown\".equals(mode);\n"
     "    }\n"
     "\n"
     "    private void cyano3dsStartPowerShutdown() {\n"
@@ -353,6 +368,53 @@ CM6_POWER_KEY_GATE = CM6_KEYGUARD + (
     "            }\n"
     "            return 0;\n"
     "        }\n"
+)
+
+# ---------------------------------------------------------------------------
+# Legacy keyguard suppression: keep the lock screen disabled in legacy mode.
+# Identical anchors in stock CM6 Froyo and CM7 Gingerbread PhoneWindowManager.
+# ---------------------------------------------------------------------------
+SYSTEM_READY_STOCK = (
+    "    public void systemReady() {\n"
+    "        // tell the keyguard\n"
+    "        mKeyguardMediator.onSystemReady();\n"
+)
+SYSTEM_READY_NEW = (
+    "    public void systemReady() {\n"
+    "        // [3ds] legacy keyguard suppression: disable keyguard before\n"
+    "        // onSystemReady() runs doKeyguard() in legacy power mode.\n"
+    "        if (cyano3dsLegacyPowerMode()) {\n"
+    "            mKeyguardMediator.setKeyguardEnabled(false);\n"
+    "        }\n"
+    "        // tell the keyguard\n"
+    "        mKeyguardMediator.onSystemReady();\n"
+)
+ENABLE_KEYGUARD_STOCK = (
+    "    public void enableKeyguard(boolean enabled) {\n"
+    "        mKeyguardMediator.setKeyguardEnabled(enabled);\n"
+    "    }\n"
+)
+ENABLE_KEYGUARD_NEW = (
+    "    public void enableKeyguard(boolean enabled) {\n"
+    "        // [3ds] legacy keyguard suppression: ignore enableKeyguard(true)\n"
+    "        // while cyano3ds_power_mode is legacy.\n"
+    "        mKeyguardMediator.setKeyguardEnabled(enabled && !cyano3dsLegacyPowerMode());\n"
+    "    }\n"
+)
+SCREEN_OFF_STOCK = (
+    "    public void screenTurnedOff(int why) {\n"
+    "        EventLog.writeEvent(70000, 0);\n"
+    "        mKeyguardMediator.onScreenTurnedOff(why);\n"
+)
+SCREEN_OFF_NEW = (
+    "    public void screenTurnedOff(int why) {\n"
+    "        EventLog.writeEvent(70000, 0);\n"
+    "        // [3ds] legacy keyguard suppression: ensure keyguard stays off\n"
+    "        // on screen-off/wake in legacy power mode.\n"
+    "        if (cyano3dsLegacyPowerMode()) {\n"
+    "            mKeyguardMediator.setKeyguardEnabled(false);\n"
+    "        }\n"
+    "        mKeyguardMediator.onScreenTurnedOff(why);\n"
 )
 
 
@@ -412,6 +474,12 @@ def patches_for(flavor):
          POWER_KEY_HELPERS + intercept_start, "legacy power key helpers"),
         (pwm, POWER_KEY, CM7_KEYGUARD if flavor == "cm7" else CM6_KEYGUARD,
          power_gate, "legacy power key gate"),
+        (pwm, KEYGUARD, SYSTEM_READY_STOCK, SYSTEM_READY_NEW,
+         "systemReady() keyguard suppression"),
+        (pwm, KEYGUARD, ENABLE_KEYGUARD_STOCK, ENABLE_KEYGUARD_NEW,
+         "enableKeyguard() keyguard suppression"),
+        (pwm, KEYGUARD, SCREEN_OFF_STOCK, SCREEN_OFF_NEW,
+         "screenTurnedOff() keyguard suppression"),
         (SHUTDOWN_REL, SHUTDOWN, SHUT_STOCK, shutdown_new(reboot_var),
          "ShutdownThread power-off path"),
     ]

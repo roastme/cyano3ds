@@ -68,6 +68,7 @@ public class Cyano3DS extends PreferenceActivity
     public static final String KEY_SELFTEST = "cyano3ds_selftest";
     public static final String KEY_LID_SLEEP = "cyano3ds_lid_sleep";
     public static final String KEY_SUSPEND_MODE = "cyano3ds_suspend_mode";
+    public static final String KEY_POWER_MODE = "cyano3ds_power_mode";
     public static final String KEY_POWER_KEY = "cyano3ds_power_key";
     public static final String KEY_CALIBRATE = "cyano3ds_calibrate";
     public static final String KEY_INPUTTEST = "cyano3ds_inputtest";
@@ -81,12 +82,14 @@ public class Cyano3DS extends PreferenceActivity
     private static final String DEFAULT_SELFTEST = "1";
     private static final String DEFAULT_LID_SLEEP = "0";
     private static final String DEFAULT_SUSPEND_MODE = "light";
-    private static final String DEFAULT_POWER_KEY = "shutdown";
+    private static final String DEFAULT_POWER_MODE = "legacy";
+    private static final String DEFAULT_POWER_KEY = "android";
 
     private EditTextPreference mBrightness;
     private EditTextPreference mBrightnessTop;
     private ListPreference mScreenTimeout;
     private ListPreference mAnimationScale;
+    private ListPreference mPowerMode;
     private CheckBoxPreference mLidSleep;
     private ListPreference mSuspendMode;
     private ListPreference mPowerKey;
@@ -113,14 +116,19 @@ public class Cyano3DS extends PreferenceActivity
         mAnimationScale = (ListPreference) findPreference(KEY_ANIMATION_SCALE);
         initList(mAnimationScale, cr, DEFAULT_ANIMATION_SCALE, true);
 
+        mPowerMode = (ListPreference) findPreference(KEY_POWER_MODE);
+        initList(mPowerMode, cr, DEFAULT_POWER_MODE, false);
+
         mLidSleep = (CheckBoxPreference) findPreference(KEY_LID_SLEEP);
-        initToggle(mLidSleep, cr, DEFAULT_LID_SLEEP);
+        mLidSleep.setOnPreferenceChangeListener(this);
 
         mSuspendMode = (ListPreference) findPreference(KEY_SUSPEND_MODE);
         initList(mSuspendMode, cr, DEFAULT_SUSPEND_MODE, false);
 
         mPowerKey = (ListPreference) findPreference(KEY_POWER_KEY);
         initList(mPowerKey, cr, DEFAULT_POWER_KEY, true);
+
+        updatePowerModeUi(cr, getStringOr(cr, KEY_POWER_MODE, DEFAULT_POWER_MODE));
 
         mJit = (CheckBoxPreference) findPreference(KEY_JIT);
         String jit = getStringOr(cr, KEY_JIT, DEFAULT_JIT);
@@ -195,6 +203,23 @@ public class Cyano3DS extends PreferenceActivity
         return getString(on ? R.string.cyano3ds_jit_on : R.string.cyano3ds_jit_off);
     }
 
+    private void updatePowerModeUi(ContentResolver cr, String mode) {
+        boolean isAndroid = "android".equals(mode);
+        mPowerMode.setSummary(getString(isAndroid
+                ? R.string.cyano3ds_power_mode_android_summary
+                : R.string.cyano3ds_power_mode_legacy_summary));
+        mPowerKey.setEnabled(isAndroid);
+        String lidDefault = isAndroid ? DEFAULT_LID_SLEEP : "1";
+        String lidRaw = Settings.System.getString(cr, KEY_LID_SLEEP);
+        boolean lidOn = "1".equals(lidRaw == null ? lidDefault : lidRaw);
+        mLidSleep.setChecked(lidOn);
+        mLidSleep.setSummary(getString(isAndroid
+                ? (lidOn ? R.string.cyano3ds_lid_sleep_android_on
+                         : R.string.cyano3ds_lid_sleep_android_off)
+                : (lidOn ? R.string.cyano3ds_lid_sleep_legacy_on
+                         : R.string.cyano3ds_lid_sleep_legacy_off)));
+    }
+
     @Override
     public boolean onPreferenceChange(Preference preference, Object newValue) {
         ContentResolver cr = getContentResolver();
@@ -246,8 +271,21 @@ public class Cyano3DS extends PreferenceActivity
             return true;
         }
 
-        if (preference == mLidSleep || preference == mDiag
-                || preference == mSelftest) {
+        if (preference == mPowerMode) {
+            Settings.System.putString(cr, KEY_POWER_MODE, value);
+            updatePowerModeUi(cr, value);
+            return true;
+        }
+
+        if (preference == mLidSleep) {
+            boolean on = Boolean.TRUE.equals(newValue);
+            Settings.System.putString(cr, key, on ? "1" : "0");
+            String mode = getStringOr(cr, KEY_POWER_MODE, DEFAULT_POWER_MODE);
+            updatePowerModeUi(cr, mode);
+            return true;
+        }
+
+        if (preference == mDiag || preference == mSelftest) {
             boolean on = Boolean.TRUE.equals(newValue);
             Settings.System.putString(cr, key, on ? "1" : "0");
             preference.setSummary(toggleSummary(on));
@@ -338,11 +376,20 @@ XML = '''<?xml version="1.0" encoding="utf-8"?>
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/cyano3ds_category_power">
+        <ListPreference
+            android:key="cyano3ds_power_mode"
+            android:title="@string/cyano3ds_power_mode_title"
+            android:summary="@string/cyano3ds_power_mode_legacy_summary"
+            android:dialogTitle="@string/cyano3ds_power_mode_title"
+            android:entries="@array/cyano3ds_power_mode_entries"
+            android:entryValues="@array/cyano3ds_power_mode_values"
+            android:defaultValue="legacy"
+            android:persistent="false" />
         <CheckBoxPreference
             android:key="cyano3ds_lid_sleep"
             android:title="@string/cyano3ds_lid_sleep_title"
             android:summary="@string/cyano3ds_lid_sleep_summary"
-            android:defaultValue="false"
+            android:defaultValue="true"
             android:persistent="false" />
         <ListPreference
             android:key="cyano3ds_suspend_mode"
@@ -367,7 +414,7 @@ XML = '''<?xml version="1.0" encoding="utf-8"?>
             android:dialogTitle="@string/cyano3ds_power_key_title"
             android:entries="@array/cyano3ds_power_key_entries"
             android:entryValues="@array/cyano3ds_power_key_values"
-            android:defaultValue="shutdown"
+            android:defaultValue="android"
             android:persistent="false" />
     </PreferenceCategory>
 
@@ -442,14 +489,21 @@ STRINGS = '''<?xml version="1.0" encoding="utf-8"?>
     <string name="cyano3ds_restart_note_title">Changes are applied on next restart</string>
     <string name="cyano3ds_restart_note_summary">Applied on next restart. CYANO3DS card flags still override these settings.</string>
 
+    <string name="cyano3ds_power_mode_title">Power &amp; sleep mode</string>
+    <string name="cyano3ds_power_mode_legacy_summary">Legacy 3DS: short-press power off, kernel lid sleep, no lock screen, screen stays on</string>
+    <string name="cyano3ds_power_mode_android_summary">Android: screen timeout, lock screen, power menu, Android lid sleep</string>
     <string name="cyano3ds_lid_sleep_title">Sleep when lid closes</string>
-    <string name="cyano3ds_lid_sleep_summary">Opt-in lid close sleep (default off)</string>
+    <string name="cyano3ds_lid_sleep_summary">On by default in Legacy mode; off by default in Android mode</string>
+    <string name="cyano3ds_lid_sleep_legacy_on">Enabled (default in Legacy mode: kernel lid sleep, no lock screen)</string>
+    <string name="cyano3ds_lid_sleep_legacy_off">Disabled (Legacy mode kernel lid sleep turned off)</string>
+    <string name="cyano3ds_lid_sleep_android_on">Enabled (Android mode: SW_LID sleep + lock screen)</string>
+    <string name="cyano3ds_lid_sleep_android_off">Disabled (default in Android mode)</string>
     <string name="cyano3ds_suspend_mode_title">Suspend mode</string>
     <string name="cyano3ds_suspend_mode_summary">Light screen-off sleep only; deep PDN is disabled until FCRAM self-refresh exists</string>
     <string name="cyano3ds_deep_pdn_note_title">Deep PDN</string>
     <string name="cyano3ds_deep_pdn_note_summary">Deep PDN sleep is disabled until FCRAM self-refresh is supported</string>
-    <string name="cyano3ds_power_key_title">Power button behavior</string>
-    <string name="cyano3ds_power_key_summary">Takes effect immediately. Legacy: press powers off cleanly; Android: screen off / power menu</string>
+    <string name="cyano3ds_power_key_title">Power button behavior (Android mode)</string>
+    <string name="cyano3ds_power_key_summary">Only used in Android mode. Default: Android screen off / power menu</string>
 
     <string name="cyano3ds_jit_title">Enable Dalvik JIT</string>
     <string name="cyano3ds_jit_summary">On by default (off = nojit)</string>
@@ -535,13 +589,22 @@ STRINGS = '''<?xml version="1.0" encoding="utf-8"?>
         <item>light</item>
     </string-array>
 
+    <string-array name="cyano3ds_power_mode_entries">
+        <item>Legacy 3DS (default)</item>
+        <item>Android (phone-like)</item>
+    </string-array>
+    <string-array name="cyano3ds_power_mode_values">
+        <item>legacy</item>
+        <item>android</item>
+    </string-array>
+
     <string-array name="cyano3ds_power_key_entries">
-        <item>Power off (legacy)</item>
         <item>Android (screen off / power menu)</item>
+        <item>Power off (shutdown)</item>
     </string-array>
     <string-array name="cyano3ds_power_key_values">
-        <item>shutdown</item>
         <item>android</item>
+        <item>shutdown</item>
     </string-array>
 </resources>
 '''

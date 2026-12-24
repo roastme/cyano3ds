@@ -57,26 +57,71 @@ else
 	fail "high-resolution timers inactive (resolution ${HRES:-unknown} ns)"
 fi
 
-echo "--- lid / suspend hooks (Android owns the screen) ---"
+echo "--- power mode / lid / suspend hooks ---"
+PM_FLAG=/mnt/sd/CYANO3DS/power-mode
+PM_SET=$(/system/xbin/sqlite3 \
+	/data/data/com.android.providers.settings/databases/settings.db \
+	"SELECT value FROM system WHERE name='cyano3ds_power_mode' LIMIT 1;" 2>/dev/null)
+POWER_MODE="legacy"
+if [ -f "$PM_FLAG" ]; then
+	pmv=$(head -c 32 "$PM_FLAG" 2>/dev/null | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+	[ "$pmv" = "android" ] && POWER_MODE="android"
+elif [ -n "$PM_SET" ]; then
+	pmv=$(echo "$PM_SET" | tr -d ' \t\r\n' | tr 'A-Z' 'a-z')
+	[ "$pmv" = "android" ] && POWER_MODE="android"
+fi
+info "power mode: $POWER_MODE"
+if [ "$POWER_MODE" = "legacy" ]; then
+	if pidof powerkey >/dev/null 2>&1; then
+		pass "powerkey daemon running (legacy mode: EVIOCGRAB KEY_POWER -> /bin/shutdown)"
+	else
+		fail "powerkey daemon running (expected in legacy mode)"
+	fi
+else
+	if pidof powerkey >/dev/null 2>&1; then
+		fail "powerkey daemon stopped (still running in android mode)"
+	else
+		pass "powerkey daemon stopped (android mode: PhoneWindowManager owns KEY_POWER)"
+	fi
+fi
 LID=$(ls -d /sys/bus/platform/devices/*mcu-lid* 2>/dev/null | head -n 1)
 if [ -n "$LID" ]; then
 	pass "lid driver bound ($LID)"
-	# lid_enabled is the arming gate: 0 at boot so a lid shut during boot
-	# cannot sleep the console before Android is ready.  Init writes 1 about
-	# 15 s after bootCompleted; enabling emits the current lid state as SW_LID
-	# so a shut lid goes through Android's normal screen-off flow.
-	if grep -qx 1 "$LID/lid_enabled" 2>/dev/null; then
-		pass "lid sensor armed (lid_enabled=1)"
-	elif ! grep -q "PowerManagerService: bootCompleted" /mnt/probe/android-log.txt 2>/dev/null; then
-		info "lid not armed yet (it waits 15 s after bootCompleted, which has not happened; the rest of this report is still valid)"
+	LID_SET=$(/system/xbin/sqlite3 \
+		/data/data/com.android.providers.settings/databases/settings.db \
+		"SELECT value FROM system WHERE name='cyano3ds_lid_sleep' LIMIT 1;" 2>/dev/null)
+	LID_FLAG=/mnt/sd/CYANO3DS/lid-sleep
+	BOOT_DONE=0
+	grep -q "PowerManagerService: bootCompleted" /mnt/probe/android-log.txt 2>/dev/null && BOOT_DONE=1
+	if [ "$POWER_MODE" = "legacy" ]; then
+		if grep -qx 1 "$LID/sleep_on_close" 2>/dev/null; then
+			pass "kernel lid sleep armed (sleep_on_close=1, legacy mode)"
+		elif [ "$BOOT_DONE" = 0 ]; then
+			info "sleep_on_close not armed yet (waits 15 s after bootCompleted)"
+		elif [ -e "$LID_FLAG" ]; then
+			lv=$(head -c 32 "$LID_FLAG" 2>/dev/null | tr -d ' \t\r\n')
+			case "$lv" in
+				''|0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee])
+					pass "kernel lid sleep disabled (CYANO3DS/lid-sleep=$lv)" ;;
+				*)
+					fail "kernel lid sleep armed (sleep_on_close=$(cat "$LID/sleep_on_close" 2>/dev/null); legacy mode)" ;;
+			esac
+		elif [ "$LID_SET" = 0 ]; then
+			pass "kernel lid sleep disabled (Settings.System cyano3ds_lid_sleep=0)"
+		else
+			fail "kernel lid sleep armed (sleep_on_close=$(cat "$LID/sleep_on_close" 2>/dev/null); expected 1 in legacy mode)"
+		fi
+		if grep -qx 1 "$LID/lid_enabled" 2>/dev/null; then
+			fail "SW_LID disabled in legacy mode (lid_enabled=1)"
+		else
+			pass "SW_LID disabled in legacy mode (lid_enabled=0)"
+		fi
 	else
-		# Lid sleep is opt-in (Settings.System cyano3ds_lid_sleep=1 or
-		# CYANO3DS/lid-sleep); disarmed is the expected default.
-		LID_SET=$(/system/xbin/sqlite3 \
-			/data/data/com.android.providers.settings/databases/settings.db \
-			"SELECT value FROM system WHERE name='cyano3ds_lid_sleep' LIMIT 1;" 2>/dev/null)
-		LID_FLAG=/mnt/sd/CYANO3DS/lid-sleep
-		if [ -e "$LID_FLAG" ]; then
+		if grep -qx 1 "$LID/lid_enabled" 2>/dev/null; then
+			pass "lid sensor armed (lid_enabled=1, android mode)"
+		elif [ "$BOOT_DONE" = 0 ]; then
+			info "lid not armed yet (it waits 15 s after bootCompleted, which has not happened; the rest of this report is still valid)"
+		elif [ -e "$LID_FLAG" ]; then
 			lv=$(head -c 32 "$LID_FLAG" 2>/dev/null | tr -d ' \t\r\n')
 			case "$lv" in
 				''|0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee])

@@ -153,15 +153,19 @@ check("ctr_lid_hw_resume" in res and
       "ctr_lid_resume does not restore IRQs and the display")
 check(lid.count("dev_warn(lid->dev") >= 4,
       "ctr_lid regmap failures are not all logged")
-check("sleep_on_close" not in lid and "sleep_hook" not in lid,
-      "ctr_lid still has the old sleep_on_close/sleep_hook attrs")
-check("lid_enabled" in lid and "presuspend_hook" in lid,
-      "ctr_lid is missing lid_enabled/presuspend_hook attrs")
+check("sleep_hook" not in lid,
+      "ctr_lid still has the old sleep_hook attr")
+check("sleep_on_close" in lid and "lid_enabled" in lid and
+      "presuspend_hook" in lid,
+      "ctr_lid is missing sleep_on_close/lid_enabled/presuspend_hook attrs")
 check("EV_SW" in lid and "SW_LID" in lid and
       "input_register_device" in lid,
       "ctr_lid does not register an EV_SW/SW_LID input device")
-check("ret = pm_suspend(" not in lid,
-      "ctr_lid still calls pm_suspend directly from the lid path")
+check("ctr_lid_sleep_work" in lid and "ctr_pm_cancel_suspend_request" in lid,
+      "ctr_lid is missing kernel-direct sleep_work or cancel_suspend_request")
+check("ctr_backlight_display_off(false)" in lid and
+      "ctr_backlight_display_on(false)" in lid,
+      "ctr_lid sleep_work does not route panel power through ctr_backlight")
 check("PM_SUSPEND_PREPARE" in lid and "register_pm_notifier" in lid,
       "ctr_lid has no PM_SUSPEND_PREPARE presuspend hook notifier")
 check("UMH_WAIT_PROC" in lid and "pm_wakelocks_active()" in lid,
