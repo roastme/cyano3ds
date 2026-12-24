@@ -58,6 +58,7 @@ SMP = _check("bionic/libc/private/bionic_tls.h",
 LID_SLEEP = "[3ds] lid sleep via PowerManager"
 LID_CONFIG = "[3ds] lid does not drive keyboard/rotation"
 SHUTDOWN = "[3ds] pre-shutdown via Runtime.exec"
+POWER_KEY = "[3ds] legacy power button shutdown"
 PWM_CM6 = ("frameworks/policies/base/phone/com/android/internal/policy/impl/"
            "PhoneWindowManager.java")
 PWM_CM7 = ("frameworks/base/policy/src/com/android/internal/policy/impl/"
@@ -66,28 +67,35 @@ SHUTDOWN_JAVA = ("frameworks/base/core/java/com/android/internal/app/"
                  "ShutdownThread.java")
 
 SLEEP_CM6 = [
-    _check(PWM_CM6, all_of=(LID_SLEEP, LID_CONFIG)),
+    _check(PWM_CM6, all_of=(LID_SLEEP, LID_CONFIG, POWER_KEY)),
     _check(SHUTDOWN_JAVA, all_of=(SHUTDOWN,)),
 ]
 SLEEP_CM7 = [
-    _check(PWM_CM7, all_of=(LID_SLEEP, LID_CONFIG)),
+    _check(PWM_CM7, all_of=(LID_SLEEP, LID_CONFIG, POWER_KEY)),
     _check(SHUTDOWN_JAVA, all_of=(SHUTDOWN,)),
 ]
+
+ORIENT = "[3ds] per-package orientation override"
+DISPLAY_WMS = _check("frameworks/base/services/java/com/android/server/"
+                     "WindowManagerService.java",
+                     all_of=(ORIENT, "persist.cyano3ds.rotmap"))
+PANIC_SYSCTLS = ("write /proc/sys/kernel/panic_on_oops 0",
+                 "write /proc/sys/kernel/panic 0")
 
 INIT_RC = {
     "cm6": _check("system/core/rootdir/init.rc",
                  all_of=("Android-3DS port additions (Froyo)",
                          "export ANDROID_CACHE /data",
                          "service wpa_supplicant "
-                         "/system/bin/wpa_supplicant -Dwext")),
+                         "/system/bin/wpa_supplicant -Dwext") + PANIC_SYSCTLS),
     "cm7": _check("system/core/rootdir/init.rc",
                  all_of=("Android-3DS port additions (CyanogenMod 7.2, "
                          "source build)",
                          "export ANDROID_CACHE /data",
-                         "service media_mounted")),
+                         "service media_mounted") + PANIC_SYSCTLS),
     "cm9": _check("system/core/rootdir/init.rc",
                  all_of=("Android-3DS port additions (CyanogenMod 9.1 / "
-                         "ICS, source build)",)),
+                         "ICS, source build)",) + PANIC_SYSCTLS),
 }
 
 CAMERA_HW = ("N3DS_CAMERA_HAL", "/dev/ctr_cam")
@@ -118,7 +126,7 @@ CHECKS_CM6 = [
     _check("frameworks/base/camera/libcameraservice/Android.mk",
            all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
                    "-DN3DS_FROYO", "libjpeg")),
-] + SLEEP_CM6
+] + SLEEP_CM6 + [DISPLAY_WMS]
 
 CHECKS_CM7 = [
     SU,
@@ -143,7 +151,18 @@ CHECKS_CM7 = [
     _check("frameworks/base/services/camera/libcameraservice/Android.mk",
            all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
                    "libjpeg")),
-] + SLEEP_CM7
+    _check("packages/apps/Settings/src/com/android/settings/Cyano3DS.java",
+           all_of=("[3ds] Cyano3DS settings", "cyano3ds_screen_timeout",
+                   "cyano3ds_lid_sleep", "cyano3ds_power_key",
+                   "cyano3ds_calibrate")),
+    _check("packages/apps/Settings/res/xml/cyano3ds_settings.xml",
+           all_of=("[3ds] Cyano3DS settings", "cyano3ds_brightness_top",
+                   "cyano3ds_suspend_mode", "cyano3ds_power_key")),
+    _check("packages/apps/Settings/res/xml/settings.xml",
+           all_of=("[3ds] Cyano3DS settings", "com.android.settings.Cyano3DS")),
+    _check("packages/apps/Settings/AndroidManifest.xml",
+           all_of=("[3ds] Cyano3DS settings", 'android:name="Cyano3DS"')),
+] + SLEEP_CM7 + [DISPLAY_WMS]
 
 # CM9 is parked: mechanical cleanup only - the init source patches.
 CHECKS_CM9 = [

@@ -3,7 +3,8 @@
 
 SDHC: set_ios no longer mdelays under the host spinlock, probe failure
 paths disable the clock they enabled, the driver has a .remove, and
-the SDIO fallback timer only dispatches on a pending CARD_IRQ_STAT.
+the SDIO fallback timer signals unconditionally while SDIO IRQ is enabled
+(the CARD_IRQ_STAT gate broke WMI scans on hardware).
 Camera: remove() stops the streaming thread, read() checks the
 buffer length before consuming the frame, the blocking wait keeps
 going while FIFO data progresses, sensor restarts are logged, and
@@ -19,6 +20,7 @@ interrupts and is freed on exit.  ctr_time (dead clocksource probe)
 is removed, with the apply script cleaning up older trees.
 """
 import pathlib
+import re
 import subprocess
 import tempfile
 
@@ -68,9 +70,14 @@ check("__ctr_sdhc_set_ios(host->mmc, &host->mmc->ios, false)" in resume,
       "ctr_sdhc_pm_resume does not use the sleepable path")
 
 poll = body(sdhc, "ctr_sdhc_sdio_poll", "ctr_sdhc_start_cmd")
-check("SDHC_CARD_IRQ_STAT) & SDHC_SDIO_STAT_IOIRQ" in poll and
-      "mmc_signal_sdio_irq" in poll.split("SDHC_SDIO_STAT_IOIRQ")[-1],
-      "SDIO fallback timer signals without checking CARD_IRQ_STAT")
+poll_code = re.sub(r"/\*.*?\*/", "", poll, flags=re.S)
+check("if (!host->sdio_irq_on)" in poll_code and
+      "mmc_signal_sdio_irq(host->mmc);" in poll_code and
+      "mod_timer(&host->sdio_timer" in poll_code,
+      "SDIO fallback timer has no sdio_irq_on guard / unconditional signal / reschedule")
+check("SDHC_CARD_IRQ_STAT" not in poll_code and
+      "SDHC_SDIO_STAT_IOIRQ" not in poll_code,
+      "SDIO fallback timer still gates signalling on CARD_IRQ_STAT")
 
 check(".remove = ctr_sdhc_remove" in sdhc, "ctr_sdhc has no .remove")
 rem = body(sdhc, "ctr_sdhc_remove", "ctr_sdhc_pm_ops") if "ctr_sdhc_pm_ops" in sdhc else body(sdhc, "ctr_sdhc_remove", "static const struct of_device_id")
@@ -161,7 +168,8 @@ check("UMH_WAIT_PROC" in lid and "pm_wakelocks_active()" in lid,
       "presuspend hook does not wait for the process / skips active wakelocks")
 check("MCU_IRQ_POWER" in lid and "MCU_IRQ_POWER_HELD" in lid and
       "MCU_IRQ_HOME" in lid and "MCU_IRQ_HOME_REL" in lid and
-      "MCU_IRQ_SHELL_OPEN" in lid,
+      "MCU_IRQ_SHELL_OPEN" in lid and "MCU_IRQ_SHELL_CLOSE" in lid and
+      "BIT(5)" in body(lid, "#define MCU_REG_IRQ_MASK", "#define MCU_REG_SYS_PWR"),
       "suspend mask does not include the required wake sources")
 check("MCU_IRQ_RTC_ALARM" in lid and "BIT(10)" in lid and
       "MCU_IRQ_RTC_ALARM |" in lid.replace("\n", " ").replace("\t", ""),
@@ -173,10 +181,31 @@ check("ctr_pm_lcd_deinit" in susp and "ctr_backlight_display_off(false)" in susp
       "lid suspend does not do backlight -> panel-I2C -> MCU-LCD-power order")
 check("ctr_pm_lcd_init" in body(lid, "ctr_lid_resume", "#endif"),
       "lid resume does not re-init the LCD controllers")
+resume_fn = body(lid, "ctr_lid_resume", "#endif")
+check("was_closed = READ_ONCE(lid->closed)" in resume_fn and
+      "ctr_lid_update(lid)" in resume_fn and
+      resume_fn.find("ctr_lid_update(lid)") <
+      resume_fn.find("ctr_pm_schedule_suspend_retry()"),
+      "lid resume must schedule a retry after an open->closed wake")
+check("ctr_lid_is_closed" in lid and "EXPORT_SYMBOL_GPL(ctr_lid_is_closed)" in lid,
+      "ctr_lid does not export the current shell state for PDN wake arming")
+check("if (closed)\n\t\t\tsleep_mask &= ~(u32)MCU_IRQ_SHELL_OPEN;" in lid and
+      "else\n\t\t\tsleep_mask &= ~(u32)(MCU_IRQ_SHELL_CLOSE |" in lid and
+      "MCU_IRQ_POWER | MCU_IRQ_POWER_HELD" in lid and
+      "MCU_IRQ_HOME | MCU_IRQ_HOME_REL" in lid,
+      "ctr_lid must only unmask shell-open while the lid is closed, and "
+      "must arm shell-close plus buttons for open-lid suspend")
 check("ctr_lid_hw_resume(lid)" in susp and
       susp.find("ctr_lid_hw_resume(lid)") < susp.find("ctr_backlight_display_off"),
       "failed lid suspend must roll back MCU state before blanking the display")
-hw_susp = body(lid, "static int ctr_lid_hw_suspend", "static int ctr_lid_hw_resume")
+check("ctr_lid_sys_pwr_sleep(lid)" in susp and
+      susp.find("ctr_backlight_display_off(true)") <
+      susp.find("ctr_lid_sys_pwr_sleep(lid)"),
+      "ctr_lid_suspend must send the SYS_PWR sleep notice after display off")
+hw_susp = body(lid, "static int ctr_lid_hw_suspend",
+               "static int ctr_lid_sys_pwr_sleep")
+check("regmap_write(lid->map, MCU_REG_SYS_PWR" not in hw_susp,
+      "ctr_lid_hw_suspend must not tell the MCU sleep before the display is off")
 stat_at = hw_susp.find("regmap_read(lid->map, MCU_REG_IRQ_STAT")
 mask_at = hw_susp.find("regmap_write(lid->map, MCU_REG_IRQ_MASK")
 check(0 <= stat_at < mask_at,
@@ -190,6 +219,10 @@ check("ctr_backlight_display_off" in bl and
       "ctr_backlight does not export its display-power helpers")
 check("nintendo,mcu" in bl and "regmap_write(bl->mcu, MCU_REG_LCD_PWR" in bl,
       "ctr_backlight does not use the MCU regmap for display power")
+check("of_find_i2c_device_by_node" in bl and
+      "dev_get_regmap(&mcu_i2c->dev" in bl and
+      "of_find_device_by_node(mcu_np)" not in bl,
+      "ctr_backlight must resolve the MCU regmap through its I2C client")
 check("MCU_LCD_TOP_BL_OFF" in bl and "MCU_LCD_BOT_BL_OFF" in bl and
       "MCU_LCD_TOP_BL_ON" in bl and "MCU_LCD_BOT_BL_ON" in bl,
       "ctr_backlight does not blank/unblank both panels")
@@ -222,12 +255,21 @@ check(0 <= guard_at < stop_at and
 
 # --- pm.c: deep default, wakelock retry, PDN/LCD sequence -------------------
 pm = read(PORT / "kernel" / "arch" / "arm" / "mach-ctr" / "pm.c")
-check("static bool ctr_deep_sleep = true;" in pm and
-      "core_param(ctr_deep_sleep" in pm,
-      "pm.c does not default to deep PDN sleep")
+check("static bool ctr_deep_sleep = false;" in pm and
+      "core_param(ctr_deep_sleep" in pm and
+      "no FCRAM self-refresh" in pm,
+      "pm.c must default to light sleep until PDN can put FCRAM in self-refresh")
 check("ctr_suspend_retry" in pm and "schedule_delayed_work" in pm and
       "ctr_pm_cancel_suspend_request" in pm,
       "pm.c has no wakelock suspend request/retry")
+check("ctr_pm_defer_if_wakelock" in pm and
+      "EXPORT_SYMBOL_GPL(ctr_pm_defer_if_wakelock)" in pm and
+      "PM_SUSPEND_PREPARE" in pm and "NOTIFY_BAD" in pm and
+      "register_pm_notifier" in pm,
+      "pm.c must defer wakelocked suspends before freeze and abort at prepare")
+check("if (ctr_lid_is_closed())" in pm and
+      "wake_src |= PDN_WAKE_SHELL_OPENED" in pm,
+      "pm.c arms shell-open PDN wake even with the lid already open")
 check("PDN_CNT_VRAM_OFF" in pm and "ctr_pm_lcd_deinit" in pm and
       "ctr_pm_lcd_init" in pm and "PDN wake reason" in pm,
       "pm.c deep PDN path lacks VRAM/LCD or wake-reason handling")
@@ -249,8 +291,9 @@ check("ctr_gfx_wake();" in enter[vram_chip:],
 begin = body(pm, "static int ctr_pm_begin(suspend_state_t", "static int ctr_pm_enter(")
 check(".begin\t= ctr_pm_begin" in pm and "static int ctr_pm_begin" in pm,
       "pm.c does not refuse bad suspends in .begin (before CPU hotplug)")
-check("pm_wakelocks_active()" in begin and "ctr_suspend_retry" in begin,
-      "ctr_pm_begin does not refuse a held Android wakelock before hotplug")
+check("pm_wakelocks_active()" in begin and
+      "ctr_pm_defer_if_wakelock" in begin,
+      "ctr_pm_begin does not refuse/defer a held Android wakelock before hotplug")
 check("MCU interrupt pending, not sleeping" in begin and
       "WRITE_ONCE(ctr_suspend_requested, false)" in begin,
       "ctr_pm_begin does not refuse a pending MCU interrupt before hotplug")
@@ -298,6 +341,9 @@ selftest = read(USERLAND / "tests" / "selftest.sh")
 check("clocksource NOT registered" not in selftest and
       'pass "clocksource jiffies (by design' in selftest,
       "selftest still requires the removed ctr_time log line")
+check('woke up \\(screen-off sleep' in selftest and
+      'woke up \\(PDN wake reason' in selftest,
+      "selftest wake-reason greps leave ( unescaped under grep -E")
 
 # Behavioural: the apply script's ctr_time cleanup snippet, run against
 # a fake tree that still has the old entries, must remove all three.

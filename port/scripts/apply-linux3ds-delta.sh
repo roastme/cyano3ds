@@ -3,7 +3,7 @@
 #                           kernel tree (the base Cyano3DS builds on)
 #
 # Usage: apply-linux3ds-delta.sh [kernel-tree]
-#        (default kernel tree: $HOME/p3ds/src/linux-3ds-51122)
+#        (default kernel tree: $HOME/p3ds/src/linux-5.11.22)
 #
 # The Cyano3DS kernel is vanilla Linux 5.11.22 (tag v5.11.22) plus two layers:
 #
@@ -25,7 +25,7 @@
 
 set -euo pipefail
 
-KD="${1:-$HOME/p3ds/src/linux-3ds-51122}"
+KD="${1:-$HOME/p3ds/src/linux-5.11.22}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
 . "$PORT/pins.sh"
 PATCH="$PORT/kernel/patches/linux-3ds-port-5.11-rc2.delta.patch"

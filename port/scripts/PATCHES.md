@@ -88,8 +88,9 @@ drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
 | Script | Applied by | Purpose | Tests |
 | --- | --- | --- | --- |
 | `fix-cm-init-dev-mount.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Disable Android init's `mount("tmpfs", "/dev", ...)`: the port's initramfs already owns `/dev` | `test_patch_idempotence.py` |
-| `fix-cm-init-rc.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Apply the 3DS `init.rc` deltas (`ANDROID_CACHE=/data`, storage mounts and apanic/LMK writes commented out, unusable services dropped, 3DS on init/boot/post-fs + Wi-Fi additions) to the source `init.rc` for cm6/cm7 | `test_patch_idempotence.py` |
-| `fix-cm-sleep.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Route the 3DS shell `EV_SW/SW_LID` through Android's normal sleep/wake (lid close -> `goToSleep` + keyguard, lid open -> keyguard wake; no slider rotation/keyboard side effects) and run `/bin/pre-shutdown` log/data flush from the power menu before `Power.shutdown()` (CM6 Froyo + CM7 Gingerbread) | `test_android_sleep_patches.py` |
+| `fix-cm-init-rc.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Apply the 3DS `init.rc` deltas (`ANDROID_CACHE=/data`, storage mounts and apanic/LMK writes commented out, unusable services dropped, `panic_on_oops=0` and `panic=0` panic hardening, 3DS on init/boot/post-fs + Wi-Fi additions) to the source `init.rc` for cm6/cm7 | `test_patch_idempotence.py` |
+| `fix-cm-display.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Per-package display orientation override (`persist.cyano3ds.rotmap`) in `WindowManagerService` (plus Froyo's `PhoneWindowManager` reverse-portrait rotation), fixing legacy games such as Sonic Unleashed v3.1.2 that render 180 degrees inverted on the 3DS natural-landscape panel | `test_cm_display.py` |
+| `fix-cm-sleep.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Route the 3DS shell `EV_SW/SW_LID` through Android's normal sleep/wake (lid close -> `goToSleep` + keyguard, lid open -> keyguard wake; no slider rotation/keyboard side effects), run `/bin/pre-shutdown` log/data flush from the power menu before `Power.shutdown()`, and restore legacy short-press clean power-off via `cyano3ds_power_key` (default `shutdown`; `android` keeps Android's power button) (CM6 Froyo + CM7 Gingerbread) | `test_android_sleep_patches.py` |
 | `fix-cm6-audio.py` | `apply-cm6-device.sh` | Audio HAL routing for Froyo | — |
 | `fix-cm6-camera.py` | `apply-cm6-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Froyo's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm6-ime.py` | `apply-cm6-device.sh` | Always use the inline IME (framework source; landscape fullscreen-extract eats keystrokes) | `test_patch_idempotence.py` |
@@ -100,6 +101,7 @@ drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
 | `fix-cm7-camera.py` | `apply-cm7-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Gingerbread's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm7-ime.py` | `apply-cm7-device.sh` | Always use the inline IME | — |
 | `fix-cm7-installd-dexopt-root.py` | `apply-cm7-device.sh` | Keep the dexopt child as root | — |
+| `fix-cm7-settings.py` | `apply-cm7-device.sh` | Add the Cyano3DS settings screen (`Cyano3DS.java`, preference XML/strings, main Settings entry and manifest activity) backed by `Settings.System` `cyano3ds_*` keys, including `cyano3ds_power_key` (legacy power-off vs Android power button) | `test_cm7_settings.py` |
 | `fix-cm7-theme-manager-gid.py` | `apply-cm7-device.sh` | Set the DRM theme permission gid | — |
 | `fix-cm7-throttle.py` | `apply-cm7-device.sh` | Stop ThrottleService killing `system_server` | — |
 | `fix-cm7-wifi.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | In-tree ath6kl WEXT Wi-Fi HAL | — |

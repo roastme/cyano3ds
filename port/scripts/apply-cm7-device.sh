@@ -60,7 +60,7 @@ else:
     print("    common.mk: already patched")
 PY
 
-say "3/5  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid, su, init, camera)"
+say "3/5  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid, su, init, camera, settings UI, display)"
 # --- Wi-Fi HAL -------------------------------------------------------------
 # The 3DS driver is built into zImage, so the stock HAL's insmod() always fails
 # and WifiService reports "Failed to load Wi-Fi driver" (Settings -> "Error").
@@ -121,6 +121,11 @@ python3 "$REPO/port/scripts/fix-cm7-camera.py" "$CM7_DIR"
 # lid -> normal Android sleep/wake (EV_SW/SW_LID is now reported by the
 # kernel), and a final log/data flush from the power menu before shutdown.
 python3 "$REPO/port/scripts/fix-cm-sleep.py" "$CM7_DIR" cm7
+# Settings screen for the Settings.System cyano3ds_* keys read by the boot
+# init (display, timeout, animation, JIT, log level, diag, sleep, actions).
+python3 "$REPO/port/scripts/fix-cm7-settings.py" "$CM7_DIR"
+# per-package display orientation override (Sonic Unleashed 180-degree flip)
+python3 "$REPO/port/scripts/fix-cm-display.py" "$CM7_DIR" cm7
 
 say "4/5  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"

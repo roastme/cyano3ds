@@ -774,7 +774,13 @@ with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
     write(root, "include/linux/suspend.h", "#endif /* _LINUX_SUSPEND_H */\n")
     write(root, "kernel/power/main.c",
-          "\tstate = decode_state(buf, n);\n\tif (state < PM_SUSPEND_MAX) {}\n")
+          "\tstate = decode_state(buf, n);\n"
+          "\tif (state < PM_SUSPEND_MAX) {\n"
+          "\t\tif (state == PM_SUSPEND_MEM)\n"
+          "\t\t\tstate = mem_sleep_current;\n"
+          "\n"
+          "\t\terror = pm_suspend(state);\n"
+          "\t}\n")
     write(root, "drivers/platform/nintendo3ds/mcu/intc.c",
           "\t//REGMAP_IRQ_REG_LINE(8, 8), // charger removed\n"
           "\t//REGMAP_IRQ_REG_LINE(9, 8), // charger plugged in\n"
@@ -798,6 +804,41 @@ with tempfile.TemporaryDirectory() as td:
           "#include <linux/platform_device.h>\n"
           "struct ctr_i2c {\n\tunsigned irq;\n\tvoid __iomem *base;\n\n"
           "\twait_queue_head_t wq;\n\tstruct i2c_adapter adap;\n};\n"
+          "static int ctr_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,\n"
+          "\t\t\t       int num)\n{\n"
+          "\tint i, plen, err;\n"
+          "\tstruct i2c_msg *msg;\n"
+          "\tstruct ctr_i2c *i2c = container_of(adap, struct ctr_i2c, adap);\n"
+          "\n"
+          "\tif (!num)\n"
+          "\t\treturn 0;\n"
+          "\n"
+          "\tfor (i = 0; i < num; i++) {\n"
+          "\t\tmsg = &msgs[i];\n"
+          "\t\tif (!(msg->flags & I2C_M_NOSTART)) {\n"
+          "\t\t\terr = ctr_i2c_select_device(i2c, msg, msg->len == 0);\n"
+          "\t\t\tif (err)\n"
+          "\t\t\t\treturn i ? i : err;\n"
+          "\t\t}\n"
+          "\t\tif (msg->len != 0) {\n"
+          "\t\t\tbool last = i == (num - 1);\n"
+          "\t\t\tif (msg->flags & I2C_M_RD) {\n"
+          "\t\t\t\tplen = ctr_i2c_msg_read(i2c, msg->buf, msg->len,\n"
+          "\t\t\t\t\t\t\tlast);\n"
+          "\t\t\t} else {\n"
+          "\t\t\t\tplen = ctr_i2c_msg_write(i2c, msg->buf,\n"
+          "\t\t\t\t\t\t\t msg->len, last);\n"
+          "\t\t\t}\n"
+          "\n"
+          "\t\t\tif (plen != msg->len)\n"
+          "\t\t\t\treturn i ? i : (plen < 0 ? plen : -EIO);\n"
+          "\t\t}\n"
+          "\t}\n"
+          "\n"
+          "\treturn num;\n"
+          "}\n"
+          "\t\tif (!(ctr_i2c_read_cnt(i2c) & I2C_CNT_ERRACK))\n"
+          "\t\t\treturn i ? i : ctr_i2c_abort(i2c);\n"
           "\tadap->algo_data\t= i2c;\n"
           "static int ctr_i2c_remove(struct platform_device *pdev)\n"
           "{\n\tstruct ctr_i2c *i2c = platform_get_drvdata(pdev);\n"
@@ -830,18 +871,54 @@ with tempfile.TemporaryDirectory() as td:
     p_i2c = root / "drivers/platform/nintendo3ds/ctr_i2c.c"
     s = p_i2c.read_text()
     check("platform_get_resource(pdev" in s and
-          "res->start == 0x10148000" in s,
-          "ctr_i2c.c panel bus lookup does not match MMIO 0x10148000")
+          "res->start == 0x10144000" in s and
+          "res->start == 0x10148000" not in s,
+          "ctr_i2c.c panel bus lookup does not match bus 2 (0x10144000)")
     check("i2c@10144000" not in s and "strcmp(dev->of_node->name" not in s,
           "ctr_i2c.c still matches the stale DT node name")
-    # Repair an already-patched tree carrying the old wrong bus lookup.
+    check("cyano3ds: retry a NAKed I2C transfer" in s and
+          "tries = 8" in s and "goto retry;" in s,
+          "ctr_i2c.c does not retry a transient NAKed transfer")
+    s = (root / "include/linux/suspend.h").read_text()
+    check("ctr_pm_defer_if_wakelock" in s and
+          "ctr_pm_cancel_suspend_request" in s and
+          "ctr_pm_schedule_suspend_retry" in s,
+          "suspend.h is missing the wakelock deferral/retry helper declaration")
+    s = (root / "kernel/power/main.c").read_text()
+    check("ctr_pm_defer_if_wakelock()" in s and
+          "ctr_pm_cancel_suspend_request" in s and
+          'sysfs_streq(buf, "on")' in s and
+          "state == PM_SUSPEND_ON" not in s,
+          "state_store must match literal on and defer mem on wakelocks")
+    # Repair an already-patched tree carrying the old wrong bus lookup and
+    # the old suspend.h/state_store patches.
     cur = p_i2c.read_text()
-    a = cur.index("\t/* The LCD panels are on I2C bus 2")
+    a = cur.index("\t/* The LCD panels are on 3dbrew I2C bus 2")
     b = cur.index("static int ctr_i2c_remove")
     old_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
                "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
                "\t\tctr_i2c_bus2 = adap;\n")
     p_i2c.write_text(cur[:a] + old_bus + cur[b:])
+    p_susp = root / "include/linux/suspend.h"
+    susp_txt = p_susp.read_text()
+    susp_txt = susp_txt.replace("bool ctr_pm_defer_if_wakelock(void);\n", "")
+    susp_txt = susp_txt.replace(
+        "static inline bool ctr_pm_defer_if_wakelock(void) { return false; }\n", "")
+    susp_txt = susp_txt.replace("void ctr_pm_schedule_suspend_retry(void);\n", "")
+    susp_txt = susp_txt.replace(
+        "static inline void ctr_pm_schedule_suspend_retry(void) {}\n", "")
+    p_susp.write_text(susp_txt)
+    p_main = root / "kernel/power/main.c"
+    main_txt = p_main.read_text()
+    old_defer = ("\t\t/* cyano3ds: a held Android wakelock must not reach\n"
+                 "\t\t * pm_suspend(): suspend_prepare() freezes userspace before\n"
+                 "\t\t * the platform .begin() can refuse.  Defer instead. */\n"
+                 "\t\tif (state == PM_SUSPEND_MEM && ctr_pm_defer_if_wakelock())\n"
+                 "\t\t\terror = 0;\n"
+                 "\t\telse\n"
+                 "\t\t\terror = pm_suspend(state);\n")
+    main_txt = main_txt.replace(old_defer, "\t\terror = pm_suspend(state);\n")
+    p_main.write_text(main_txt)
     repaired = []
     for attempt in (1, 2):
         r = run(["python3", "-", str(root)], input=py, timeout=30)
@@ -853,13 +930,16 @@ with tempfile.TemporaryDirectory() as td:
           "phone-sleep repair changed files on its second run")
     s = p_i2c.read_text()
     check("platform_get_resource(pdev" in s and
-          "res->start == 0x10148000" in s and
+          "res->start == 0x10144000" in s and
+          "res->start == 0x10148000" not in s and
           "strcmp(dev->of_node->name" not in s and "i2c@10144000" not in s,
           "phone-sleep block did not repair the old ctr_i2c bus lookup")
-    s = (root / "kernel/power/main.c").read_text()
-    check("ctr_pm_cancel_suspend_request" in s and
-          'sysfs_streq(buf, "on")' in s and
-          "state == PM_SUSPEND_ON" not in s,
-          "state_store must match a literal on, not decode_state()'s fallback")
+    s = p_susp.read_text()
+    check("ctr_pm_defer_if_wakelock" in s and
+          "ctr_pm_schedule_suspend_retry" in s,
+          "phone-sleep block did not repair the old suspend.h declarations")
+    s = p_main.read_text()
+    check("ctr_pm_defer_if_wakelock()" in s,
+          "phone-sleep block did not repair the old state_store deferral")
 
 done()

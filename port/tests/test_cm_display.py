@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Per-package display orientation override (issue #12, Sonic Unleashed).
+
+Sonic Unleashed v3.1.2 declares portrait but rotates its own canvas, so on
+the 3DS natural-landscape 320x240 panel CM's ROTATION_90 portrait mapping
+leaves the game 180 degrees upside-down.  The generic fix is a per-package
+override (persist.cyano3ds.rotmap) in WindowManagerService, wired into the
+CM6/CM7 source patchers, with Sonic's package mapped to reversePortrait by
+default.  Property names are capped at 31 chars by Android's property service.
+"""
+import pathlib
+import subprocess
+import tempfile
+
+from t3ds import *
+
+WMS_REL = ("frameworks/base/services/java/com/android/server/"
+           "WindowManagerService.java")
+PWM_CM6_REL = ("frameworks/policies/base/phone/com/android/internal/policy/impl/"
+               "PhoneWindowManager.java")
+
+WMS_FIXTURE = """package com.android.server;
+import android.content.pm.ActivityInfo;
+import android.os.SystemProperties;
+class WindowManagerService {
+    int computeForcedAppOrientationLocked() {
+        int req = getOrientationFromWindowsLocked();
+        if (req == ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) {
+            req = getOrientationFromAppTokensLocked();
+        }
+        return req;
+    }
+}
+"""
+
+PWM_CM6_FIXTURE = """package com.android.internal.policy.impl;
+public class PhoneWindowManager {
+    int mLandscapeRotation = -1;
+    int mPortraitRotation = -1;
+    public int rotationForOrientationLw(int orientation, int lastRotation,
+            boolean displayEnabled) {
+        if (mPortraitRotation < 0) {
+            Display d = ((WindowManager)mContext.getSystemService(Context.WINDOW_SERVICE))
+                    .getDefaultDisplay();
+            if (d.getWidth() > d.getHeight()) {
+                mPortraitRotation = Surface.ROTATION_90;
+                mLandscapeRotation = Surface.ROTATION_0;
+            } else {
+                mPortraitRotation = Surface.ROTATION_0;
+                mLandscapeRotation = Surface.ROTATION_90;
+            }
+        }
+        synchronized (mLock) {
+            switch (orientation) {
+                case ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE:
+                    return mLandscapeRotation;
+                case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:
+                    return mPortraitRotation;
+            }
+            return Surface.ROTATION_0;
+        }
+    }
+}
+"""
+
+
+def write(root, rel, text):
+    path = root / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+    return path
+
+
+def run_patcher(root, flavor):
+    return subprocess.run(
+        ["python3", str(SCRIPTS / "fix-cm-display.py"), str(root), flavor],
+        capture_output=True, text=True, check=False)
+
+
+for flavor, rev in (("cm7", "ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT"),
+                    ("cm6", "9 /* SCREEN_ORIENTATION_REVERSE_PORTRAIT */")):
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        wms = write(root, WMS_REL, WMS_FIXTURE)
+        if flavor == "cm6":
+            pwm = write(root, PWM_CM6_REL, PWM_CM6_FIXTURE)
+        r1 = run_patcher(root, flavor)
+        check(r1.returncode == 0, f"fix-cm-display.py {flavor} failed: {r1.stderr}")
+        s1 = read(wms)
+        check("[3ds] per-package orientation override" in s1,
+              f"fix-cm-display.py {flavor}: no [3ds] marker")
+        check("cyano3dsOrientationOverrideLocked(req)" in s1,
+              f"fix-cm-display.py {flavor}: computeForcedAppOrientationLocked not patched")
+        check('SystemProperties.get("persist.cyano3ds.rotmap", "")' in s1,
+              f"fix-cm-display.py {flavor}: no rotmap property read")
+        check('"reversePortrait".equals(mode)' in s1 and rev in s1,
+              f"fix-cm-display.py {flavor}: reversePortrait mapping missing")
+        check("ws.mAttrs.packageName" in s1 and "mAppTokens.size()" in s1,
+              f"fix-cm-display.py {flavor}: no top app package lookup")
+        if flavor == "cm6":
+            p = read(pwm)
+            check("mUpsideDownRotation = Surface.ROTATION_270;" in p
+                  and "mUpsideDownRotation = Surface.ROTATION_180;" in p
+                  and "return mUpsideDownRotation;" in p,
+                  "fix-cm-display.py cm6: PhoneWindowManager lacks reverse portrait")
+        r2 = run_patcher(root, flavor)
+        check(r2.returncode == 0, f"fix-cm-display.py {flavor} second run failed: {r2.stderr}")
+        check(read(wms) == s1, f"fix-cm-display.py {flavor} is not idempotent")
+        if flavor == "cm6":
+            check(read(pwm) == p, "fix-cm-display.py cm6 PWM is not idempotent")
+
+# Default rotmap property: short enough for Android's 31-char name limit,
+# present in the shipped system.prop files for both CM flavors.
+SONIC = "com.gameloft.android.GAND.GloftSOUN.EN"
+for rel in ("port/userland/device/nintendo3ds/system.prop",
+            "port/userland/device-cm6/ctr/system.prop"):
+    prop = read(REPO / rel)
+    entry = f"persist.cyano3ds.rotmap={SONIC}=reversePortrait"
+    check(entry in prop, f"{rel}: default Sonic orientation override missing")
+check(len("persist.cyano3ds.rotmap") <= 31,
+      "persist.cyano3ds.rotmap exceeds Android's 31-char property name limit")
+check(len(f"{SONIC}=reversePortrait") <= 91,
+      "default rotmap value exceeds Android's 91-char property value limit")
+
+# Source scan fails fast when patchers were not applied.
+for flavor in ("cm6", "cm7"):
+    with tempfile.TemporaryDirectory() as td:
+        root = pathlib.Path(td)
+        write(root, WMS_REL, WMS_FIXTURE)
+        write(root, "system/core/rootdir/init.rc", "on init\n    start servicemanager\n")
+        write(root, "system/extras/su/activity.cpp", "int main() { return 0; }\n")
+        r = subprocess.run(["python3", str(SCRIPTS / "scan-cm-source.py"),
+                            str(root), flavor], capture_output=True, text=True)
+        check(r.returncode != 0 and "orientation override" in r.stdout,
+              f"scan-cm-source.py {flavor} does not require the display patch")
+
+done()

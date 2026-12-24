@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""fix-cm-sleep.py: lid sleep/wake + clean-shutdown source patches for CM6/CM7.
+"""fix-cm-sleep.py: lid sleep/wake, legacy power key, clean shutdown (CM6/CM7).
 
 Builds minimal fake CM6 (Froyo) and CM7 (Gingerbread) trees holding the stock
 PhoneWindowManager / ShutdownThread anchors, runs fix-cm-sleep.py twice to
@@ -129,11 +129,46 @@ STOCK_CM6_LID = (
 STOCK_CM6_READLID = STOCK_CM7_READLID.replace(
     "getSwitchState(SW_LID)", "getSwitchState(RawInputEvent.SW_LID)")
 
+# Stock power-key entry points and the keyguardActive anchor used by the
+# legacy power button gate (verbatim from the CM7 / CM6 trees).
+STOCK_CM7_INTERCEPT_START = (
+    "    /** {@inheritDoc} */\n"
+    "    @Override\n"
+    "    public int interceptKeyBeforeQueueing(long whenNanos, int action, int flags,\n"
+    "            int keyCode, int scanCode, int policyFlags, boolean isScreenOn) {\n"
+)
+STOCK_CM7_KEYGUARD = (
+    "        // This will prevent any keys other than the power button from waking the screen\n"
+    "        // when the keyguard is hidden by another activity.\n"
+    "        final boolean keyguardActive = (isScreenOn ?\n"
+    "                                        mKeyguardMediator.isShowingAndNotHidden() :\n"
+    "                                        mKeyguardMediator.isShowing());\n"
+)
+STOCK_CM6_INTERCEPT_START = (
+    "    /** {@inheritDoc} */\n"
+    "    public int interceptKeyTq(RawInputEvent event, boolean screenIsOn) {\n"
+)
+STOCK_CM6_KEYGUARD = (
+    "        // This will prevent any keys other than the power button from waking the screen\n"
+    "        // when the keyguard is hidden by another activity.\n"
+    "        final boolean keyguardActive = (screenIsOn ?\n"
+    "                                        mKeyguardMediator.isShowingAndNotHidden() :\n"
+    "                                        mKeyguardMediator.isShowing());\n"
+)
+# Small marker lines from the untouched stock Android power key handling;
+# they must survive the legacy gate so "android" mode still works.
+STOCK_CM7_POWER = "                    interceptPowerKeyDown(!isScreenOn || hungUp);\n"
+STOCK_CM6_POWER = "                        mShouldTurnOffOnKeyUp = true;\n"
+
 STOCK_PWM = {
     "cm7": (STOCK_CM7_LID + "\n" + STOCK_CM7_READLID + "\n"
-            + STOCK_ADJUST + "\n" + STOCK_UPDATE + "\n"),
+            + STOCK_ADJUST + "\n" + STOCK_UPDATE + "\n"
+            + STOCK_CM7_INTERCEPT_START + STOCK_CM7_KEYGUARD + "\n"
+            + STOCK_CM7_POWER),
     "cm6": (STOCK_CM6_LID + "\n" + STOCK_CM6_READLID + "\n"
-            + STOCK_ADJUST + "\n" + STOCK_UPDATE + "\n"),
+            + STOCK_ADJUST + "\n" + STOCK_UPDATE + "\n"
+            + STOCK_CM6_INTERCEPT_START + STOCK_CM6_KEYGUARD + "\n"
+            + STOCK_CM6_POWER),
 }
 
 
@@ -166,7 +201,7 @@ for flavor in ("cm6", "cm7"):
               "%s: fix-cm-sleep.py failed on stock tree: %s %s"
               % (flavor, r1.stdout, r1.stderr))
         pwm1, st1 = pwm.read_bytes(), st.read_bytes()
-        for marker in (fix.LID_SLEEP, fix.LID_CONFIG):
+        for marker in (fix.LID_SLEEP, fix.LID_CONFIG, fix.POWER_KEY):
             check(marker in pwm.read_text(),
                   "%s: PhoneWindowManager lacks marker %s" % (flavor, marker))
         check(fix.SHUTDOWN in st.read_text(),
@@ -176,6 +211,46 @@ for flavor in ("cm6", "cm7"):
               "%s: lid close does not call goToSleep" % flavor)
         check("mKeyguardMediator.doLidChangeTq(" not in pwm_text,
               "%s: lid handler still calls doLidChangeTq" % flavor)
+
+        # Legacy power button: read cyano3ds_power_key on every key event,
+        # default to shutdown when null or not "android", and launch
+        # /bin/pre-shutdown once on a background thread.
+        check('Settings.System.getString(\n'
+              '                mContext.getContentResolver(), "cyano3ds_power_key")'
+              in pwm_text,
+              "%s: PhoneWindowManager does not read cyano3ds_power_key" % flavor)
+        check('return !"android".equals(mode);' in pwm_text,
+              "%s: legacy power key is not the default" % flavor)
+        check('&& cyano3dsLegacyPowerKey()' in pwm_text
+              and 'return 0;' in pwm_text
+              and ('mPowerKeyHandled = true;' if flavor == "cm7"
+                   else 'mShouldTurnOffOnKeyUp = false;') in pwm_text,
+              "%s: legacy power key does not bypass Android power handling"
+              % flavor)
+        check('mCyano3dsPowerShutdownStarted' in pwm_text
+              and 'new Thread(new Runnable()' in pwm_text
+              and 'Runtime.getRuntime().exec("/bin/pre-shutdown")' in pwm_text,
+              "%s: legacy power key does not launch pre-shutdown once in a "
+              "background thread" % flavor)
+        intercept_decl = pwm_text.index(
+            "public int interceptKeyBeforeQueueing" if flavor == "cm7"
+            else "public int interceptKeyTq")
+        helper_decl = pwm_text.index(
+            "private boolean cyano3dsLegacyPowerKey()")
+        check(helper_decl < intercept_decl,
+              "%s: power key helper methods are nested inside "
+              "interceptKey* (invalid Java)" % flavor)
+        check(pwm_text.count("private boolean cyano3dsLegacyPowerKey()") == 1
+              and pwm_text.count("private void cyano3dsStartPowerShutdown()") == 1,
+              "%s: power key helper methods duplicated" % flavor)
+        stock_power = (STOCK_CM7_POWER if flavor == "cm7" else STOCK_CM6_POWER)
+        check(stock_power in pwm_text,
+              "%s: stock Android power key handling was removed" % flavor)
+        gate_line = ("keyCode == KeyEvent.KEYCODE_POWER && "
+                     "cyano3dsLegacyPowerKey()" if flavor == "cm7"
+                     else "event.keycode == KeyEvent.KEYCODE_POWER")
+        check(gate_line in pwm_text,
+              "%s: legacy power key gate does not match %s" % (flavor, gate_line))
         st_text = st.read_text()
         check("Runtime.getRuntime().exec(\"/bin/pre-shutdown\")" in st_text,
               "%s: no pre-shutdown exec in ShutdownThread" % flavor)
@@ -212,7 +287,9 @@ for flavor in ("cm6", "cm7"):
             before = run_scan(sd, flavor)
             check(before.returncode != 0,
                   "%s: scan accepted an unpatched sleep tree" % flavor)
-            check(fix.LID_SLEEP in before.stdout or fix.SHUTDOWN in before.stdout,
+            check(fix.LID_SLEEP in before.stdout
+                  or fix.POWER_KEY in before.stdout
+                  or fix.SHUTDOWN in before.stdout,
                   "%s: scan did not report the new sleep markers: %s"
                   % (flavor, before.stdout))
             patched = run_fix(sd, flavor)
@@ -235,6 +312,16 @@ for flavor in ("cm6", "cm7"):
                   "%s: fix accepted an unknown lid anchor" % flavor)
             check(bpwm.read_bytes() == b1 and bst.read_bytes() == b2,
                   "%s: unknown anchor still wrote files" % flavor)
+        with tempfile.TemporaryDirectory(prefix="cm-badpower-%s-" % flavor) as bd:
+            bpwm, bst = write_stock_tree(bd, flavor)
+            bpwm.write_text(bpwm.read_text().replace(
+                "final boolean keyguardActive", "final boolean keyguardInactive"))
+            b1, b2 = bpwm.read_bytes(), bst.read_bytes()
+            bad = run_fix(bd, flavor)
+            check(bad.returncode != 0,
+                  "%s: fix accepted an unknown power key anchor" % flavor)
+            check(bpwm.read_bytes() == b1 and bst.read_bytes() == b2,
+                  "%s: unknown power key anchor still wrote files" % flavor)
         with tempfile.TemporaryDirectory(prefix="cm-missing-%s-" % flavor) as md:
             missing = run_fix(md, flavor)
             check(missing.returncode != 0,

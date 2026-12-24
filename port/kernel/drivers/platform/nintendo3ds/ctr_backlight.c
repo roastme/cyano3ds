@@ -47,6 +47,7 @@
  */
 
 #include <linux/backlight.h>
+#include <linux/i2c.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -285,6 +286,10 @@ static int ctr_bl_power(struct ctr_backlight *bl, bool on, bool deep)
 					first_err = ret;
 				} else {
 					bl->blanked = true;
+					/* The MCU acknowledges the rail switch
+					 * after ~20 ms; let it land before the
+					 * PWM stops or PDN sleep starts. */
+					msleep(20);
 				}
 			} else {
 				/* PWM-only mode: no MCU rails to power down. */
@@ -310,6 +315,7 @@ static int ctr_bl_power(struct ctr_backlight *bl, bool on, bool deep)
 					first_err = ret;
 			} else {
 				bl->lcd_power_off = true;
+				msleep(20);
 			}
 		}
 	}
@@ -429,7 +435,7 @@ static int ctr_bl_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct ctr_backlight *bl;
 	struct device_node *mcu_np;
-	struct platform_device *mcu_pdev;
+	struct i2c_client *mcu_i2c;
 	struct resource *res;
 	unsigned int power = 0;
 	int i, ret;
@@ -442,17 +448,20 @@ static int ctr_bl_probe(struct platform_device *pdev)
 	mutex_init(&bl->lock);
 
 	/*
-	 * The MCU is a simple-mfd I2C device: its regmap hangs off the parent
-	 * device, which is what dev_get_regmap() on the children resolves.  A
-	 * missing phandle/regmap is only a warning: the PWM still works and a
+	 * The MCU is a simple-mfd I2C client (mcu@25 on i2c@10144000), not a
+	 * platform device: its regmap hangs off the i2c client's device, which
+	 * is what dev_get_regmap() on the other MCU children resolves through
+	 * dev->parent.  of_find_device_by_node() only walks the platform bus
+	 * and always missed it, leaving bl->mcu NULL (PWM-only, no LCD rails).
+	 * A missing phandle/regmap is only a warning: the PWM still works and a
 	 * boot without userspace keeps exactly what the firmware set up.
 	 */
 	mcu_np = of_parse_phandle(dev->of_node, "nintendo,mcu", 0);
 	if (mcu_np) {
-		mcu_pdev = of_find_device_by_node(mcu_np);
-		if (mcu_pdev) {
-			bl->mcu = dev_get_regmap(&mcu_pdev->dev, NULL);
-			put_device(&mcu_pdev->dev);
+		mcu_i2c = of_find_i2c_device_by_node(mcu_np);
+		if (mcu_i2c) {
+			bl->mcu = dev_get_regmap(&mcu_i2c->dev, NULL);
+			put_device(&mcu_i2c->dev);
 		}
 		of_node_put(mcu_np);
 		/* The MFD/I2C client may not have probed yet: try again later. */

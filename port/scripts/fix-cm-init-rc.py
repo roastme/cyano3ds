@@ -12,8 +12,11 @@
 # build-cm9-source.sh, per flavor:
 #
 #   cm6: ANDROID_CACHE=/data; comment yaffs2/yfs2/rootfs-remount mounts
-#        and apanic copy/writes; servicemanager runs as root, not
-#        critical; append the Froyo 3DS on init/on boot + Wi-Fi services.
+#        and apanic copy/writes; force panic_on_oops=0 (so an oops cannot
+#        kill kmsgdump before it streams the oops head to the card) and
+#        panic=0 (no reboot loop on a fatal panic); servicemanager runs as
+#        root, not critical; append the Froyo 3DS on init/on boot + Wi-Fi
+#        services.
 #        (The former CM6 mount regexes used ^\s*, which also swallowed
 #        the preceding blank line and left the rootfs-remount and
 #        apanic_threads lines active; this script anchors on [ \t] only,
@@ -55,6 +58,11 @@ CM6_ADDITIONS = '''
 # ---------------------------------------------------------------------------
 
 on init
+    # [3ds] keep oopses non-fatal so kmsgdump can stream the oops head
+    # to the card, and never auto-reboot on a panic: leave the diagnostic
+    # screen and card logs intact so a clean POWER press recovers.
+    write /proc/sys/kernel/panic_on_oops 0
+    write /proc/sys/kernel/panic 0
     # Android kernel interfaces.  /dev/binder and /dev/ashmem are misc devices
     # and the port's initramfs already created them; keep them world-accessible
     # for zygote's non-root GC mark-stack open.
@@ -125,6 +133,11 @@ CM7_ADDITIONS = '''
 # ---------------------------------------------------------------------------
 
 on init
+    # [3ds] keep oopses non-fatal so kmsgdump can stream the oops head
+    # to the card, and never auto-reboot on a panic: leave the diagnostic
+    # screen and card logs intact so a clean POWER press recovers.
+    write /proc/sys/kernel/panic_on_oops 0
+    write /proc/sys/kernel/panic 0
     chmod 0666 /dev/binder
     chmod 0666 /dev/ashmem
     chown system log /dev/log/main
@@ -217,6 +230,11 @@ CM9_ADDITIONS = '''
 # ---------------------------------------------------------------------------
 
 on init
+    # [3ds] keep oopses non-fatal so kmsgdump can stream the oops head
+    # to the card, and never auto-reboot on a panic: leave the diagnostic
+    # screen and card logs intact so a clean POWER press recovers.
+    write /proc/sys/kernel/panic_on_oops 0
+    write /proc/sys/kernel/panic 0
     chmod 0666 /dev/binder
     chmod 0666 /dev/ashmem
     chown system log /dev/log/main
@@ -276,6 +294,33 @@ service dhcpcd_wlan0 /system/bin/dhcpcd -dd -f /system/etc/dhcpcd/dhcpcd.conf wl
 
 def comment(m):
     return "# [3ds] " + m.group(0)
+
+
+PANIC_OOPS = re.compile(
+    r'(?m)^([ \t]*)(?:# \[3ds\] [^\n]*\n\1)?'
+    r'write[ \t]+/proc/sys/kernel/panic_on_oops[ \t]+([01])[ \t]*$')
+
+
+def fix_panic_on_oops(s):
+    """Never turn an oops into a panic (panic_on_oops=0).
+
+    AOSP/CM init.rc sets panic_on_oops=1.  On the 3DS the only log channel
+    is the SD card, written by the kmsgdump userspace reader: an immediate
+    panic stops every writer before the oops head reaches kmsg-oops.txt,
+    leaving only the scrolled-off tail of the top-screen console.  Keep the
+    oops non-fatal so the full dump is captured durably; genuine panics
+    still stop the machine with the panic screen visible for diagnosis.
+    Idempotent: a line already at 0 (and its comment) is left untouched.
+    """
+    def repl(m):
+        if m.group(2) == "0":
+            return m.group(0)
+        ind = m.group(1)
+        return (ind + "# [3ds] oops must not panic before kmsgdump"
+                " streams the dump to the card\n"
+                + ind + "write /proc/sys/kernel/panic_on_oops 0")
+
+    return PANIC_OOPS.sub(repl, s)
 
 
 def fix_servicemanager(s, drop_services=(), fix_media=False):
@@ -348,6 +393,7 @@ def drop_empty_actions(s):
 def transform_cm6(s):
     s = s.replace('export ANDROID_CACHE /cache',
                   'export ANDROID_CACHE /data')
+    s = fix_panic_on_oops(s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+yaffs2[ \t]+.*$', comment, s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+yfs2[ \t]+.*$', comment, s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+rootfs[ \t]+rootfs[ \t]+/[ \t]+ro[ \t]+remount[ \t]*$',
@@ -362,6 +408,7 @@ def transform_cm6(s):
 def transform_cm7(s):
     s = s.replace('export ANDROID_CACHE /cache',
                   'export ANDROID_CACHE /data')
+    s = fix_panic_on_oops(s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+yaffs2[ \t]+.*$', comment, s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+yfs2[ \t]+.*$', comment, s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+ext4[ \t]+.*$', comment, s)
@@ -386,6 +433,7 @@ def transform_cm7(s):
 
 
 def transform_cm9(s):
+    s = fix_panic_on_oops(s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+(yaffs2|yfs2|ext4|squashfs)[ \t]+.*$',
                comment, s)
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+rootfs[ \t]+rootfs[ \t]+/[ \t]+ro[ \t]+remount[ \t]*$',

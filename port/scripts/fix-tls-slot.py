@@ -23,7 +23,7 @@ import os
 import pathlib
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-3ds"))
+kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
 legacy = os.environ.get("CYANO3DS_LEGACY_KUSER_TLS") == "1"
 p = kd / "arch/arm/include/asm/tls.h"
 s = p.read_text()

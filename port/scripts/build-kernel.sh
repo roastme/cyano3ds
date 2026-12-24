@@ -2,7 +2,7 @@
 # build-kernel.sh - configure and build the Cyano3DS (CM7.2) capable 3DS kernel
 #
 # Usage: build-kernel.sh [kernel-tree] [dist-dir]
-#        defaults: $HOME/p3ds/src/linux-3ds  <repo>/out
+#        defaults: $HOME/p3ds/src/linux-5.11.22  <repo>/out
 #
 # Produces (in dist/):
 #   zImage                    - Linux kernel, loaded by firm_linux_loader
@@ -15,9 +15,20 @@ set -euo pipefail
 
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$PORT/.." && pwd)"
-KD="${1:-${KD:-$HOME/p3ds/src/linux-3ds}}"
+KD="${1:-${KD:-$HOME/p3ds/src/linux-5.11.22}}"
 OUT="${2:-${OUT:-$REPO/out}}"
 DEF=nintendo3ds_android_defconfig
+
+# Hard guard: never build the quarantined 5.11.0-rc1 tree by mistake.
+[ -f "$KD/Makefile" ] || { echo "error: no kernel tree at $KD" >&2; exit 1; }
+base="$(awk '/^VERSION *=/ {v=$3} /^PATCHLEVEL *=/ {p=$3} /^SUBLEVEL *=/ {s=$3} /^EXTRAVERSION *=/ {e=$3} END {print v "." p "." s e}' "$KD/Makefile")"
+if [ "$base" != "5.11.22" ]; then
+	echo "error: kernel tree $KD is $base, expected 5.11.22" >&2
+	echo "       start from a vanilla linux-5.11.22 tree and run" >&2
+	echo "       port/scripts/apply-linux3ds-delta.sh \"$KD\" first" >&2
+	exit 1
+fi
+echo "==> kernel base $base in $KD"
 
 # Resolve OUT to an absolute path before cd'ing into the kernel tree; a
 # relative OUT ("out") would otherwise resolve inside $KD, not the caller.
@@ -249,6 +260,32 @@ make olddefconfig >/dev/null
 
 echo "==> building kernel + device trees"
 make -j"$(nproc)" zImage dtbs
+
+# Verify the artifacts actually came from 5.11.22, not a stale rc1 vmlinux.
+built="$(make -s kernelrelease)"
+vline="$(strings vmlinux | grep -m1 '^Linux version ' || true)"
+echo "==> resolved kernel version: $base; built kernelrelease: $built"
+echo "==> $vline"
+case "$built" in
+5.11.22*) ;;
+*)
+	echo "error: kernelrelease '$built' is not 5.11.22 in $KD" >&2
+	exit 1
+	;;
+esac
+case "$vline" in
+*"Linux version 5.11.22"*) ;;
+*)
+	echo "error: vmlinux does not report 'Linux version 5.11.22' in $KD" >&2
+	exit 1
+	;;
+esac
+case "$vline" in
+*"5.11.0-rc1"*)
+	echo "error: vmlinux still reports 5.11.0-rc1 in $KD; rebuild from vanilla 5.11.22" >&2
+	exit 1
+	;;
+esac
 
 mkdir -p "$OUT"
 cp arch/arm/boot/zImage "$OUT/zImage"

@@ -3,8 +3,8 @@ scripts/test_*.py): every test is a plain script that collects failures and
 exits non-zero with a list of them, so run-tests.sh can run them all.
 
 Environment:
-  KERNEL_TREE  the linux-3ds tree the port is applied to
-               (default ~/p3ds/src/linux-3ds); tests that need it skip
+  KERNEL_TREE  the linux-5.11.22 tree the port is applied to
+               (default ~/p3ds/src/linux-5.11.22); tests that need it skip
                without it.
   INITRAMFS    a built initramfs.cpio.gz to inspect (optional).
 """
@@ -20,7 +20,7 @@ SCRIPTS = PORT / "scripts"
 USERLAND = PORT / "userland"
 INITRAMFS_SRC = PORT / "initramfs"
 KERNEL_TREE = pathlib.Path(os.environ.get(
-    "KERNEL_TREE", os.path.expanduser("~/p3ds/src/linux-3ds")))
+    "KERNEL_TREE", os.path.expanduser("~/p3ds/src/linux-5.11.22")))
 
 _failures = []
 _name = pathlib.Path(sys.argv[0]).stem

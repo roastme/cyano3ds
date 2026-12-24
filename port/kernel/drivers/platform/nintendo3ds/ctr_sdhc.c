@@ -561,20 +561,17 @@ static void ctr_sdhc_sdio_poll(struct timer_list *t)
 	 * hardware-proven AR6014 bring-up and prevents the WMI READY mailbox
 	 * notification from being lost after HTC setup.
 	 *
-	 * The timer still polls, but it only dispatches when the card IRQ
-	 * is actually pending in SDHC_CARD_IRQ_STAT - the same indication
-	 * ctr_sdhc_enable_sdio_irq() already trusts to re-signal a level
-	 * IRQ, and the bit ctr_sdhc_sdio_irq() tests.  Signalling
-	 * unconditionally every SDHC_SDIO_POLL_MS queued the SDIO IRQ work
-	 * (and its CCCR read) ~333 times a second for the whole Wi-Fi
-	 * association even with nothing pending; this leaves one MMIO read
-	 * per tick and dispatches only on a real pending IRQ.  The MMC
-	 * core's ack path (ack_sdio_irq -> enable_sdio_irq(1)) re-arms and
-	 * clears the stat bit, so a still-asserted card re-signals on the
-	 * next tick.
+	 * Signal unconditionally every SDHC_SDIO_POLL_MS while enabled, as in
+	 * the original bring-up.  Gating on SDHC_CARD_IRQ_STAT &
+	 * SDHC_SDIO_STAT_IOIRQ was tried and broke WMI scans on hardware:
+	 * scan-complete events were missed because the bit did not latch for
+	 * them, WMI Control Endpoint filled up, and scans timed out (scan
+	 * watchdog fired, "WMI Control Endpoint is FULL!!!").  The 3 ms
+	 * unconditional tick is the hardware-proven fallback; keep the
+	 * sdio_irq_on guard and the mod_timer reschedule, and leave the card
+	 * IRQ handler and enable_sdio_irq re-arm check untouched.
 	 */
-	if (ioread16(host->regs + SDHC_CARD_IRQ_STAT) & SDHC_SDIO_STAT_IOIRQ)
-		mmc_signal_sdio_irq(host->mmc);
+	mmc_signal_sdio_irq(host->mmc);
 	mod_timer(&host->sdio_timer,
 		  jiffies + msecs_to_jiffies(SDHC_SDIO_POLL_MS));
 }

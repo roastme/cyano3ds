@@ -267,21 +267,31 @@ to `DCIM/Camera`, and the Gallery and Music apps find files there.
 
 ## 8. Sleep, screen timeout and diagnostics
 
-**Sleep:** Android owns sleep, the screen and the lock screen. A normal screen
-timeout (default 60 s) or a short POWER press blanks both panels and shows the
-stock slide lock screen; POWER, HOME, L and a lid open wake to that lock
-screen. Touch does not wake (stock Android behaviour). Closing the lid reports
+**Sleep:** Android owns sleep, the screen and the lock screen, but automatic
+screen-off/lock and lid close sleep are **off by default** (beta4's phone-like
+power default is disabled: `screen_off_timeout=-1`, never auto-sleep/lock;
+`lid_enabled=0` at boot). To opt in, use the stock **Settings → Cyano3DS**
+screen (or stock Display → Screen timeout); changes are stored in
+`Settings.System` `cyano3ds_*` keys and apply on the **next restart**. Once a
+timeout is enabled it blanks both panels and shows the stock slide lock screen;
+POWER, HOME, L and a lid open wake to that lock screen. Touch does not wake
+(stock Android behaviour). When lid sleep is enabled, closing the lid reports
 `SW_LID` to Android, which turns the screen off and locks it; opening it wakes
-it. The lid sensor is armed (`lid_enabled=1`) about 15 s after Android reports
-`bootCompleted`, so a lid shut during boot cannot sleep the console before it
-is ready.
+it. The lid sensor is then armed (`lid_enabled=1`) about 15 s after Android
+reports `bootCompleted`, so a lid shut during boot cannot sleep the console
+before it is ready.
 
-**Suspend depth:** deep whole-system (PDN) sleep is the default; light
-screen-off sleep is only a debug fallback (`ctr_deep_sleep=0` on the kernel
-command line). `CYANO3DS/selftest.txt` reports which mode is active and counts
-deep vs light sleeps, flagging any light fallback. Deep PDN wake on real
-hardware still needs validation: 3Beans does not model LCD/panel, Wi-Fi or SD
-power loss, so trust the hardware log and the on-device self-test.
+**Suspend depth:** light screen-off sleep is the only safe/enabled suspend
+mode. Deep whole-system (PDN) sleep (`ctr_deep_sleep=1`,
+`cyano3ds_suspend_mode`) is **disabled and not safe yet**: real
+Kernel11 puts FCRAM into self-refresh through `PDN_FCRAM_CNT` before PDN sleep
+and restores it on wake; without that, the 2026-12-22 hardware test corrupted
+RAM (kernel `Bad page map`/`Bad swap file entry`, random app SIGSEGVs, then a
+fatal kernel exception). It also woke ~10 ms after entry on the MCU line and
+its panel reset order made the panel I2C power-off fail with `-EIO`.
+init ignores a non-light `cyano3ds_suspend_mode` choice.
+`CYANO3DS/selftest.txt` reports which mode is active and counts deep vs light
+sleeps.
 
 **Android wakelocks are real.** The kernel provides `/sys/power/wake_lock`,
 `/sys/power/wake_unlock` (the mainline wakeup-source interface, configured for
@@ -299,24 +309,36 @@ bound as before, and holds no wake lock. Android's power menu ends in
 `/bin/pre-shutdown`, which flushes logs/data, syncs and powers off without a
 second `ACTION_SHUTDOWN` broadcast or process-kill loop.
 
-**Screen timeout:** leave it alone unless you want an override. CM7/CM6's
-default (60 s) and any value you set in Settings decide when the screen turns
-off; there is no keep-awake helper. To override it, put the timeout in
-milliseconds in `CYANO3DS/screen-timeout`, e.g. `120000` (or `-1` for never).
-The value is validated (`-1` or `1`..`2147483647`); anything else is ignored
-and logged. The override is written to `settings.db` before Android starts
-when the DB exists, and after `bootCompleted` on a fresh first boot. With no
-card flag, the saved/user value is never overwritten. Charging does not block
-sleep: `stay_on_while_plugged_in` is reset to `0` once; afterwards you can
-enable stay-awake in Settings and it is left alone on later boots.
+**Screen timeout:** automatic screen-off/lock is opt-in. Fresh and upgraded
+boots default `screen_off_timeout` to `-1` (never auto-sleep/lock, like
+pre-beta4 / Horizon) unless you choose a timeout in **Settings → Cyano3DS**
+(or stock Display → Screen timeout), which applies on the next restart via
+`Settings.System cyano3ds_screen_timeout`. A one-time migration marker,
+`/data/.cyano3ds_screen_awake`, prevents re-applying the `-1` default over an
+explicit user timeout; a timeout chosen in Settings is sticky across boots.
+For bring-up or a temporary override, put milliseconds in
+`CYANO3DS/screen-timeout`, e.g. `120000` (or `-1` for never). Precedence is
+card flag > `Settings.System cyano3ds_screen_timeout` > `-1` default; the
+removable card override is not made sticky. Values are validated (`-1` or
+`1`..`2147483647`); anything else is ignored and logged. The value is written
+to `settings.db` before Android starts when the DB exists, and after
+`bootCompleted` on a fresh first boot. Charging does not block sleep:
+`stay_on_while_plugged_in` is reset to `0` once; afterwards you can enable
+stay-awake in Settings and it is left alone on later boots.
 
 **Diagnostics:** about two minutes after Android starts, the boot stage writes
 `CYANO3DS/selftest.txt`, a PASS/FAIL report on lid sleep, Wi-Fi, audio,
-cameras, storage and `/data` saving. It is written section by section, so
-pulling the card early keeps whatever had been checked by then. The top screen shows Android's warnings
-and errors live; put a logcat level letter (`V D I W E F`) in
-`CYANO3DS/console-log` to change it, or create `CYANO3DS/noconsolelog` to turn
-it off.
+cameras, motion sensors, storage, `/data` saving and screen timeout. It
+reports the settings source (`CYANO3DS/` card flag, Settings.System key or
+built-in default) and the new expectations: lid sleep disabled by default,
+no sleeps this boot when the timeout is `-1`, and light screen-off sleep as the
+only valid suspend mode (deep PDN fails). It is written section by section, so
+pulling the card early keeps whatever had been checked by then. The top screen
+shows Android's warnings and errors live; the Cyano3DS settings screen exposes
+console log level, `diag` boot probes and the selftest toggle, and card flags
+`CYANO3DS/console-log` (a logcat level letter `V D I W E F`),
+`CYANO3DS/noconsolelog`, `CYANO3DS/diag` and `CYANO3DS/noselftest` remain
+bring-up/rescue overrides.
 
 ## 9. Troubleshooting
 

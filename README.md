@@ -64,7 +64,7 @@ into the root of the SD card.
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
 | CPU | 804 MHz, **one core** on the New 3DS in the shipped release build (`maxcpus=1` in the release boot args). Multi-core (4 on New 3DS, 2 on Old 3DS) is implemented in this tree — loader SGI-EOI fix, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild flags — and awaits its build + hardware verification; see [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
 | Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware. WPA2 association and DHCP work; long-term link stability on hardware is unverified |
-| Sleep | Android owns the screen and keyguard: a normal timeout, a short POWER press or a lid close blanks both panels and shows the stock slide lock screen; POWER, HOME and lid open wake it (touch does not). A held wakelock keeps the CPU up while the panels stay dark. Deep PDN sleep is the default suspend mode. Verified in the 3Beans emulator, not yet on physical hardware |
+| Sleep | Android owns the screen and keyguard, but automatic screen-off/lock and lid close sleep are **off by default** (`screen_off_timeout=-1`, beta4's phone-like power default disabled); opt in with **Settings → Cyano3DS** or `CYANO3DS/` card flags. Once enabled, a timeout, short POWER press or lid close blanks both panels and shows the stock slide lock screen; POWER, HOME and lid open wake it (touch does not). A held wakelock keeps the CPU up while the panels stay dark. Light screen-off sleep is the only safe suspend mode; deep PDN sleep is disabled (no FCRAM self-refresh) |
 | Camera | the MT9V113 kernel driver plus a real HAL. A source-built CM7 image builds the HAL in-tree as part of the product, so a freshly installed card has a working camera; the optional `CYANO3DS/libcameraservice.so` card file is a test override only and is not in the release zip (it is not needed). See [docs/CM7.md](docs/CM7.md#camera) |
 
 ## What does not work
@@ -73,10 +73,11 @@ into the root of the SD card.
   PixelFlinger), so the UI is usable but not fast.
 - **One Android display.** Android uses the bottom screen; the top screen
   stays the kernel console.
-- **Deep PDN sleep is not hardware-validated.** It is the default suspend
-  state in software (`ctr_deep_sleep=0` selects light sleep for debugging),
-  but panel/pixel, Wi-Fi and SD-card restore across PDN still need a real
-  console. 3Beans cannot model that power loss.
+- **Deep PDN sleep is not hardware-validated and is off by default.**
+  Light screen-off sleep is the default suspend state. Deep PDN sleep
+  (`ctr_deep_sleep=1`) corrupts RAM on hardware because it does not put FCRAM
+  into self-refresh (see `PDN_FCRAM_CNT`) and woke immediately on the MCU
+  line in the 2026-12-22 test; 3Beans cannot model that power behaviour.
 - **Microphone capture is unreliable** (~40 % of the expected rate, then
   silent after ~0.4 s in one hardware run).
 - **Wi-Fi link stability is unverified on hardware.** The WPA2 handshake
@@ -107,9 +108,10 @@ The platform limits behind most of this are collected in
 | HOME | Home |
 
 POWER is Android's: a short press sleeps/wakes to the stock lock screen, a
-long press opens the power menu. Closing/opening the lid also sleeps/wakes.
-Touch does not wake (stock behaviour). See
-[docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics).
+long press opens the power menu. Automatic screen timeout is off by default,
+and lid close sleep is opt-in in Settings → Cyano3DS (or `CYANO3DS/lid-sleep`);
+when enabled, opening the lid wakes it. Touch does not wake (stock behaviour).
+See [docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics).
 
 ## Installing
 
@@ -128,16 +130,27 @@ Touch does not wake (stock behaviour). See
 Card layout, first-boot behaviour and troubleshooting are in
 [docs/INSTALL.md](docs/INSTALL.md).
 
-## Card flags
+## Settings screen and card flags
 
-Optional files read from `CYANO3DS/` on the card at boot:
+On CM7, stock **Settings → Cyano3DS** is the normal way to set brightness,
+screen timeout, animation scale, JIT, console log level, diagnostics, selftest,
+touch calibration / input test one-shots, and sleep/power behaviour (lid sleep,
+suspend mode). It writes `Settings.System` `cyano3ds_*` keys to `settings.db`;
+changes are read by init and **applied on the next restart**. Automatic
+screen-off/lock (`screen_off_timeout=-1`) and lid sleep are opt-in; light
+screen-off sleep is the only safe suspend mode (deep PDN stays disabled).
+
+Optional files read from `CYANO3DS/` on the card at boot remain bring-up,
+diagnostic and rescue overrides: a card flag wins over the corresponding
+Cyano3DS setting, then the built-in default.
 
 | File | Values | Effect |
 | --- | --- | --- |
 | `brightness` | 0–255 | both panels' backlight, before Android starts |
 | `brightness_top` | 0–255 | top/console panel only; wins over `brightness` |
 | `auto_brightness` | `off`, `night=`, `day=`, `scale=`, `fixed=`, `dawn=`, `sunrise=`, `dusk=`, `nightfall=`, `tz=`, `hour=` | time-of-day automatic-brightness curve; see [docs/DISPLAY.md](docs/DISPLAY.md#automatic-brightness-time-of-day-policy) |
-| `screen-timeout` | milliseconds, `-1` = never | Optional override of Android's own screen-off timeout; with no flag the CM7/CM6 default or your Settings value is left alone. See [docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics) |
+| `screen-timeout` | milliseconds, `-1` = never | Optional override of Android's screen-off timeout; with no card flag the Cyano3DS default is `-1` (never auto-sleep/lock), or the value chosen in Settings → Cyano3DS. See [docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics) |
+| `lid-sleep` | empty, `0`/`off`/`false`, or any other value | Opt in/out of sleep on lid close (off by default); with no file, the Settings → Cyano3DS choice or default off applies |
 
 ## Building
 

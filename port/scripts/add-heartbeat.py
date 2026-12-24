@@ -24,7 +24,7 @@ import pathlib
 import os
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-3ds"))
+kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
 p = kd / "arch/arm/boot/compressed/head.S"
 s = p.read_text()
 

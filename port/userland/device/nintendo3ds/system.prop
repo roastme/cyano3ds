@@ -39,3 +39,10 @@ dalvik.vm.heapgrowthlimit=64m
 dalvik.vm.dexopt-data-only=1
 dalvik.vm.stack-trace-file=/data/anr/traces.txt
 wifi.interface=wlan0
+# [3ds] per-package display orientation override (fix-cm-display.py).
+# Sonic Unleashed v3.1.2 declares portrait but rotates its own canvas, so on
+# the 3DS 320x240 landscape panel it renders 180 degrees inverted (issue #12).
+# reversePortrait selects ROTATION_270 instead of ROTATION_90 for this package
+# only; other apps are unaffected.  Persist property so users can extend or
+# clear it via setprop without rebuilding (name <= 31 chars).
+persist.cyano3ds.rotmap=com.gameloft.android.GAND.GloftSOUN.EN=reversePortrait

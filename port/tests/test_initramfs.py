@@ -32,7 +32,9 @@ for f in ["init", "bin/fakevold", "bin/pcmtest", "bin/selftest", "init.rc",
 init = norm(files.get("init", (0, b""))[1].decode(errors="replace"))
 for needle in ["/bin/presuspend", "/bin/pre-shutdown", "/bin/dataflush periodic",
                "/bin/logdump", "android-log.txt",
-               "mount -o bind /mnt/sd /mnt/sdcard", "ctr_cam", "/bin/selftest"]:
+               "mount -o bind /mnt/sd /mnt/sdcard", "ctr_cam", "/bin/selftest",
+               "echo 0 > /proc/sys/kernel/panic_on_oops",
+               "echo 0 > /proc/sys/kernel/panic"]:
     check(needle in init, f"initramfs /init lacks {needle!r}")
 for gone in ("porthelper", "powerkey", "lid-sleep-hook", "sleep_on_close",
              "svc power stayon true"):

@@ -31,6 +31,13 @@
 # radio/MountService waits already happened earlier in the same method, so
 # they are not repeated, and the reboot path is left untouched.
 #
+# The physical POWER button now belongs to Android (since commit 113c190).
+# To restore the legacy short-press clean power-off, PhoneWindowManager reads
+# Settings.System "cyano3ds_power_key" on each key event: null or anything
+# other than "android" means legacy mode, where the stock power key
+# screen-off/wake/long-press handling is suppressed and /bin/pre-shutdown is
+# launched once on a background thread.  "android" keeps the stock behaviour.
+#
 # No extra power.c / autosleep patch: CM6/CM7 set_screen_state() writes
 # mem/on to /sys/power/state and the kernel track handles 'on' cancel and
 # wakelock retry, so stock power HAL behaviour is correct.
@@ -52,6 +59,7 @@ import sys
 LID_SLEEP = "[3ds] lid sleep via PowerManager"
 LID_CONFIG = "[3ds] lid does not drive keyboard/rotation"
 SHUTDOWN = "[3ds] pre-shutdown via Runtime.exec"
+POWER_KEY = "[3ds] legacy power button shutdown"
 
 PWM_REL = {
     "cm7": ("frameworks/base/policy/src/com/android/internal/policy/impl/"
@@ -244,6 +252,109 @@ SHUT_STOCK = (
     "        Power.shutdown();\n"
 )
 
+# ---------------------------------------------------------------------------
+# Legacy power button gate.  Anchors taken verbatim from the stock CM6 Froyo
+# and CM7 Gingerbread PhoneWindowManager interceptKeyTq /
+# interceptKeyBeforeQueueing methods.  Both flavors have mContext (Context),
+# Settings, Handler, Log, and the same keyguardActive comment block; only the
+# screen-state variable name (screenIsOn vs isScreenOn) differs.
+# ---------------------------------------------------------------------------
+CM7_INTERCEPT_START = (
+    "    /** {@inheritDoc} */\n"
+    "    @Override\n"
+    "    public int interceptKeyBeforeQueueing(long whenNanos, int action, int flags,\n"
+    "            int keyCode, int scanCode, int policyFlags, boolean isScreenOn) {\n"
+)
+CM6_INTERCEPT_START = (
+    "    /** {@inheritDoc} */\n"
+    "    public int interceptKeyTq(RawInputEvent event, boolean screenIsOn) {\n"
+)
+
+CM7_KEYGUARD = (
+    "        // This will prevent any keys other than the power button from waking the screen\n"
+    "        // when the keyguard is hidden by another activity.\n"
+    "        final boolean keyguardActive = (isScreenOn ?\n"
+    "                                        mKeyguardMediator.isShowingAndNotHidden() :\n"
+    "                                        mKeyguardMediator.isShowing());\n"
+)
+CM6_KEYGUARD = (
+    "        // This will prevent any keys other than the power button from waking the screen\n"
+    "        // when the keyguard is hidden by another activity.\n"
+    "        final boolean keyguardActive = (screenIsOn ?\n"
+    "                                        mKeyguardMediator.isShowingAndNotHidden() :\n"
+    "                                        mKeyguardMediator.isShowing());\n"
+)
+
+POWER_KEY_HELPERS = (
+    "    // [3ds] legacy power button shutdown: restore the pre-power-button-\n"
+    "    // enhancement behaviour by default.  Read the setting on every key\n"
+    "    // event so a change in Cyano3DS settings takes effect immediately\n"
+    "    // without restarting system_server.  Null or anything other than\n"
+    "    // \"android\" means legacy shutdown; /bin/pre-shutdown (initramfs)\n"
+    "    // flushes the card logs and /data, syncs and powers off.\n"
+    "    private static boolean mCyano3dsPowerShutdownStarted = false;\n"
+    "\n"
+    "    private boolean cyano3dsLegacyPowerKey() {\n"
+    "        String mode = Settings.System.getString(\n"
+    "                mContext.getContentResolver(), \"cyano3ds_power_key\");\n"
+    "        return !\"android\".equals(mode);\n"
+    "    }\n"
+    "\n"
+    "    private void cyano3dsStartPowerShutdown() {\n"
+    "        synchronized (PhoneWindowManager.class) {\n"
+    "            if (mCyano3dsPowerShutdownStarted) {\n"
+    "                return;\n"
+    "            }\n"
+    "            mCyano3dsPowerShutdownStarted = true;\n"
+    "        }\n"
+    "        // Do not block system_server's input thread: /bin/pre-shutdown\n"
+    "        // syncs /data and runs poweroff -f.\n"
+    "        new Thread(new Runnable() {\n"
+    "            public void run() {\n"
+    "                try {\n"
+    "                    Runtime.getRuntime().exec(\"/bin/pre-shutdown\");\n"
+    "                } catch (Exception e) {\n"
+    "                    Log.w(TAG, \"[3ds] legacy power shutdown failed\", e);\n"
+    "                    synchronized (PhoneWindowManager.class) {\n"
+    "                        mCyano3dsPowerShutdownStarted = false;\n"
+    "                    }\n"
+    "                }\n"
+    "            }\n"
+    "        }, \"cyano3ds-power-shutdown\").start();\n"
+    "    }\n"
+    "\n"
+)
+
+CM7_POWER_KEY_GATE = CM7_KEYGUARD + (
+    "\n"
+    "        // [3ds] legacy power button shutdown: suppress Android's power key\n"
+    "        // screen-off/wake/long-press handling and run /bin/pre-shutdown once.\n"
+    "        // Return 0 before `int result` is declared: no POKE_USER_ACTIVITY,\n"
+    "        // no GO_TO_SLEEP, no PASS_TO_USER.\n"
+    "        if (keyCode == KeyEvent.KEYCODE_POWER && cyano3dsLegacyPowerKey()) {\n"
+    "            mPowerKeyHandled = true;\n"
+    "            if (down) {\n"
+    "                cyano3dsStartPowerShutdown();\n"
+    "            }\n"
+    "            return 0;\n"
+    "        }\n"
+)
+CM6_POWER_KEY_GATE = CM6_KEYGUARD + (
+    "\n"
+    "        // [3ds] legacy power button shutdown: suppress Android's power key\n"
+    "        // screen-off/wake/long-press handling and run /bin/pre-shutdown once.\n"
+    "        // Return 0: no POKE_USER_ACTIVITY, no GO_TO_SLEEP, no PASS_TO_USER.\n"
+    "        if (event.type == RawInputEvent.EV_KEY\n"
+    "                && event.keycode == KeyEvent.KEYCODE_POWER\n"
+    "                && cyano3dsLegacyPowerKey()) {\n"
+    "            mShouldTurnOffOnKeyUp = false;\n"
+    "            if (event.value != 0) {\n"
+    "                cyano3dsStartPowerShutdown();\n"
+    "            }\n"
+    "            return 0;\n"
+    "        }\n"
+)
+
 
 def shutdown_new(reboot_var):
     return (
@@ -285,6 +396,10 @@ def patches_for(flavor):
         (CM7_NOTIFY, CM7_NOTIFY_NEW) if flavor == "cm7"
         else (CM6_LID, CM6_LID_NEW))
     read_anchor = CM7_READLID if flavor == "cm7" else CM6_READLID
+    intercept_start = (CM7_INTERCEPT_START if flavor == "cm7"
+                       else CM6_INTERCEPT_START)
+    power_gate = (CM7_POWER_KEY_GATE if flavor == "cm7"
+                  else CM6_POWER_KEY_GATE)
     reboot_var = "reboot" if flavor == "cm7" else "mReboot"
     return [
         (pwm, LID_SLEEP, lid_anchor, lid_new, "lid sleep/wake handler"),
@@ -293,6 +408,10 @@ def patches_for(flavor):
          "adjustConfigurationLw() lid use"),
         (pwm, LID_CONFIG, UPDATE_STOCK, UPDATE_NEW,
          "updateRotation() keyboard visibility"),
+        (pwm, POWER_KEY, intercept_start,
+         POWER_KEY_HELPERS + intercept_start, "legacy power key helpers"),
+        (pwm, POWER_KEY, CM7_KEYGUARD if flavor == "cm7" else CM6_KEYGUARD,
+         power_gate, "legacy power key gate"),
         (SHUTDOWN_REL, SHUTDOWN, SHUT_STOCK, shutdown_new(reboot_var),
          "ShutdownThread power-off path"),
     ]
@@ -338,7 +457,8 @@ def main():
 
     for path, text in edits.items():
         path.write_text(text)
-        print("    %s: lid sleep/wake + shutdown patches applied" % path.name)
+        print("    %s: lid sleep/wake + power key + shutdown patches applied"
+              % path.name)
     return 0
 
 

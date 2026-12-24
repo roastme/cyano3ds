@@ -1,11 +1,12 @@
-# Kernel + loader build (all-cores SMP) on GitHub Actions.
+# Kernel + loader build (all-cores SMP, Linux 5.11.22) on GitHub Actions.
 #
-# There was no workflow for these pieces: cm6.yml/cm7.yml build the Android
+# This is the current kernel/loader workflow: cm6.yml/cm7.yml build the Android
 # userspace (which carries the SMP/TLS BoardConfig flags in-tree), and ci.yml
-# covers host tests + a bring-up initramfs, but nothing compiled the kernel
-# or the FIRM loader.  This job fills that hole for the all-cores (SMP) work:
-# the loader EOI patch, the NR_CPUS=4/HOTPLUG_CPU kernel config, the
-# TPIDRURO-only TLS path and the maxcpus-free DTBs are all exercised here.
+# covers host tests + a bring-up initramfs, while this job compiles the kernel
+# and the FIRM loader.  It exercises the all-cores (SMP) work: the loader EOI
+# patch, the NR_CPUS=4/HOTPLUG_CPU kernel config, the TPIDRURO-only TLS path,
+# the maxcpus-free DTBs, and an assertion that the built kernel is 5.11.22
+# (never the old 5.11.0-rc1 base).
 #
 # Everything is fetched from the pins in port/pins.sh (kernel tarball URL +
 # SHA-256, loader repo commits), so a fresh runner reproduces a local build:
@@ -15,9 +16,9 @@
 #   build-kernel.sh          zImage + both DTBs (+ *-maxcpus1.dtb rollback)
 #
 # Manual trigger (dispatch after pushing the branch):
-#   gh workflow run kernel.yml --ref patch
+#   gh workflow run kernel.yml
 #
-# Note: this proves the SMP tree *compiles*.  Booting it with hardware-TLS
+# Note: this proves the SMP tree *compiles*; booting it with hardware-TLS
 # CM7/CM6 images still needs the cm7.yml/cm6.yml rebuilds and the
 # scan-kuser-tls.py check on their output trees.
 
@@ -26,10 +27,18 @@ name: Kernel+loader (SMP)
 on:
   workflow_dispatch:
   push:
-    paths: [port/kernel/**, port/scripts/apply-kernel-port.sh,
-            port/scripts/build-kernel.sh, port/scripts/build-loader.sh,
-            port/scripts/*smp*.py, port/scripts/fix-tls-slot.py,
-            port/scripts/fix-vectors-rw.py, port/pins.sh, .github/workflows/kernel.yml]
+    paths:
+      - port/kernel/**
+      - port/scripts/apply-linux3ds-delta.sh
+      - port/scripts/apply-kernel-port.sh
+      - port/scripts/build-kernel.sh
+      - port/scripts/build-loader.sh
+      - port/scripts/add-*.py
+      - port/scripts/fix-*.py
+      - port/scripts/*smp*.py
+      - port/pins.sh
+      - port/tests/**
+      - .github/workflows/kernel.yml
 
 permissions:
   contents: read
@@ -85,6 +94,25 @@ jobs:
       - name: Build kernel + DTBs
         run: |
           bash port/scripts/build-kernel.sh "$KD" out
+
+      - name: Assert built kernel is Linux 5.11.22 (not rc1)
+        run: |
+          set -euo pipefail
+          rel="$(make -s -C "$KD" kernelrelease)"
+          echo "kernelrelease: $rel"
+          case "$rel" in
+            5.11.22*) ;;
+            *) echo "FAIL: kernelrelease $rel is not 5.11.22" >&2; exit 1;;
+          esac
+          ver="$(strings "$KD/vmlinux" | grep -m1 '^Linux version ' || true)"
+          echo "$ver"
+          case "$ver" in
+            *"Linux version 5.11.22"*) ;;
+            *) echo "FAIL: vmlinux is not Linux 5.11.22" >&2; exit 1;;
+          esac
+          case "$ver" in
+            *"5.11.0-rc1"*) echo "FAIL: vmlinux still contains 5.11.0-rc1" >&2; exit 1;;
+          esac
 
       - name: Assert the SMP configuration actually landed
         run: |

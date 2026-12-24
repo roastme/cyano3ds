@@ -44,3 +44,6 @@ dalvik.vm.stack-trace-file=/data/anr/traces.txt
 # the property keeps older/other libdvm builds from defaulting to kExecutionModeJit)
 dalvik.vm.execution-mode=int:fast
 wifi.interface=wlan0
+# [3ds] per-package display orientation override (fix-cm-display.py);
+# reversePortrait fixes Sonic Unleashed v3.1.2's 180-degree flip (issue #12).
+persist.cyano3ds.rotmap=com.gameloft.android.GAND.GloftSOUN.EN=reversePortrait

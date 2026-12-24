@@ -391,15 +391,19 @@ The touchscreen uses the direct-touch evdev driver from Android3DS/Octoblimp
 circle pad on a separate trackball device. Buttons are mapped through
 `qwerty.kl`; A is OK, B is Back, L is Menu, R is Search, ZL/ZR are Volume down/up and HOME is Home.
 
-The screen timeout is CM7's own: the default (60 s) and any value set in
-Settings are left alone. A timeout now blanks both panels and shows the stock
+Automatic screen-off/lock is opt-in: fresh and upgraded boots default
+`screen_off_timeout` to `-1` (never auto-sleep/lock) and lid sleep is off by
+default. Choose a timeout or lid sleep in the stock **Settings → Cyano3DS**
+screen (or stock Display timeout); `Settings.System cyano3ds_*` values are
+applied on the next restart, with a one-time migration marker
+(`/data/.cyano3ds_screen_awake`) preserving an explicit user timeout. `CYANO3DS/screen-timeout`
+(milliseconds, or `-1` for never) and `CYANO3DS/lid-sleep` are card-level
+overrides that win over the settings screen, written into `settings.db` before
+Android starts, or after `bootCompleted` on a fresh first boot. A timeout,
+short POWER press or enabled lid close blanks both panels and shows the stock
 CM7 slide lock screen; POWER, HOME, L and a lid open wake it. Touch does not
-wake (stock Android behaviour). There is no keep-awake helper and no helper
-that disables the keyguard, so the lock screen is always there after sleep or
-a power-button sleep. `CYANO3DS/screen-timeout` (milliseconds, or `-1` for
-never) is an explicit override written into `settings.db` before Android
-starts, or after `bootCompleted` on a fresh first boot. No card flag means the
-saved/user timeout stays untouched.
+wake (stock Android behaviour). There is no helper that disables the keyguard,
+so the lock screen is always there after sleep or a power-button sleep.
 
 The power button is Android's: the `mcu_buttons` input device reports
 `KEY_POWER` with `WAKE` in `qwerty.kl`, so a short press sleeps/wakes and a
@@ -410,9 +414,11 @@ normal user setting. Before every real suspend the kernel calls
 `/bin/presuspend` (via the lid driver's `presuspend_hook`), which flushes logs
 and `/data` to the card without holding a wake lock. Android's power menu
 finishes in `/bin/pre-shutdown`, which flushes logs/data, syncs and powers off
-without re-broadcasting `ACTION_SHUTDOWN` or killing processes again. Deep PDN
-sleep is the default suspend mode with light sleep only as a debug fallback;
-this still needs real-hardware validation (see [docs/INSTALL.md](INSTALL.md#8-sleep-screen-timeout-and-diagnostics)).
+without re-broadcasting `ACTION_SHUTDOWN` or killing processes again. Light
+screen-off sleep is the only safe/enabled suspend mode; deep PDN sleep is
+disabled (unsafe until FCRAM self-refresh exists) and
+`cyano3ds_suspend_mode` values other than `light` are ignored (see
+[docs/INSTALL.md](INSTALL.md#8-sleep-screen-timeout-and-diagnostics)).
 
 **The keyboard is always inline.** Gingerbread's
 `InputMethodService.onEvaluateFullscreenMode()` answers `true` whenever the

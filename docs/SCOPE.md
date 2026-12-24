@@ -34,9 +34,11 @@ For what does work, see the status tables in [README.md](../README.md) and
   (ARMv5) or `armv6`; `armeabi-v7a` will not run.
 - **256 MiB RAM** on the New 3DS (128 MiB on the Old 3DS), shared with the
   kernel, framebuffer and DMA buffers.
-- **No full-system suspend.** Closing the lid turns the screens off and
-  idles the CPU. The deeper whole-system sleep (`ctr_deep_sleep=1`) does
-  not wake up on hardware, so it is off by default.
+- **No safe whole-system suspend yet.** Closing the lid turns the screens off
+  and idles the CPU (light screen-off sleep, the default). The deeper
+  whole-system PDN sleep (`ctr_deep_sleep=1`) is off by default and unsafe on
+  hardware: it lacks the Kernel11 `PDN_FCRAM_CNT` FCRAM self-refresh step, so
+  RAM is corrupted after wake.
 
 ## Wireless limits
 

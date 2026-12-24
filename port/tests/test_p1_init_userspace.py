@@ -253,12 +253,15 @@ for gone, what in [
     check(gone not in init, f"removed keep-awake path still present: {what}")
 check("svc power stayon false" in init and "/data/.cyano3ds_stayon_reset" in init,
       "no first-boot stay-on=0 migration with a no-wake-lock settings reload")
-check("if [ -n \"$SCREEN_TIMEOUT\" ]" in init and "left at the CM7/CM6 default" in init,
-      "a card timeout override is not gated, or no-flag leaves the user's timeout alone")
-check("/data/.cyano3ds_timeout_reset" in init and
-      "stale -1 migrated to 60000 (one-time)" in init and
-      "VALUES ('screen_off_timeout', '60000')" in init,
-      "no one-time stale screen_off_timeout=-1 migration")
+check('if [ -n "$SCREEN_TIMEOUT" ]' in init and
+      'valid_screen_timeout "$UI_SCREEN_TIMEOUT"' in init and
+      "/data/.cyano3ds_screen_awake" in init,
+      "no card/Settings.System timeout override or one-time screen-awake marker")
+check("VALUES ('screen_off_timeout', '-1')" in init and
+      "one-time default: never auto-sleep/lock" in init and
+      ".cyano3ds_timeout_reset" not in init and
+      "VALUES ('screen_off_timeout', '60000')" not in init,
+      "no one-time -1 default migration (or a stale 60000 migration remains)")
 
 # --- lid sensor arming + generic pre-suspend hook sysfs wiring ----------------
 check("*/lid_enabled" in init and "*/presuspend_hook" in init,

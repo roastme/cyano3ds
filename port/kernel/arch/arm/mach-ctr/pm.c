@@ -117,6 +117,13 @@
 
 /* ctr_i2c.c (inline patch in apply-kernel-port.sh): bus-2 register write */
 int ctr_i2c_write_reg(u8 addr, u8 reg, u8 val);
+
+/* ctr_lid.c: current shell state for arming the PDN "shell opened" wake. */
+#ifdef CONFIG_CTR_LID
+bool ctr_lid_is_closed(void);
+#else
+static inline bool ctr_lid_is_closed(void) { return false; }
+#endif
 /*
  * The LCD helpers below are exported for ctr_lid.c, NOT for .enter():
  * platform_suspend_ops.enter() runs with IRQs disabled after
@@ -144,15 +151,21 @@ static void __iomem *ctr_scu_base;
 /*
  * Lid sleep comes in two kinds:
  *
- *   deep PDN sleep (default): whole-system PDN sleep, as open_agb_firm does
- *   it.  VRAM and the graphics blocks lose power; the LCD block and its panel
- *   controllers are quiesced/re-initialised around it.  Boot with
- *   ctr_deep_sleep=0 for the light fallback.
+ *   deep PDN sleep (opt-in, ctr_deep_sleep=1): whole-system PDN sleep, as
+ *   open_agb_firm does it.  VRAM and the graphics blocks lose power; the LCD
+ *   block and its panel controllers are quiesced/re-initialised around it.
+ *   UNSAFE on hardware for now: Kernel11 puts FCRAM into self-refresh via
+ *   PDN_FCRAM_CNT before PDN sleep (and clears it on wake), but this path does
+ *   not -- and cannot do so from code/stack living in FCRAM without a
+ *   trampoline in non-FCRAM memory.  Entering PDN with FCRAM not in
+ *   self-refresh corrupts RAM after wake (bad page maps / random SIGSEGVs).
+ *   The 2026-12-22 hardware test also showed deep PDN waking ~10 ms after
+ *   entry on the MCU line.  Hence the default is the light fallback.
  *
- *   screen-off/light (ctr_deep_sleep=0): the display helpers turn the panels
+ *   screen-off/light (default): the display helpers turn the panels
  *   and backlights off over the MCU, and the CPU waits in WFI until the MCU
  *   interrupt line is asserted.  Nothing is powered down, so nothing has to
- *   be rebuilt.  Kept as a debug fallback.
+ *   be rebuilt.
  *
  * NOTE: the deep PDN path has never been validated on real hardware.  The
  * LCD block/panel reset sequence below follows the publicly documented
@@ -160,7 +173,7 @@ static void __iomem *ctr_scu_base;
  * implemented independently and is marked unverified where it cannot be
  * checked here.  3Beans does not model VRAM/LCD/SD/Wi-Fi power loss.
  */
-static bool ctr_deep_sleep = true;
+static bool ctr_deep_sleep = false;
 core_param(ctr_deep_sleep, ctr_deep_sleep, bool, 0644);
 
 bool ctr_pm_sleep_is_deep(void)
@@ -191,19 +204,71 @@ void ctr_pm_cancel_suspend_request(void)
 }
 EXPORT_SYMBOL_GPL(ctr_pm_cancel_suspend_request);
 
+/*
+ * An open-lid (timeout) suspend arms the MCU shell-close edge so closing the
+ * lid wakes the console.  When the screen was already off Android's lid close
+ * handler has no screen-on->off transition to trigger the power HAL, so
+ * schedule a retry: with the lid now shut it re-enters suspend with shell-open
+ * armed, and opening the lid wakes normally.
+ */
+void ctr_pm_schedule_suspend_retry(void)
+{
+	WRITE_ONCE(ctr_suspend_requested, true);
+	schedule_delayed_work(&ctr_suspend_retry, 2 * HZ);
+}
+EXPORT_SYMBOL_GPL(ctr_pm_schedule_suspend_retry);
+
+/*
+ * Called before pm_suspend(): suspend_prepare() freezes userspace before the
+ * platform .begin() can refuse a suspend, so letting "mem" reach it while a
+ * wakelock is held freezes Android for ~0.4 s on every screen-off/retry and
+ * starves input dispatch.  Record the request and let the delayed work poll
+ * instead, returning true when the caller must skip pm_suspend().
+ */
+bool ctr_pm_defer_if_wakelock(void)
+{
+	if (!pm_wakelocks_active())
+		return false;
+	if (!READ_ONCE(ctr_suspend_requested)) {
+		pr_info("ctr-pm: Android wakelock held, suspend deferred (will retry)\n");
+		WRITE_ONCE(ctr_suspend_requested, true);
+	}
+	schedule_delayed_work(&ctr_suspend_retry, 2 * HZ);
+	return true;
+}
+EXPORT_SYMBOL_GPL(ctr_pm_defer_if_wakelock);
+
 static void ctr_suspend_retry_work(struct work_struct *work)
 {
 	if (!READ_ONCE(ctr_suspend_requested))
 		return;
-	if (pm_wakelocks_active()) {
-		/* still held: try again later, without spinning */
-		schedule_delayed_work(&ctr_suspend_retry, 2 * HZ);
+	if (ctr_pm_defer_if_wakelock())
 		return;
-	}
 	WRITE_ONCE(ctr_suspend_requested, false);
 	if (pm_suspend(PM_SUSPEND_MEM))
 		pr_info("ctr-pm: retried suspend refused, giving up\n");
 }
+
+/*
+ * Last pre-freeze guard: a wakelock acquired between the caller's check and
+ * suspend_prepare() is refused here (NOTIFY_BAD aborts the chain before tasks
+ * are frozen; kernel/power/suspend.c rolls the chain back).
+ */
+static int ctr_pm_notify(struct notifier_block *nb, unsigned long event,
+			 void *unused)
+{
+	if (event == PM_SUSPEND_PREPARE && ctr_pm_defer_if_wakelock()) {
+		pr_info("ctr-pm: Android wakelock held at prepare, aborting suspend\n");
+		return NOTIFY_BAD;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ctr_pm_nb = {
+	.notifier_call = ctr_pm_notify,
+	/* run before the presuspend hook and fb-wait notifiers */
+	.priority = 1,
+};
 
 static void __init ctr_suspend_retry_init(void)
 {
@@ -335,10 +400,9 @@ void ctr_pm_lcd_deinit(void)
 		return;
 	ctr_lcd_rst_saved = readl(ctr_lcd + LCD_RST);
 	ctr_lcd_signal_saved = readl(ctr_lcd + LCD_SIGNAL_CNT);
-	/* stop H/V sync, then hold the panel controllers in reset */
-	writel(ctr_lcd_signal_saved | LCD_SIGNAL_DIS, ctr_lcd + LCD_SIGNAL_CNT);
-	udelay(50);
-	writel(LCD_RST_ASSERT, ctr_lcd + LCD_RST);
+	/* Power the panel controllers off over I2C *before* holding them in
+	 * reset: a controller held in reset NAKs its address (the earlier
+	 * order failed with EIO on every boot).  Then stop H/V sync. */
 	for (i = 0; i < 2; i++) {
 		int ret = ctr_i2c_write_reg(i ? CTR_I2C_LCD_BOTTOM : CTR_I2C_LCD_TOP,
 					    LCD_I2C_REG_POWER, LCD_REG_POWER_OFF);
@@ -346,6 +410,9 @@ void ctr_pm_lcd_deinit(void)
 			pr_warn("ctr-pm: panel %d power-off I2C write failed: %d\n",
 				i, ret);
 	}
+	writel(ctr_lcd_signal_saved | LCD_SIGNAL_DIS, ctr_lcd + LCD_SIGNAL_CNT);
+	udelay(50);
+	writel(LCD_RST_ASSERT, ctr_lcd + LCD_RST);
 }
 EXPORT_SYMBOL_GPL(ctr_pm_lcd_deinit);
 
@@ -355,26 +422,28 @@ void ctr_pm_lcd_init(void)
 
 	if (!ctr_lcd)
 		return;
-	/* take the controllers out of reset, then restore sync routing */
+	/* libn3ds LCD_init order: release reset, route H/V sync, wait 10 ms
+	 * for the panel supply and controllers to finish resetting, then the
+	 * controller register init; ctr_lid's resume callback calls
+	 * ctr_backlight_display_on() after this to restore the MCU rails. */
 	writel(LCD_RST_RELEASE, ctr_lcd + LCD_RST);
-	udelay(100);
 	writel(ctr_lcd_signal_saved & ~LCD_SIGNAL_DIS,
 	       ctr_lcd + LCD_SIGNAL_CNT);
+	msleep(10);
 
 	for (i = 0; i < 2; i++) {
 		u8 addr = i ? CTR_I2C_LCD_BOTTOM : CTR_I2C_LCD_TOP;
 
-		/* The panel controller ID is readable at 0xFF (3dbrew). */
+		/* Controller rev is 0xC3/0xC7/0xE1/0x10/0x01 on retail
+		 * hardware: write 0xFE=0xAA, status 0, display enable 0x10.
+		 * 0x11=0x10/0x50=0x01 is only for a controller reporting
+		 * revision 0 (dead panel), so do not overwrite image config. */
 		ret = ctr_i2c_write_reg(addr, LCD_I2C_REG_RST_STATUS, 0xAA);
 		if (ret) {
 			pr_warn("ctr-pm: panel %d reset-status I2C write failed: %d\n",
 				i, ret);
 			continue;
 		}
-		ret = ctr_i2c_write_reg(addr, LCD_I2C_REG_UNK11, 0x10);
-		if (ret)
-			pr_warn("ctr-pm: panel %d init I2C write failed: %d\n",
-				i, ret);
 		ret = ctr_i2c_write_reg(addr, LCD_I2C_REG_STATUS, 0x00);
 		if (ret)
 			pr_warn("ctr-pm: panel %d status I2C write failed: %d\n",
@@ -568,10 +637,7 @@ static int ctr_pm_begin(suspend_state_t state)
 {
 	if (pm_wakelocks_active()) {
 		pr_info("ctr-pm: Android wakelock held, not sleeping (will retry)\n");
-		if (!READ_ONCE(ctr_suspend_requested)) {
-			WRITE_ONCE(ctr_suspend_requested, true);
-			schedule_delayed_work(&ctr_suspend_retry, 2 * HZ);
-		}
+		ctr_pm_defer_if_wakelock();
 		return -EBUSY;
 	}
 
@@ -586,7 +652,7 @@ static int ctr_pm_begin(suspend_state_t state)
 
 static int ctr_pm_enter(suspend_state_t state)
 {
-	u32 wake_enable, reason;
+	u32 wake_enable, wake_src, reason;
 
 	/*
 	 * SMP sleep invariant: the suspend core offlines every non-boot CPU
@@ -638,13 +704,19 @@ static int ctr_pm_enter(suspend_state_t state)
 		return -EBUSY;
 	}
 
-	/* clear stale wake reasons, then arm only lid-open and the MCU line */
+	/* clear stale wake reasons, then arm the MCU line and - only while
+	 * the lid is actually closed - the shell-opened wake.  With the lid
+	 * already open the shell-open input is asserted, so enabling it makes
+	 * the very next PDN sleep wake immediately (reason bit 3).  Buttons,
+	 * charger and RTC alarm wake through the MCU line. */
 	reason = readl(ctr_pdn + PDN_WAKE_REASON);
 	if (reason)
 		writel(reason, ctr_pdn + PDN_WAKE_REASON);
 	wake_enable = readl(ctr_pdn + PDN_WAKE_ENABLE);
-	writel(PDN_WAKE_SHELL_OPENED | PDN_WAKE_GPIO_3_9,
-	       ctr_pdn + PDN_WAKE_ENABLE);
+	wake_src = PDN_WAKE_GPIO_3_9;
+	if (ctr_lid_is_closed())
+		wake_src |= PDN_WAKE_SHELL_OPENED;
+	writel(wake_src, ctr_pdn + PDN_WAKE_ENABLE);
 
 	flush_cache_all();
 	if (ctr_scu_base)
@@ -718,10 +790,12 @@ static int __init ctr_pm_init(void)
 	ctr_vram_init();
 	ctr_suspend_retry_init();
 
+	if (register_pm_notifier(&ctr_pm_nb))
+		pr_warn("ctr-pm: cannot register PM notifier; wakelock refusal stays in .begin\n");
 	suspend_set_ops(&ctr_pm_ops);
 	pr_info("ctr-pm: sleep mode ready: %s (%d VRAM buffer%s kept for deep sleep)\n",
-		ctr_deep_sleep ? "deep PDN sleep (ctr_deep_sleep=0 for light fallback)"
-			       : "light screen-off sleep (ctr_deep_sleep=1 for PDN sleep)",
+		ctr_deep_sleep ? "deep PDN sleep (ctr_deep_sleep=0 for light fallback; WARNING: no FCRAM self-refresh, corrupts RAM)"
+			       : "light screen-off sleep (ctr_deep_sleep=1 for unvalidated PDN sleep)",
 		ctr_vram_count, ctr_vram_count == 1 ? "" : "s");
 	return 0;
 }

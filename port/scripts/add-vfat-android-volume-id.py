@@ -21,7 +21,7 @@ import os
 import pathlib
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-3ds"))
+kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
 f = kd / "fs/fat/file.c"
 s = f.read_text()
 MARK = "VFAT_IOCTL_GET_VOLUME_ID"

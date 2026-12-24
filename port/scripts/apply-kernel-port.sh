@@ -2,7 +2,7 @@
 # apply-kernel-port.sh - apply the Cyano3DS (CM7.2-on-Nintendo-3DS) kernel port
 #
 # Usage: apply-kernel-port.sh [kernel-tree]
-#        (default kernel tree: $HOME/p3ds/src/linux-3ds)
+#        (default kernel tree: $HOME/p3ds/src/linux-5.11.22)
 #
 # Everything this script touches lives in this repository under port/ and
 # src/android-staging/ so that the port stays reviewable and re-appliable on a
@@ -20,12 +20,18 @@
 
 set -euo pipefail
 
-KD="${1:-$HOME/p3ds/src/linux-3ds}"
+KD="${1:-$HOME/p3ds/src/linux-5.11.22}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
 SRC="$PORT/../src"                          # <repo>/src (created below if missing)
 
 say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+[ -f "$KD/Makefile" ] || die "no kernel tree at $KD"
+# Hard guard: refuse the quarantined 5.11.0-rc1 tree before modifying anything.
+base="$(awk '/^VERSION *=/ {v=$3} /^PATCHLEVEL *=/ {p=$3} /^SUBLEVEL *=/ {s=$3} /^EXTRAVERSION *=/ {e=$3} END {print v "." p "." s e}' "$KD/Makefile")"
+[ "$base" = "5.11.22" ] ||
+	die "kernel tree $KD is $base, expected 5.11.22; start from a vanilla linux-5.11.22 tree and run port/scripts/apply-linux3ds-delta.sh \"$KD\" first"
 
 # Fresh clones have no src/ (it is gitignored); link the tracked android-staging
 # pointer automatically instead of failing on the first `cd "$SRC"`.
@@ -37,7 +43,6 @@ if [ ! -e "$SRC/android-staging" ]; then
 fi
 SRC="$(cd "$SRC" && pwd)"
 
-[ -f "$KD/Makefile" ] || die "no kernel tree at $KD"
 # The linux-3ds platform port has to be in place before the overlay: on a
 # vanilla tree it comes from apply-linux3ds-delta.sh.
 [ -d "$KD/drivers/platform/nintendo3ds" ] ||
@@ -698,6 +703,101 @@ install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_lid.c" \
 	"$KD/drivers/platform/nintendo3ds/ctr_lid.c"
 python3 "$PORT/scripts/add-ctr-sleep.py" "$KD"
 
+# CPU-hotplug RCU dynticks bookkeeping (backports of upstream fixes):
+# 5.11's rcutree_prepare_cpu() calls rcu_dynticks_eqs_online() while running
+# on the control CPU, but that helper uses this_cpu_ptr(): the incoming CPU's
+# dynticks counter is left in extended quiescent state after hotplug online.
+# The 3DS light-sleep suspend parks and resuscitates every secondary on each
+# suspend; after the first wake CPU1/2/3 ran with RCU thinking they were
+# idle, and the second suspend's stop_machine hit "It is illegal to call this
+# from idle state" (kernel/rcu/tree.c:428, migration/1) on hardware.  Move
+# the call to rcu_cpu_starting() (runs on the incoming CPU, upstream 5.16).
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+p = kd / "kernel/rcu/tree.c"
+s = p.read_text()
+marker = "[3ds] rcu_dynticks_eqs_online() moved to rcu_cpu_starting()"
+if marker in s:
+    print("    kernel/rcu/tree.c: rcu_dynticks_eqs_online fix already present")
+else:
+    old = ("\trdp->dynticks_nesting = 1;\t/* CPU not up, no tearing. */\n"
+           "\trcu_dynticks_eqs_online();\n"
+           "\traw_spin_unlock_rcu_node(rnp);\t\t/* irqs remain disabled. */\n")
+    new = ("\trdp->dynticks_nesting = 1;\t/* CPU not up, no tearing. */\n"
+           "\t/* [3ds] rcu_dynticks_eqs_online() moved to rcu_cpu_starting():\n"
+           "\t * this function runs on the control CPU, but the dynticks\n"
+           "\t * update must run on the incoming CPU (upstream 5.16). */\n"
+           "\traw_spin_unlock_rcu_node(rnp);\t\t/* irqs remain disabled. */\n")
+    assert s.count(old) == 1, "kernel/rcu/tree.c: prepare_cpu eqs anchor not found"
+    s = s.replace(old, new, 1)
+    old2 = ("\tif (rdp->cpu_started)\n"
+            "\t\treturn;\n"
+            "\trdp->cpu_started = true;\n"
+            "\n"
+            "\trnp = rdp->mynode;\n"
+            "\tmask = rdp->grpmask;\n"
+            "\tWRITE_ONCE(rnp->ofl_seq, rnp->ofl_seq + 1);\n"
+            "\tWARN_ON_ONCE(!(rnp->ofl_seq & 0x1));\n"
+            "\tsmp_mb(); // Pair with rcu_gp_cleanup()'s ->ofl_seq barrier().\n")
+    new2 = ("\tif (rdp->cpu_started)\n"
+            "\t\treturn;\n"
+            "\trdp->cpu_started = true;\n"
+            "\n"
+            "\trnp = rdp->mynode;\n"
+            "\tmask = rdp->grpmask;\n"
+            "\tWRITE_ONCE(rnp->ofl_seq, rnp->ofl_seq + 1);\n"
+            "\tWARN_ON_ONCE(!(rnp->ofl_seq & 0x1));\n"
+            "\t/* [3ds] run on the incoming CPU so its own dynticks counter\n"
+            "\t * leaves extended quiescent state after hotplug online. */\n"
+            "\trcu_dynticks_eqs_online();\n"
+            "\tsmp_mb(); // Pair with rcu_gp_cleanup()'s ->ofl_seq barrier().\n")
+    assert s.count(old2) == 1, "kernel/rcu/tree.c: cpu_starting anchor not found"
+    s = s.replace(old2, new2, 1)
+    p.write_text(s)
+    print("    kernel/rcu/tree.c: move rcu_dynticks_eqs_online() to rcu_cpu_starting()")
+PY
+
+# stop_machine: rcu_momentary_dyntick_idle() requires IRQs disabled and a
+# non-idle context.  5.11's multi_cpu_stop() called it on every loop pass,
+# including MULTI_STOP_PREPARE while IRQs are still enabled; backport the
+# upstream fix restricting it to the spinning-wait branch after IRQ disable.
+python3 - "$KD" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1])
+p = kd / "kernel/stop_machine.c"
+s = p.read_text()
+marker = "[3ds] stop_machine: rcu_momentary_dyntick_idle after IRQ disable"
+if marker in s:
+    print("    kernel/stop_machine.c: rcu_momentary_dyntick_idle fix already present")
+else:
+    old = ("\t\t} else if (curstate > MULTI_STOP_PREPARE) {\n"
+           "\t\t\t/*\n"
+           "\t\t\t * At this stage all other CPUs we depend on must spin\n"
+           "\t\t\t * in the same loop. Any reason for hard-lockup should\n"
+           "\t\t\t * be detected and reported on their side.\n"
+           "\t\t\t */\n"
+           "\t\t\ttouch_nmi_watchdog();\n"
+           "\t\t}\n"
+           "\t\trcu_momentary_dyntick_idle();\n"
+           "\t} while (curstate != MULTI_STOP_EXIT);\n")
+    new = ("\t\t} else if (curstate > MULTI_STOP_PREPARE) {\n"
+           "\t\t\t/*\n"
+           "\t\t\t * At this stage all other CPUs we depend on must spin\n"
+           "\t\t\t * in the same loop. Any reason for hard-lockup should\n"
+           "\t\t\t * be detected and reported on their side.\n"
+           "\t\t\t */\n"
+           "\t\t\ttouch_nmi_watchdog();\n"
+           "\t\t\t/* [3ds] stop_machine: rcu_momentary_dyntick_idle after IRQ disable */\n"
+           "\t\t\trcu_momentary_dyntick_idle();\n"
+           "\t\t}\n"
+           "\t} while (curstate != MULTI_STOP_EXIT);\n")
+    assert s.count(old) == 1, "kernel/stop_machine.c: multi_cpu_stop anchor not found"
+    s = s.replace(old, new, 1)
+    p.write_text(s)
+    print("    kernel/stop_machine.c: call rcu_momentary_dyntick_idle() only after IRQ disable")
+PY
+
 # CM6 runs the old-3DS/CTR device tree on a New 3DS too.  The SCU then reports
 # all four cores while the CTR DT describes only two, so nr_cpu_ids is 2 and
 # per-CPU areas exist only for CPUs 0 and 1.  Never mark possible CPUs past
@@ -880,18 +980,70 @@ def patch(path, marker, fn, what):
     print(f"    {path.name}: {what}")
 
 
-# 1. Header declaration for the cancel function pm.c exports.  Non-CTR builds
-#    get a no-op so kernel/power/main.c stays generic.
+# 1. Header declarations for the helpers mach-ctr/pm.c exports.  Non-CTR
+#    builds get no-ops so kernel/power/main.c stays generic.
 p = kd / "include/linux/suspend.h"
 def suspend_h(s):
-    decl = ("\n/* cyano3ds: cancel a pending wakelock suspend retry (mach-ctr/pm.c) */\n"
+    decl = ("\n/* cyano3ds: wakelock suspend deferral/retry helpers (mach-ctr/pm.c) */\n"
             "#ifdef CONFIG_ARCH_CTR\n"
+            "bool ctr_pm_defer_if_wakelock(void);\n"
             "void ctr_pm_cancel_suspend_request(void);\n"
+            "void ctr_pm_schedule_suspend_retry(void);\n"
             "#else\n"
+            "static inline bool ctr_pm_defer_if_wakelock(void) { return false; }\n"
             "static inline void ctr_pm_cancel_suspend_request(void) {}\n"
+            "static inline void ctr_pm_schedule_suspend_retry(void) {}\n"
             "#endif\n")
     return s.rstrip("\n") + "\n" + decl
-patch(p, "ctr_pm_cancel_suspend_request", suspend_h, "cancel declaration")
+patch(p, "ctr_pm_cancel_suspend_request", suspend_h, "defer/cancel/schedule declarations")
+
+# Repair trees patched before ctr_pm_defer_if_wakelock() existed: the marker
+# above makes patch() a no-op there, so extend the existing declaration block.
+def suspend_h_defer(s):
+    old = ("#ifdef CONFIG_ARCH_CTR\n"
+           "void ctr_pm_cancel_suspend_request(void);\n"
+           "#else\n"
+           "static inline void ctr_pm_cancel_suspend_request(void) {}\n"
+           "#endif\n")
+    new = ("#ifdef CONFIG_ARCH_CTR\n"
+           "bool ctr_pm_defer_if_wakelock(void);\n"
+           "void ctr_pm_cancel_suspend_request(void);\n"
+           "#else\n"
+           "static inline bool ctr_pm_defer_if_wakelock(void) { return false; }\n"
+           "static inline void ctr_pm_cancel_suspend_request(void) {}\n"
+           "#endif\n")
+    if old not in s:
+        raise SystemExit("suspend.h: existing CTR declaration block not found")
+    return s.replace(old, new, 1)
+patch(p, "ctr_pm_defer_if_wakelock", suspend_h_defer, "defer declaration repair")
+
+# Repair trees carrying the defer/cancel block before the shell-close retry
+# helper was added.
+def suspend_h_schedule(s):
+    old = ("#ifdef CONFIG_ARCH_CTR\n"
+           "bool ctr_pm_defer_if_wakelock(void);\n"
+           "void ctr_pm_cancel_suspend_request(void);\n"
+           "#else\n"
+           "static inline bool ctr_pm_defer_if_wakelock(void) { return false; }\n"
+           "static inline void ctr_pm_cancel_suspend_request(void) {}\n"
+           "#endif\n")
+    new = ("#ifdef CONFIG_ARCH_CTR\n"
+           "bool ctr_pm_defer_if_wakelock(void);\n"
+           "void ctr_pm_cancel_suspend_request(void);\n"
+           "void ctr_pm_schedule_suspend_retry(void);\n"
+           "#else\n"
+           "static inline bool ctr_pm_defer_if_wakelock(void) { return false; }\n"
+           "static inline void ctr_pm_cancel_suspend_request(void) {}\n"
+           "static inline void ctr_pm_schedule_suspend_retry(void) {}\n"
+           "#endif\n")
+    if old in s:
+        return s.replace(old, new, 1)
+    # Fresh trees patched by suspend_h() already have it; only fail if the
+    # marker was somehow missing after patch() skipped.
+    if "ctr_pm_schedule_suspend_retry" in s:
+        return s
+    raise SystemExit("suspend.h: defer/cancel declaration block not found")
+patch(p, "ctr_pm_schedule_suspend_retry", suspend_h_schedule, "schedule declaration repair")
 
 # 2. state_store: CM7's power HAL writes "on" on screen-on.  Cancel the
 #    pending retry and return success; "mem"/"freeze" are untouched.  Match
@@ -911,6 +1063,31 @@ def state_store(s):
            "\t}\n" + old)
     return s.replace(old, new, 1)
 patch(p, "ctr_pm_cancel_suspend_request", state_store, "state_store cancels retry on on")
+
+# 2b. Do not reach pm_suspend() while a userspace wakelock is held:
+#     suspend_prepare() freezes userspace before platform .begin() can refuse,
+#     so each attempt freezes Android (~0.4 s) for nothing.  Defer to the
+#     retry work instead (it polls without freezing) and return success.
+def state_store_defer(s):
+    old = ("\t\tif (state == PM_SUSPEND_MEM)\n"
+           "\t\t\tstate = mem_sleep_current;\n"
+           "\n"
+           "\t\terror = pm_suspend(state);\n")
+    if old not in s:
+        raise SystemExit("main.c: state_store mem_sleep/pm_suspend block not found")
+    new = ("\t\tif (state == PM_SUSPEND_MEM)\n"
+           "\t\t\tstate = mem_sleep_current;\n"
+           "\n"
+           "\t\t/* cyano3ds: a held Android wakelock must not reach\n"
+           "\t\t * pm_suspend(): suspend_prepare() freezes userspace before\n"
+           "\t\t * the platform .begin() can refuse.  Defer instead. */\n"
+           "\t\tif (state == PM_SUSPEND_MEM && ctr_pm_defer_if_wakelock())\n"
+           "\t\t\terror = 0;\n"
+           "\t\telse\n"
+           "\t\t\terror = pm_suspend(state);\n")
+    return s.replace(old, new, 1)
+patch(p, "ctr_pm_defer_if_wakelock", state_store_defer,
+      "state_store defers mem while a wakelock is held")
 
 # 3. mcu/intc.c: make charger plug/unplug (8/9) and RTC alarm (10) real IRQ
 #    lines, so they can be mappable wake sources.  Bits 24-29 (LCD acks) stay
@@ -1060,7 +1237,24 @@ def charger(s):
 patch(p, "device_init_wakeup(dev, true)", charger, "charger wakeup source")
 
 # 6. ctr_i2c.c: exported bus-2 register write for the deep PDN LCD re-init.
+# 3dbrew "I2C devices": device bus 2 is MMIO 0x10144000 (the same controller
+# as the MCU); the panel controllers are 7-bit 0x16/0x17 (8-bit 0x2C/0x2E)
+# there.  0x10148000 is bus 3 (IR/gyro/extrapad) and NAKs the panels.
+# Linux names 0x10144000 "i2c-1" because DT i2c@10161000 is registered first.
 p = kd / "drivers/platform/nintendo3ds/ctr_i2c.c"
+bus_lookup = ("\t/* The LCD panels are on 3dbrew I2C bus 2 = 0x10144000\n"
+              "\t * (the MCU bus; Linux adapter i2c-1), 7-bit addresses\n"
+              "\t * 0x16/0x17.  NOT 0x10148000 (bus 3: IR/gyro/extrapad).\n"
+              "\t * Match the MMIO resource: on 5.11 the DT node's\n"
+              "\t * ->name is \"<NULL>\" (the node name lives in\n"
+              "\t * ->full_name), so strcmp(of_node->name, ...) never\n"
+              "\t * matched and ctr_i2c_write_reg() returned -ENODEV. */\n"
+              "\t{\n"
+              "\t\tstruct resource *res = platform_get_resource(pdev,\n"
+              "\t\t\t\t\t\t\tIORESOURCE_MEM, 0);\n"
+              "\t\tif (res && res->start == 0x10144000)\n"
+              "\t\t\tctr_i2c_bus2 = adap;\n"
+              "\t}\n")
 def i2c(s):
     if "#include <linux/of.h>" not in s:
         s = s.replace("#include <linux/platform_device.h>\n",
@@ -1095,19 +1289,7 @@ EXPORT_SYMBOL_GPL(ctr_i2c_write_reg);
     s = s.replace(anchor, anchor + helper, 1)
     adapter = "\tadap->algo_data\t= i2c;\n"
     if adapter in s:
-        s = s.replace(adapter, adapter +
-                      "\t/* The LCD panels are on I2C bus 2 = 0x10148000 (the\n"
-                      "\t * IR/gyro controller), NOT the MCU bus at 0x10144000.\n"
-                      "\t * Match the MMIO resource: on 5.11 the DT node's\n"
-                      "\t * ->name is \"<NULL>\" (the node name lives in\n"
-                      "\t * ->full_name), so strcmp(of_node->name, ...) never\n"
-                      "\t * matched and ctr_i2c_write_reg() returned -ENODEV. */\n"
-                      "\t{\n"
-                      "\t\tstruct resource *res = platform_get_resource(pdev,\n"
-                      "\t\t\t\t\t\t\tIORESOURCE_MEM, 0);\n"
-                      "\t\tif (res && res->start == 0x10148000)\n"
-                      "\t\t\tctr_i2c_bus2 = adap;\n"
-                      "\t}\n", 1)
+        s = s.replace(adapter, adapter + bus_lookup, 1)
     remove = ("static int ctr_i2c_remove(struct platform_device *pdev)\n"
               "{\n\tstruct ctr_i2c *i2c = platform_get_drvdata(pdev);\n")
     if remove in s:
@@ -1118,30 +1300,35 @@ EXPORT_SYMBOL_GPL(ctr_i2c_write_reg);
 patch(p, "ctr_i2c_write_reg", i2c, "bus-2 panel I2C helper")
 
 # Repair trees patched before the bus-2 lookup was fixed (the marker above
-# makes patch() a no-op on them): the old code compared ->name against
-# "i2c@10144000", which both never matched and named the MCU bus.
+# makes patch() a no-op on them): the original code compared ->name against
+# a DT name that never matched, and the b1c49b7 rewrite pointed at the wrong
+# controller (0x10148000, the IR/gyro/extrapad bus).
 s = p.read_text()
-old_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
-           "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
-           "\t\tctr_i2c_bus2 = adap;\n")
-new_bus = ("\t/* The LCD panels are on I2C bus 2 = 0x10148000 (the\n"
-           "\t * IR/gyro controller), NOT the MCU bus at 0x10144000.\n"
-           "\t * Match the MMIO resource: on 5.11 the DT node's\n"
-           "\t * ->name is \"<NULL>\" (the node name lives in\n"
-           "\t * ->full_name), so strcmp(of_node->name, ...) never\n"
-           "\t * matched and ctr_i2c_write_reg() returned -ENODEV. */\n"
-           "\t{\n"
-           "\t\tstruct resource *res = platform_get_resource(pdev,\n"
-           "\t\t\t\t\t\t\tIORESOURCE_MEM, 0);\n"
-           "\t\tif (res && res->start == 0x10148000)\n"
-           "\t\t\tctr_i2c_bus2 = adap;\n"
-           "\t}\n")
-if old_bus in s:
-    verify = "platform_get_resource(pdev" not in s.replace(old_bus, "")
-    if verify:
-        s = s.replace(old_bus, new_bus, 1)
+old_strcmp_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
+                  "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
+                  "\t\tctr_i2c_bus2 = adap;\n")
+old_wrong_bus = ("\t/* The LCD panels are on I2C bus 2 = 0x10148000 (the\n"
+                 "\t * IR/gyro controller), NOT the MCU bus at 0x10144000.\n"
+                 "\t * Match the MMIO resource: on 5.11 the DT node's\n"
+                 "\t * ->name is \"<NULL>\" (the node name lives in\n"
+                 "\t * ->full_name), so strcmp(of_node->name, ...) never\n"
+                 "\t * matched and ctr_i2c_write_reg() returned -ENODEV. */\n"
+                 "\t{\n"
+                 "\t\tstruct resource *res = platform_get_resource(pdev,\n"
+                 "\t\t\t\t\t\t\tIORESOURCE_MEM, 0);\n"
+                 "\t\tif (res && res->start == 0x10148000)\n"
+                 "\t\t\tctr_i2c_bus2 = adap;\n"
+                 "\t}\n")
+for old_bus in (old_wrong_bus, old_strcmp_bus):
+    if old_bus in s:
+        s = s.replace(old_bus, bus_lookup, 1)
         p.write_text(s)
-        print("    ctr_i2c.c: fixed panel I2C bus lookup to 0x10148000")
+        print("    ctr_i2c.c: fixed panel I2C bus lookup to 0x10144000")
+        break
+else:
+    if ("res->start == 0x10148000" in s or
+            "strcmp(dev->of_node->name" in s):
+        raise SystemExit("ctr_i2c.c: could not repair the old panel bus lookup")
 
 # 7. PDN resets the on-SoC bus controllers too.  Re-apply the probe-time
 #    sanity reset on resume; without this the panel I2C writes above would go
@@ -1179,6 +1366,78 @@ static const struct dev_pm_ops ctr_i2c_pm_ops = {
         s = s.replace(name, name + "\t\t.pm\t= &ctr_i2c_pm_ops,\n", 1)
     return s
 patch(p, "ctr_i2c_resume", i2c_resume, "I2C controller resume after PDN")
+
+# 7b. Retry a NAKed transfer.  The 3DS MCU transiently NACKs one transfer
+#     (e.g. while servicing a pending interrupt; observed as ENXIO -6 on a
+#     single sleep IRQ_MASK byte while the next write succeeded).  libn3ds
+#     retries the address phase up to 8 times for the same reason.  Retry
+#     NACKs (-ENXIO/-EIO) as a whole message; timeouts are not retried.
+p = kd / "drivers/platform/nintendo3ds/ctr_i2c.c"
+def i2c_retry(s):
+    old_head = ("static int ctr_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,\n"
+                "\t\t\t       int num)\n{\n"
+                "\tint i, plen, err;\n"
+                "\tstruct i2c_msg *msg;\n"
+                "\tstruct ctr_i2c *i2c = container_of(adap, struct ctr_i2c, adap);\n"
+                "\n"
+                "\tif (!num)\n"
+                "\t\treturn 0;\n"
+                "\n"
+                "\tfor (i = 0; i < num; i++) {\n")
+    new_head = ("static int ctr_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,\n"
+                "\t\t\t       int num)\n{\n"
+                "\tint i, plen, err;\n"
+                "\tint tries = 8;\n"
+                "\tstruct i2c_msg *msg;\n"
+                "\tstruct ctr_i2c *i2c = container_of(adap, struct ctr_i2c, adap);\n"
+                "\n"
+                "\tif (!num)\n"
+                "\t\treturn 0;\n"
+                "\n"
+                "\t/* cyano3ds: retry a NAKed I2C transfer (transient MCU NACK) */\n"
+                "retry:\n"
+                "\tfor (i = 0; i < num; i++) {\n")
+    old_sel = ("\t\t\terr = ctr_i2c_select_device(i2c, msg, msg->len == 0);\n"
+               "\t\t\tif (err)\n"
+               "\t\t\t\treturn i ? i : err;\n")
+    new_sel = ("\t\t\terr = ctr_i2c_select_device(i2c, msg, msg->len == 0);\n"
+               "\t\t\tif (err) {\n"
+               "\t\t\t\tif (--tries > 0 &&\n"
+               "\t\t\t\t    (err == -ENXIO || err == -EIO)) {\n"
+               "\t\t\t\t\tusleep_range(100, 200);\n"
+               "\t\t\t\t\tgoto retry;\n"
+               "\t\t\t\t}\n"
+               "\t\t\t\treturn i ? i : err;\n"
+               "\t\t\t}\n")
+    old_done = ("\t\t\tif (plen != msg->len)\n"
+                "\t\t\t\treturn i ? i : (plen < 0 ? plen : -EIO);\n")
+    new_done = ("\t\t\tif (plen != msg->len) {\n"
+                "\t\t\t\terr = plen < 0 ? plen : -EIO;\n"
+                "\t\t\t\tif (--tries > 0 &&\n"
+                "\t\t\t\t    (err == -ENXIO || err == -EIO)) {\n"
+                "\t\t\t\t\tusleep_range(100, 200);\n"
+                "\t\t\t\t\tgoto retry;\n"
+                "\t\t\t\t}\n"
+                "\t\t\t\treturn i ? i : err;\n"
+                "\t\t\t}\n")
+    old_nack = ("\t\tif (!(ctr_i2c_read_cnt(i2c) & I2C_CNT_ERRACK))\n"
+                "\t\t\treturn i ? i : ctr_i2c_abort(i2c);\n")
+    new_nack = ("\t\tif (!(ctr_i2c_read_cnt(i2c) & I2C_CNT_ERRACK)) {\n"
+                "\t\t\tint ret = ctr_i2c_abort(i2c);\n"
+                "\t\t\treturn i ? i : ret;\n"
+                "\t\t}\n")
+    for old in (old_head, old_sel, old_done):
+        if old not in s:
+            raise SystemExit("ctr_i2c.c: master_xfer anchor not found")
+    if old_nack not in s:
+        raise SystemExit("ctr_i2c.c: msg_write NACK anchor not found")
+    s = s.replace(old_head, new_head, 1)
+    s = s.replace(old_sel, new_sel, 1)
+    s = s.replace(old_done, new_done, 1)
+    s = s.replace(old_nack, new_nack, 1)
+    return s
+patch(p, "cyano3ds: retry a NAKed I2C transfer", i2c_retry,
+      "I2C transfer retry on transient NACK")
 
 p = kd / "drivers/platform/nintendo3ds/ctr_spi.c"
 def spi_resume(s):

@@ -214,7 +214,7 @@ def remove_mainline_ath6kl_conflict(kd):
 
 def main():
     kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1
-                      else os.path.expanduser("~/p3ds/src/linux-3ds"))
+                      else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
     if not (kd / "Makefile").exists():
         die("no kernel tree at %s" % kd)
 

@@ -28,7 +28,7 @@ import pathlib
 import sys
 
 KD = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else
-                  pathlib.Path.home() / "p3ds/src/linux-3ds")
+                  pathlib.Path.home() / "p3ds/src/linux-5.11.22")
 SRC = KD / "drivers/platform/nintendo3ds/ctr_i2c.c"
 
 OLD_SELECT = '''static int ctr_i2c_select_device(struct ctr_i2c *i2c, struct i2c_msg *msg)

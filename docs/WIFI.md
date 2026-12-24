@@ -66,8 +66,9 @@ the Octoblimp/Android3DS project.  `port/scripts/fix-wifi-octoblimp.py`
   edit the patch: extract the base the same way, edit a copy, and regenerate
   the patch with `diff -ruN a b` so the paths are `a/...` and `b/...`;
 * `port/kernel/drivers/platform/nintendo3ds/ctr_sdhc.{c,h}` — Octoblimp's SDIO
-  host changes (AR6002 PIO edge fix, card-IRQ timer fallback, `wifi_recover`
-  sysfs) *plus* the Wi-Fi power handling: it requests the `wifi-enable` GPIO,
+  host changes (AR6002 PIO edge fix, unconditional 3 ms SDIO IRQ timer
+  fallback, `wifi_recover` sysfs) *plus* the Wi-Fi power handling: it requests
+  the `wifi-enable` GPIO,
   toggles reset (100 ms low, 50 ms settle before SDIO) and powers the chip
   back up for a recovery;
 * the canonical `nwm` node in `nintendo3ds.dtsi`, including
@@ -186,6 +187,16 @@ The supplicant and `dhcpcd` configs ship with the device tree
 
 ## 7. Behaviour worth knowing
 
+* **SDIO IRQ fallback timer.**  The 3 ms `ctr_sdhc_sdio_poll()` timer calls
+  `mmc_signal_sdio_irq(host->mmc)` unconditionally on every tick while
+  `host->sdio_irq_on` is set (and reschedules itself); this is the
+  hardware-proven path from the original AR6014 bring-up.  Gating that call on
+  `SDHC_CARD_IRQ_STAT & SDHC_SDIO_STAT_IOIRQ` (commit `c8e6715`) was tried and
+  reverted: on 3DS hardware the bit did not latch for WMI scan-complete
+  events, so AR6K never drained them, scans hit the 20 s watchdog and the WMI
+  Control Endpoint filled up (`WMI Control Endpoint is FULL!!!`, dropped
+  control packets, `wpa_supplicant: Scan timeout`).  The card-IRQ handler
+  `ctr_sdhc_sdio_irq()` and the `enable_sdio_irq()` re-arm check are unchanged.
 * **Key format.**  The AR6014 firmware accepts several `WMI_ADD_CIPHER_KEY`
   layouts but only one keeps the link: the 45-byte form with PTK usage 0 and
   GTK usage 1, which is what the DSi library dsiwifi sends.  The others

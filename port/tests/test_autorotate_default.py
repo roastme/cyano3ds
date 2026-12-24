@@ -46,7 +46,7 @@ rot_end = fb.index("fi", rot_at)
 rot_branch = fb[rot_at:rot_end]
 check(rot_at < rot_sql < rot_end and "POKE=1" in rot_branch,
       "the first-boot autorotate migration does not add the row and poke settings reload")
-fb_sql_ok = fb.index('if /system/xbin/sqlite3 "$SDB" "$SQL" 2>/dev/null; then')
+fb_sql_ok = fb.index('if [ "$SQL_OK" = 1 ]; then')
 fb_mark = fb.index('[ "$ROT_MARKED" = 0 ] && : > "$ROT_MARK"')
 check(fb_sql_ok < fb_mark and
       fb[fb_sql_ok:fb_mark].count(": > \"$ROT_MARK\"") == 0,

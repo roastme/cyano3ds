@@ -70,7 +70,25 @@ if [ -n "$LID" ]; then
 	elif ! grep -q "PowerManagerService: bootCompleted" /mnt/probe/android-log.txt 2>/dev/null; then
 		info "lid not armed yet (it waits 15 s after bootCompleted, which has not happened; the rest of this report is still valid)"
 	else
-		fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null))"
+		# Lid sleep is opt-in (Settings.System cyano3ds_lid_sleep=1 or
+		# CYANO3DS/lid-sleep); disarmed is the expected default.
+		LID_SET=$(/system/xbin/sqlite3 \
+			/data/data/com.android.providers.settings/databases/settings.db \
+			"SELECT value FROM system WHERE name='cyano3ds_lid_sleep' LIMIT 1;" 2>/dev/null)
+		LID_FLAG=/mnt/sd/CYANO3DS/lid-sleep
+		if [ -e "$LID_FLAG" ]; then
+			lv=$(head -c 32 "$LID_FLAG" 2>/dev/null | tr -d ' \t\r\n')
+			case "$lv" in
+				''|0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee])
+					pass "lid sleep disabled (opt-in via Cyano3DS settings or CYANO3DS/lid-sleep=$lv)" ;;
+				*)
+					fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null); CYANO3DS/lid-sleep opted in)" ;;
+			esac
+		elif [ "$LID_SET" != 1 ]; then
+			pass "lid sleep disabled (opt-in via Cyano3DS settings or CYANO3DS/lid-sleep)"
+		else
+			fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null); Settings.System cyano3ds_lid_sleep=1)"
+		fi
 	fi
 	check "pre-suspend hook is /bin/presuspend" grep -qx /bin/presuspend "$LID/presuspend_hook"
 	info "lid closed now: $(cat "$LID/closed" 2>/dev/null)"
@@ -81,20 +99,28 @@ check "suspend to RAM offered" grep -qw mem /mnt/sysfs-real/power/state
 MODE=$(kmsg 'ctr-pm: sleep mode ready' | tail -n 1)
 info "sleep mode: $(echo "$MODE" | strip)"
 case "$MODE" in
-	*"deep PDN sleep"*) pass "deep PDN sleep is the default suspend mode" ;;
-	*"screen-off sleep"*) fail "light screen-off sleep active (deep PDN default not in effect)" ;;
+	*"deep PDN sleep"*) fail "deep PDN sleep active (unsafe until FCRAM self-refresh; light screen-off sleep is the default)" ;;
+	*"screen-off sleep"*) pass "light screen-off sleep is the default suspend mode (deep PDN disabled until FCRAM self-refresh)" ;;
 	'') info "sleep mode line not in kmsg (log rotated or older kernel)" ;;
 	*) info "sleep mode: $MODE" ;;
 esac
 n=$(kmsg "ctr-pm: woke up" | wc -l)
-light=$(kmsg "ctr-pm: woke up (screen-off sleep" | wc -l)
-deep=$(kmsg "ctr-pm: woke up (PDN wake reason" | wc -l)
+# kmsg() uses grep -E: escape the literal "(" or grep exits with
+# "Unmatched (" and the counts stay 0 even when sleeps happened.
+light=$(kmsg "ctr-pm: woke up \(screen-off sleep" | wc -l)
+deep=$(kmsg "ctr-pm: woke up \(PDN wake reason" | wc -l)
 info "sleeps this boot: $n (deep PDN: $deep; light fallback: $light)"
 info "$(kmsg 'ctr-pm: woke up' | tail -n 1 | strip)"
+defer=$(kmsg "ctr-pm: Android wakelock held, suspend deferred" | wc -l)
+[ "$defer" -gt 0 ] && info "wakelock-deferred suspends: $defer (retry work polls without freezing)"
 if [ "$light" -gt 0 ]; then
-	fail "light sleep fallback observed ($light of $n sleeps; deep default not holding)"
-elif [ "$deep" -gt 0 ]; then
-	pass "all $deep sleeps used deep PDN (no light fallback)"
+	pass "light screen-off sleep observed ($light of $n sleeps; expected default)"
+fi
+if [ "$deep" -gt 0 ]; then
+	fail "deep PDN sleep observed ($deep of $n sleeps; unsafe until FCRAM self-refresh)"
+fi
+if [ "$light" -eq 0 ] && [ "$deep" -eq 0 ]; then
+	info "no sleeps observed this boot (screen timeout defaults to -1, never auto-sleep/lock)"
 fi
 r=$(kmsg "sleep refused" | wc -l)
 [ "$r" -gt 0 ] && info "refused suspends: $r ($(kmsg 'PM: .*failed to suspend|suspend.*error' | tail -n 1 | strip))"
@@ -368,8 +394,11 @@ else
 fi
 
 echo "--- screen timeout / lock screen ---"
-T=$(/system/xbin/sqlite3 /data/data/com.android.providers.settings/databases/settings.db \
+TO_DB=/data/data/com.android.providers.settings/databases/settings.db
+T=$(/system/xbin/sqlite3 "$TO_DB" \
 	"SELECT value FROM system WHERE name='screen_off_timeout'" 2>/dev/null)
+UI_TO=$(/system/xbin/sqlite3 "$TO_DB" \
+	"SELECT value FROM system WHERE name='cyano3ds_screen_timeout' LIMIT 1;" 2>/dev/null)
 OVR=$(head -c 64 /mnt/sd/CYANO3DS/screen-timeout 2>/dev/null | tr -d ' \t\r\n')
 normal_timeout() {
 	case "$1" in
@@ -378,7 +407,21 @@ normal_timeout() {
 	esac
 }
 if [ -n "$OVR" ]; then
+	info "screen timeout source: CYANO3DS/screen-timeout=$OVR (card override wins over Settings.System)"
+elif [ -n "$UI_TO" ]; then
+	info "screen timeout source: Settings.System cyano3ds_screen_timeout=$UI_TO"
+elif [ -f /data/.cyano3ds_screen_awake ]; then
+	info "screen timeout source: default -1 never auto-sleep/lock (migration marker /data/.cyano3ds_screen_awake set)"
+else
+	info "screen timeout source: default -1 never auto-sleep/lock (beta4 power default disabled; one-time migration pending or no settings.db)"
+fi
+info "screen_off_timeout in settings.db: ${T:-unreadable} ms (-1 = never auto-sleep/lock)"
+if [ -n "$OVR" ]; then
 	pass "screen timeout overridden by CYANO3DS/screen-timeout=$OVR (settings.db=${T:-unreadable})"
+elif [ -z "$T" ]; then
+	info "screen_off_timeout unreadable (settings.db not yet available)"
+elif [ "$T" = "-1" ]; then
+	pass "screen_off_timeout=-1 (never auto-sleep/lock; beta4 power default disabled)"
 elif normal_timeout "$T"; then
 	pass "screen_off_timeout=$T ms (normal Android timeout; POWER/HOME/lid wake to the stock lock screen)"
 else

@@ -22,7 +22,7 @@ import sys
 PORT = pathlib.Path(__file__).resolve().parent.parent      # <repo>/port
 DRV = PORT / "kernel/drivers/platform/nintendo3ds/ctr_gyro.c"
 KD = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else
-                  pathlib.Path.home() / "p3ds/src/linux-3ds")
+                  pathlib.Path.home() / "p3ds/src/linux-5.11.22")
 
 KCONFIG_ENTRY = """
 config CTR_GYRO
