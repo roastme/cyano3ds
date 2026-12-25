@@ -673,6 +673,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				[ -s /data/anr/traces.txt ] && \
 					flush_one /data/anr/traces.txt "$LOGDIR/traces.txt"
 				cap_file /mnt/probe/flips.log
+				cap_file /mnt/probe/kmsgdump.log
 				for f in flips.log dataflush.log kmsgdump.log; do
 					cap_file "$LOGDIR/$f"
 				done
@@ -1061,7 +1062,9 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		UI_CONSOLE_LOG=$(settings_get cyano3ds_console_log)
 		UI_DIAG=$(settings_get cyano3ds_diag)
 		UI_SELFTEST=$(settings_get cyano3ds_selftest)
-		UI_LID_SLEEP=$(settings_get cyano3ds_lid_sleep)
+		UI_LID_SLEEP_LEGACY=$(settings_get cyano3ds_lid_sleep_legacy)
+		UI_LID_SLEEP_ANDROID=$(settings_get cyano3ds_lid_sleep_android)
+		UI_LID_SLEEP_SHARED=$(settings_get cyano3ds_lid_sleep)
 		UI_CALIBRATE=$(settings_get cyano3ds_calibrate)
 		UI_INPUTTEST=$(settings_get cyano3ds_inputtest)
 		UI_SUSPEND_MODE=$(settings_get cyano3ds_suspend_mode)
@@ -1593,12 +1596,18 @@ PSD
 		# Lid sleep policy depends on POWER_MODE:
 		#   legacy (default): kernel-direct ctr_lid.c sleep_on_close=1 (armed ON
 		#                     by default 15 s after bootCompleted unless disabled
-		#                     via CYANO3DS/lid-sleep=0 or cyano3ds_lid_sleep=0).
+		#                     via CYANO3DS/lid-sleep=0 or
+		#                     cyano3ds_lid_sleep_legacy=0 / cyano3ds_lid_sleep=0).
 		#                     lid_enabled stays 0 (no SW_LID, no lock screen).
 		#   android (opt-in): Android SW_LID via lid_enabled=1 (armed OFF by
 		#                     default; opt-in via CYANO3DS/lid-sleep=1 or
-		#                     cyano3ds_lid_sleep=1).  sleep_on_close stays 0.
+		#                     cyano3ds_lid_sleep_android=1 / cyano3ds_lid_sleep=1).
+		#                     sleep_on_close stays 0.
+		# The mode-specific Settings.System key wins; the shared legacy key is
+		# kept as a fallback for older settings.db installs.
 		if [ "$POWER_MODE" = "legacy" ]; then
+			UI_LID_SLEEP=$UI_LID_SLEEP_LEGACY
+			[ -n "$UI_LID_SLEEP" ] || UI_LID_SLEEP=$UI_LID_SLEEP_SHARED
 			LID_SLEEP=1
 			LID_SYSFS="sleep_on_close"
 			LID_SLEEP_SRC="enabled by default (legacy mode: kernel-direct sleep_on_close)"
@@ -1614,9 +1623,11 @@ PSD
 				esac
 			elif is_false "$UI_LID_SLEEP"; then
 				LID_SLEEP=0
-				LID_SLEEP_SRC="disabled by Settings.System cyano3ds_lid_sleep=$UI_LID_SLEEP"
+				LID_SLEEP_SRC="disabled by Settings.System cyano3ds_lid_sleep_legacy=$UI_LID_SLEEP"
 			fi
 		else
+			UI_LID_SLEEP=$UI_LID_SLEEP_ANDROID
+			[ -n "$UI_LID_SLEEP" ] || UI_LID_SLEEP=$UI_LID_SLEEP_SHARED
 			LID_SLEEP=0
 			LID_SYSFS="lid_enabled"
 			LID_SLEEP_SRC="disabled by default (android mode: opt-in via Cyano3DS settings or CYANO3DS/lid-sleep)"
@@ -1631,7 +1642,7 @@ PSD
 				esac
 			elif is_true "$UI_LID_SLEEP"; then
 				LID_SLEEP=1
-				LID_SLEEP_SRC="enabled by Settings.System cyano3ds_lid_sleep=$UI_LID_SLEEP"
+				LID_SLEEP_SRC="enabled by Settings.System cyano3ds_lid_sleep_android=$UI_LID_SLEEP"
 			fi
 		fi
 		say "lid sleep: $LID_SLEEP_SRC"
@@ -1671,29 +1682,52 @@ if [ -x /system/bin/am ]; then
 		-a android.intent.action.ACTION_SHUTDOWN >/dev/null 2>&1
 fi
 sleep 2
-# 2. stop Android: SIGTERM, then SIGKILL.  Never PID 1 (the bring-up init),
-#    this script, or its parent (the init's wrapper subshell).
-for sig in TERM KILL; do
-	for p in /proc/[0-9]*; do
-		pid=${p#/proc/}
-		[ "$pid" = "1" ] && continue
-		[ "$pid" = "$$" ] && continue
-		[ "$pid" = "$PPID" ] && continue
-		kill -$sig "$pid" 2>/dev/null
-	done
-	[ "$sig" = TERM ] && sleep 2
-done
-# 3. copy tmpfs logs to the card (tmp+rename), matching /bin/pre-shutdown
-for f in kmsg.log android-log.txt; do
+# 2. Flush tmpfs logs to the card BEFORE stopping the loggers (kmsgdump,
+#    logdump, the flusher): killing them first loses buffered shutdown tail
+#    lines.  tmp+rename, matching /bin/pre-shutdown.
+for f in kmsg.log android-log.txt kmsgdump.log; do
 	[ -f /mnt/probe/$f ] || continue
 	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
 		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
 done
-# 4. persist /data and flush the card
+# 3. Build the ancestor skip list (self, parent, ..., PID 1) so powerkey
+#    (grandparent via `sh -c /bin/shutdown`) and any intermediate shell are
+#    never killed by the stop loop below.
+SKIP="1 $$"
+p=$PPID
+while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ]; do
+	case " $SKIP " in *" $p "*) break ;; esac
+	SKIP="$SKIP $p"
+	if [ -r /proc/$p/status ]; then
+		p=$(awk '/^PPid:/ {print $2; exit}' /proc/$p/status 2>/dev/null)
+	elif [ -r /proc/$p/stat ]; then
+		# comm is parenthesised and may contain spaces; PPid is field 4 after it.
+		p=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | awk '{print $2; exit}')
+	else
+		break
+	fi
+done
+# 4. stop Android: SIGTERM, then SIGKILL.  Never PID 1 or any ancestor of
+#    this script (in particular powerkey, its caller's fallback poweroff).
+for sig in TERM KILL; do
+	for proc in /proc/[0-9]*; do
+		pid=${proc#/proc/}
+		case " $SKIP " in *" $pid "*) continue ;; esac
+		kill -$sig "$pid" 2>/dev/null
+	done
+	[ "$sig" = TERM ] && sleep 2
+done
+# 5. copy any last tmpfs logs written during shutdown (tmp+rename)
+for f in kmsg.log android-log.txt kmsgdump.log; do
+	[ -f /mnt/probe/$f ] || continue
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+done
+# 6. persist /data and flush the card
 [ -x /bin/dataflush ] && /bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
 sync
 sleep 1
-# 5. power off (kernel pm_power_off -> MCU)
+# 7. power off (kernel pm_power_off -> MCU)
 echo "shutdown: power off" > /dev/kmsg 2>/dev/null
 poweroff -f
 SD

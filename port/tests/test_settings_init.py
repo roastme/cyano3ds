@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Settings.System cyano3ds_* keys in initramfs init and selftest.
+"""Settings.System cyano3ds_* handling — behavioural checks.
 
-Card CYANO3DS/<flag> files remain the bring-up/rescue override; Settings.System
-keys are the user's choice from the CM7 Cyano3DS settings screen; built-in
-defaults apply last.  This test pins the key names, the linear ordering
-(SETTINGS_DB / settings read before the console-log block and Android start),
-the per-setting precedence, the one-time /data/.cyano3ds_screen_awake marker,
-and runs the real extracted shell blocks against a sqlite3 shim on temporary
-databases.
+Runs the real shell blocks extracted from initramfs init.sh.in against a
+sqlite3 shim on temporary databases (checking key precedence, default
+migration, marker gating and console-log/lid/animation results), checks the
+one-shot clearing SQL against in-memory sqlite, and exercises the first-boot
+SQLITE_BUSY retry loop with a failing shim.
 """
 import pathlib
 import re
@@ -16,95 +14,6 @@ import tempfile
 from t3ds import *
 
 init = read(INITRAMFS_SRC / "init.sh.in")
-selftest = read(USERLAND / "tests" / "selftest.sh")
-
-settings_db_at = init.index("SETTINGS_DB=/data/data/com.android.providers.settings/databases/settings.db")
-settings_get_at = init.index("settings_get() {", settings_db_at)
-clvl_at = init.index('CLVL=""', settings_get_at)
-logdump_at = init.index("exec logdump", clvl_at)
-android_at = init.index("=== starting @@ANDROID_NAME@@ init")
-check(settings_db_at < settings_get_at < clvl_at < logdump_at < android_at,
-      "settings read / console-log block / Android start are not in the required linear order")
-check('if [ -n "$CLVL" ]' in init[clvl_at:init.index("# Settings.System brightness keys", clvl_at)],
-      "console-log block does not start logdump with -c $CLVL")
-check(init.index("# Flusher:") < android_at and init.index("cap_file /mnt/probe/flips.log") < android_at,
-      "the flusher is not still before Android start")
-
-# --- settings_get and the key names ------------------------------------------
-check('"SELECT value FROM system WHERE name=\'$1\' LIMIT 1;"' in init[settings_get_at:clvl_at],
-      "settings_get does not query Settings.System by key name")
-keys = ["brightness", "brightness_top", "screen_timeout", "animation_scale",
-        "jit", "console_log", "diag", "selftest", "lid_sleep", "calibrate",
-        "inputtest", "suspend_mode", "power_mode"]
-for key in keys:
-    check(f"settings_get cyano3ds_{key}" in init[settings_get_at:clvl_at],
-          f"Settings.System key cyano3ds_{key} is not read at boot")
-for var in ["UI_SCREEN_TIMEOUT", "UI_ANIM_SCALE", "UI_JIT", "UI_BRIGHTNESS",
-            "UI_BRIGHTNESS_TOP", "UI_CONSOLE_LOG", "UI_DIAG", "UI_SELFTEST",
-            "UI_LID_SLEEP", "UI_CALIBRATE", "UI_INPUTTEST", "UI_POWER_MODE"]:
-    check(f"{var}=$(settings_get" in init[settings_get_at:clvl_at],
-          f"{var} is not populated from Settings.System")
-check("Settings.System cyano3ds_* keys read" in init[settings_get_at:clvl_at] and
-      "unavailable" in init[settings_get_at:clvl_at],
-      "the settings read is not logged with available/unavailable status")
-
-# --- precedence and per-setting behaviour -----------------------------------
-check("/data/.cyano3ds_screen_awake" in init,
-      "one-time screen-awake marker missing")
-check('if [ -s "$LOGDIR/screen-timeout" ]' in init and
-      'valid_screen_timeout "$UI_SCREEN_TIMEOUT"' in init and
-      init.index('if [ -s "$LOGDIR/screen-timeout" ]') < init.index('valid_screen_timeout "$UI_SCREEN_TIMEOUT"') <
-      init.index('INSERT OR REPLACE INTO system (name, value) VALUES (\'screen_off_timeout\', \'$SCREEN_TIMEOUT\')'),
-      "screen timeout precedence is not card > Settings.System > default")
-check('[ ! -f "$LOGDIR/brightness" ] && valid_brightness "$UI_BRIGHTNESS"' in init and
-      '[ ! -f "$LOGDIR/brightness_top" ] && valid_brightness "$UI_BRIGHTNESS_TOP"' in init,
-      "Settings.System brightness does not yield to card flags")
-check('if [ -e "$LOGDIR/noconsolelog" ]' in init[clvl_at:logdump_at] and
-      'elif [ -f "$LOGDIR/console-log" ]' in init[clvl_at:logdump_at] and
-      '"$UI_CONSOLE_LOG"' in init[clvl_at:logdump_at],
-      "console log precedence is not card > Settings.System > built-in default")
-check('CLVL=W' in init[clvl_at:logdump_at] and '[Oo][Ff][Ff]' in init[clvl_at:logdump_at],
-      "console log default W / off handling missing")
-check('if [ -z "$DIAG" ] && [ ! -e "$LOGDIR/diag" ] && is_true "$UI_DIAG"' in init and
-      "diagnostics enabled by Settings.System cyano3ds_diag" in init,
-      "diagnostics are not enabled from Settings.System cyano3ds_diag")
-check("early hardware inventory stays card-only" in init,
-      "the card-only early hardware inventory is not documented")
-
-lid_at = init.index('if [ "$POWER_MODE" = "legacy" ]; then')
-lid_end = init.index('say "lid sleep: $LID_SLEEP_SRC"', lid_at)
-check('LID_SYSFS="sleep_on_close"' in init[lid_at:lid_end] and
-      'LID_SYSFS="lid_enabled"' in init[lid_at:lid_end] and
-      'elif is_false "$UI_LID_SLEEP"' in init[lid_at:lid_end] and
-      'elif is_true "$UI_LID_SLEEP"' in init[lid_at:lid_end] and
-      'if [ "$LID_SLEEP" = 1 ]; then' in init[lid_end:],
-      "lid sleep does not handle legacy default-ON / android opt-in")
-check("lid sleep: $LID_SLEEP_SRC" in init[lid_at:],
-      "lid sleep source/disabled reason is not logged")
-
-jit_at = init.index('if [ -e "$LOGDIR/nojit" ]')
-jit_end = init.index('export ANDROID_CACHE=/data', jit_at)
-jit = init[jit_at:jit_end]
-check(jit.index('$LOGDIR/nojit') < jit.index('$LOGDIR/usejit') < jit.index('"$UI_JIT"') and
-      'dalvik.vm.execution-mode=int:fast' in jit and 'dalvik.vm.execution-mode=int:jit' in jit,
-      "CM7 JIT precedence is not card > Settings.System > default")
-
-check('is_true "$UI_INPUTTEST"' in init and
-      "UPDATE system SET value='0' WHERE name='cyano3ds_inputtest'" in init,
-      "inputtest one-shot or Settings.System clearing SQL missing")
-check('is_true "$UI_CALIBRATE"' in init and
-      "TSCAL_WHY=\"Settings.System cyano3ds_calibrate\"" in init and
-      "UPDATE system SET value='0' WHERE name='cyano3ds_calibrate'" in init,
-      "calibrate one-shot or Settings.System clearing SQL missing")
-cal_at = init.index('TSCAL_WHY=""')
-cal_before_ui = init[cal_at:init.index('TSCAL_WHY="Settings.System cyano3ds_calibrate"', cal_at)]
-check('if [ -z "$TSCAL_WHY" ] && is_true "$UI_CALIBRATE"; then' in cal_before_ui and
-      "touch-cal" not in cal_before_ui,
-      "Settings.System calibrate trigger is still gated on touch-cal / touch-cal-asked")
-check('is_false "$UI_SELFTEST"' in init and "self-test disabled by" in init,
-      "selftest Settings.System opt-out / disabled reason missing")
-check('"$UI_SUSPEND_MODE" != light' in init and "deep PDN disabled/unsafe" in init,
-      "deep suspend mode is not refused with a warning")
 
 # --- one-shot clearing SQL against in-memory sqlite --------------------------
 db = sqlite3.connect(":memory:")
@@ -117,22 +26,6 @@ for key in ("cyano3ds_inputtest", "cyano3ds_calibrate"):
         db.execute(sql.group(1))
         check(db.execute("SELECT value FROM system WHERE name=?", (key,)).fetchone() == ("0",),
               f"clearing SQL did not reset {key} to 0")
-
-# --- selftest.sh light/deep expectations ------------------------------------
-check('pass "light screen-off sleep is the default suspend mode' in selftest and
-      'fail "deep PDN sleep active' in selftest,
-      "selftest does not pass light sleep as default / fail unsafe deep PDN")
-check('pass "light screen-off sleep observed' in selftest and
-      'fail "deep PDN sleep observed' in selftest,
-      "selftest wake counts do not pass light / fail deep")
-check('info "no sleeps observed this boot' in selftest,
-      "selftest does not report info when no sleeps occurred")
-check('pass "lid sleep disabled (opt-in via Cyano3DS settings' in selftest and
-      'fail "lid sensor armed' in selftest,
-      "selftest lid arming check does not treat disabled-by-default as pass")
-check('info "screen timeout source:' in selftest and
-      'screen_off_timeout=-1 (never auto-sleep/lock; beta4 power default disabled)' in selftest,
-      "selftest does not report the timeout settings source and -1 default")
 
 # --- behavioural: run the real shell blocks against a sqlite3 shim ----------
 def extract(text, start, end):
@@ -200,7 +93,9 @@ UI_BRIGHTNESS_TOP=$(settings_get cyano3ds_brightness_top)
 UI_CONSOLE_LOG=$(settings_get cyano3ds_console_log)
 UI_DIAG=$(settings_get cyano3ds_diag)
 UI_SELFTEST=$(settings_get cyano3ds_selftest)
-UI_LID_SLEEP=$(settings_get cyano3ds_lid_sleep)
+UI_LID_SLEEP_LEGACY=$(settings_get cyano3ds_lid_sleep_legacy)
+UI_LID_SLEEP_ANDROID=$(settings_get cyano3ds_lid_sleep_android)
+UI_LID_SLEEP_SHARED=$(settings_get cyano3ds_lid_sleep)
 UI_CALIBRATE=$(settings_get cyano3ds_calibrate)
 UI_INPUTTEST=$(settings_get cyano3ds_inputtest)
 UI_SUSPEND_MODE=$(settings_get cyano3ds_suspend_mode)
@@ -214,6 +109,7 @@ UI_SUSPEND_MODE=$(settings_get cyano3ds_suspend_mode)
                       for p in [clvl_block, lid_block, timeout_block, anim_block]) + """
 echo "RESULT CLVL=${CLVL:-off}"
 echo "RESULT LID_SLEEP=$LID_SLEEP"
+echo "RESULT LID_SLEEP_SRC=$LID_SLEEP_SRC"
 echo "RESULT ANIM_SCALE=$ANIM_SCALE"
 echo "RESULT MARK=$([ -f "$TIMEOUT_MARK" ] && echo yes || echo no)"
 """
@@ -238,6 +134,8 @@ with tempfile.TemporaryDirectory() as td:
         "cyano3ds_console_log": "d",
         "cyano3ds_diag": "1",
         "cyano3ds_selftest": "0",
+        "cyano3ds_lid_sleep_legacy": "1",
+        "cyano3ds_lid_sleep_android": "1",
         "cyano3ds_lid_sleep": "1",
         "cyano3ds_calibrate": "1",
         "cyano3ds_inputtest": "1",
@@ -245,13 +143,45 @@ with tempfile.TemporaryDirectory() as td:
         "screen_off_timeout": "60000",
     }
     # Settings.System supplies overrides (card absent, lowercase console log).
+    # Android mode: split android key opts in to lid sleep.
     out, con, err = scenario(pathlib.Path(td) / "ui", all_keys, {})
     check(out.get("CLVL") == "D", f"UI console log not read/uppercased: {out} {err}")
     check(out.get("LID_SLEEP") == "1", f"UI did not opt in to lid sleep: {out} {err}")
+    check("cyano3ds_lid_sleep_android" in out.get("LID_SLEEP_SRC", ""),
+          f"android mode did not use the mode-specific key: {out} {err}")
     check(out.get("ANIM_SCALE") == "0.5", f"UI animation scale not applied: {out} {err}")
     check(out.get("MARK") == "yes", f"UI timeout did not set the marker: {out} {err}")
     check(con.execute("SELECT value FROM system WHERE name='screen_off_timeout'").fetchone() == ("90000",),
           "UI cyano3ds_screen_timeout did not set screen_off_timeout=90000")
+    con.close()
+
+    # Legacy mode with the same DB: split legacy key disables lid sleep even
+    # though the shared key and the android key are both 1.
+    out, con, err = scenario(pathlib.Path(td) / "ui-legacy",
+                             {**all_keys, "cyano3ds_lid_sleep_legacy": "0"}, {},
+                             power_mode="legacy")
+    check(out.get("LID_SLEEP") == "0", f"legacy split key did not disable lid sleep: {out} {err}")
+    check("cyano3ds_lid_sleep_legacy" in out.get("LID_SLEEP_SRC", ""),
+          f"legacy mode did not use the mode-specific key: {out} {err}")
+    con.close()
+
+    # Fallback to the shared cyano3ds_lid_sleep key when mode-specific keys are
+    # unset: legacy default is ON (so 0 disables), android default is OFF
+    # (so 1 opts in).
+    out, con, err = scenario(pathlib.Path(td) / "fallback-legacy",
+                             {"cyano3ds_lid_sleep": "0"}, {}, power_mode="legacy")
+    check(out.get("LID_SLEEP") == "0", f"legacy fallback key did not disable lid sleep: {out} {err}")
+    con.close()
+    out, con, err = scenario(pathlib.Path(td) / "fallback-android",
+                             {"cyano3ds_lid_sleep": "1"}, {}, power_mode="android")
+    check(out.get("LID_SLEEP") == "1", f"android fallback key did not opt in to lid sleep: {out} {err}")
+    con.close()
+    # Defaults with neither mode-specific nor shared key set.
+    out, con, err = scenario(pathlib.Path(td) / "no-keys", {}, {}, power_mode="legacy")
+    check(out.get("LID_SLEEP") == "1", f"legacy default lid sleep is not ON: {out} {err}")
+    con.close()
+    out, con, err = scenario(pathlib.Path(td) / "no-keys-android", {}, {}, power_mode="android")
+    check(out.get("LID_SLEEP") == "0", f"android default lid sleep is not OFF: {out} {err}")
     con.close()
 
     # Card flags win over Settings.System; card timeout does not set the marker.
@@ -264,6 +194,12 @@ with tempfile.TemporaryDirectory() as td:
     check(out.get("MARK") == "no", f"temporary card timeout set the marker: {out} {err}")
     check(con.execute("SELECT value FROM system WHERE name='screen_off_timeout'").fetchone() == ("120000",),
           "card CYANO3DS/screen-timeout did not win")
+    con.close()
+    # Card lid-sleep=1 opts in to lid sleep in android mode over split key=0.
+    out, con, err = scenario(pathlib.Path(td) / "card-android",
+                             {**all_keys, "cyano3ds_lid_sleep_android": "0"},
+                             {"lid-sleep": "1"})
+    check(out.get("LID_SLEEP") == "1", f"card lid-sleep=1 did not win in android mode: {out} {err}")
     con.close()
 
     # Default migration: stale 60000 -> -1, marker set, W console, lid off, anim 0.

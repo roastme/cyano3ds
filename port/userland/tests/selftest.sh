@@ -22,6 +22,27 @@ check() {	# check "what" command...
 	shift
 	if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
 }
+# Settings.System boolean/text helpers and the card numeric timeout validator
+# (same rules as init.sh.in: empty = key unset, so default applies).
+is_true() {
+	case "$1" in
+		1|[Tt][Rr][Uu][Ee]|[Oo][Nn]) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+is_false() {
+	case "$1" in
+		0|[Ff][Aa][Ll][Ss][Ee]|[Oo][Ff][Ff]) return 0 ;;
+		*) return 1 ;;
+	esac
+}
+valid_screen_timeout() {
+	case "$1" in
+		-1) return 0 ;;
+		''|*[!0-9]*) return 1 ;;
+	esac
+	awk -v v="$1" 'BEGIN { exit !(v >= 1 && v <= 2147483647) }'
+}
 # The kernel ring buffer has long rotated out the boot messages by now; the
 # init's kmsgdump keeps all of them in /mnt/probe/kmsg.log.
 kmsg() {
@@ -85,7 +106,12 @@ fi
 LID=$(ls -d /sys/bus/platform/devices/*mcu-lid* 2>/dev/null | head -n 1)
 if [ -n "$LID" ]; then
 	pass "lid driver bound ($LID)"
+	LID_SET=""
+	LID_KEY="cyano3ds_lid_sleep_$POWER_MODE"
 	LID_SET=$(/system/xbin/sqlite3 \
+		/data/data/com.android.providers.settings/databases/settings.db \
+		"SELECT value FROM system WHERE name='$LID_KEY' LIMIT 1;" 2>/dev/null)
+	[ -n "$LID_SET" ] || LID_SET=$(/system/xbin/sqlite3 \
 		/data/data/com.android.providers.settings/databases/settings.db \
 		"SELECT value FROM system WHERE name='cyano3ds_lid_sleep' LIMIT 1;" 2>/dev/null)
 	LID_FLAG=/mnt/sd/CYANO3DS/lid-sleep
@@ -104,8 +130,8 @@ if [ -n "$LID" ]; then
 				*)
 					fail "kernel lid sleep armed (sleep_on_close=$(cat "$LID/sleep_on_close" 2>/dev/null); legacy mode)" ;;
 			esac
-		elif [ "$LID_SET" = 0 ]; then
-			pass "kernel lid sleep disabled (Settings.System cyano3ds_lid_sleep=0)"
+		elif is_false "$LID_SET"; then
+			pass "kernel lid sleep disabled (Settings.System $LID_KEY=$LID_SET)"
 		else
 			fail "kernel lid sleep armed (sleep_on_close=$(cat "$LID/sleep_on_close" 2>/dev/null); expected 1 in legacy mode)"
 		fi
@@ -127,10 +153,10 @@ if [ -n "$LID" ]; then
 				*)
 					fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null); CYANO3DS/lid-sleep opted in)" ;;
 			esac
-		elif [ "$LID_SET" != 1 ]; then
+		elif is_false "$LID_SET"; then
 			pass "lid sleep disabled (opt-in via Cyano3DS settings or CYANO3DS/lid-sleep)"
 		else
-			fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null); Settings.System cyano3ds_lid_sleep=1)"
+			fail "lid sensor armed (lid_enabled=$(cat "$LID/lid_enabled" 2>/dev/null); Settings.System $LID_KEY=$LID_SET)"
 		fi
 	fi
 	check "pre-suspend hook is /bin/presuspend" grep -qx /bin/presuspend "$LID/presuspend_hook"
@@ -460,7 +486,11 @@ else
 fi
 info "screen_off_timeout in settings.db: ${T:-unreadable} ms (-1 = never auto-sleep/lock)"
 if [ -n "$OVR" ]; then
-	pass "screen timeout overridden by CYANO3DS/screen-timeout=$OVR (settings.db=${T:-unreadable})"
+	if valid_screen_timeout "$OVR"; then
+		pass "screen timeout overridden by CYANO3DS/screen-timeout=$OVR (settings.db=${T:-unreadable})"
+	else
+		fail "screen timeout override CYANO3DS/screen-timeout=$OVR invalid (want -1 or positive integer ms; settings.db=${T:-unreadable})"
+	fi
 elif [ -z "$T" ]; then
 	info "screen_off_timeout unreadable (settings.db not yet available)"
 elif [ "$T" = "-1" ]; then

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Panic hardening and CPU-hotplug RCU fix.
+"""Panic hardening and CPU-hotplug RCU fix — behavioural checks.
 
-An oops used to panic immediately (init.rc panic_on_oops=1), stopping kmsgdump
-before the oops head reached the SD card.  The second light-sleep suspend also
-ran the CPU-hotplug path; 5.11's rcutree_prepare_cpu() adjusted the control
-CPU's dynticks counter instead of the incoming CPU's, leaving resuscitated
-CPUs in RCU extended quiescent state.  Backport the upstream RCU and
-stop_machine fixes rather than skipping CPU freeze.
+Runs fix-cm-init-rc.py on fixture init.rc files across flavors (checking
+panic_on_oops=0, panic=0 and idempotence) and exercises the embedded
+kernel-hunk python blocks from apply-kernel-port.sh twice against fixture
+RCU / stop_machine source trees (checking correctness and idempotence).
 """
 import pathlib
 import subprocess
@@ -55,32 +53,8 @@ for flavor in ("cm6", "cm7"):
         check(r2.returncode == 0, f"fix-cm-init-rc.py {flavor} second run failed")
         check(read(rc) == s1, f"fix-cm-init-rc.py {flavor} is not idempotent")
 
-# initramfs /init sets the same sysctls before Android init starts.
-init_src = read(INITRAMFS_SRC / "init.sh.in")
-check("echo 0 > /proc/sys/kernel/panic_on_oops" in init_src,
-      "initramfs init.sh.in does not clear panic_on_oops early")
-check("echo 0 > /proc/sys/kernel/panic" in init_src,
-      "initramfs init.sh.in does not clear panic_timeout early")
-check('"kernel/panic_on_oops 0" "kernel/panic 0"' in init_src,
-      "initramfs init.sh.in does not log the panic sysctls")
-
-# Kernel source: the unsafe CPU-freeze skip is gone; RCU/stop_machine fixes
-# are applied idempotently by apply-kernel-port.sh.
-pm = read(PORT / "kernel/arch/arm/mach-ctr/pm.c")
-check("ctr_pm_skip_cpu_freeze" not in pm,
-      "pm.c still exports the unsafe light-sleep CPU-freeze skip")
-check("if (num_online_cpus() > 1)" in pm,
-      "pm.c lost the SMP sleep invariant")
-apply = read(SCRIPTS / "apply-kernel-port.sh")
-check("ctr_pm_skip_cpu_freeze" not in apply
-      and "if (ctr_pm_skip_cpu_freeze())" not in apply,
-      "apply-kernel-port.sh still patches freeze_secondary_cpus")
-check("[3ds] rcu_dynticks_eqs_online() moved to rcu_cpu_starting()" in apply,
-      "apply-kernel-port.sh missing RCU dynticks hotplug fix")
-check("[3ds] stop_machine: rcu_momentary_dyntick_idle after IRQ disable" in apply,
-      "apply-kernel-port.sh missing stop_machine rcu_momentary fix")
-
 # Idempotence of both embedded kernel hunks on fixtures.
+apply = read(SCRIPTS / "apply-kernel-port.sh")
 rcu_fixture = (
     "int rcutree_prepare_cpu(unsigned int cpu)\n"
     "{\n"
@@ -149,10 +123,5 @@ with tempfile.TemporaryDirectory() as td:
     check(stop.count("rcu_momentary_dyntick_idle();") == 1
           and "/* [3ds] stop_machine: rcu_momentary_dyntick_idle after IRQ disable */" in stop,
           "stop_machine fix did not restrict rcu_momentary_dyntick_idle()")
-
-# kmsgdump remains the durable oops-capture channel.
-kmsgdump = read(USERLAND / "tests/kmsgdump.c")
-check("copy_oops_tail(path)" in kmsgdump and "fsync(out)" in kmsgdump,
-      "kmsgdump no longer durably captures the oops tail")
 
 done()

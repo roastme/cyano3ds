@@ -48,6 +48,7 @@
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
@@ -87,6 +88,7 @@ void ctr_backlight_display_on(bool deep);
 /* arch/arm/mach-ctr/pm.c: whole-system PDN sleep rather than screen-off sleep */
 bool ctr_pm_sleep_is_deep(void);
 void ctr_pm_cancel_suspend_request(void);
+void ctr_pm_cancel_suspend_request_async(void);
 void ctr_pm_schedule_suspend_retry(void);
 /* LCD block/panel-controller reset; uses I2C, so only from these callbacks */
 void ctr_pm_lcd_deinit(void);
@@ -99,7 +101,7 @@ struct ctr_lid {
 	struct device *dev;
 	struct regmap *map;
 	struct input_dev *input;
-	struct work_struct sleep_work;
+	struct delayed_work sleep_work;
 	struct mutex hook_lock;
 	char presuspend_hook[128];
 	int irq_close, irq_open;
@@ -180,7 +182,7 @@ static void ctr_lid_run_hook(struct ctr_lid *lid)
 
 static void ctr_lid_sleep_work(struct work_struct *work)
 {
-	struct ctr_lid *lid = container_of(work, struct ctr_lid, sleep_work);
+	struct ctr_lid *lid = container_of(work, struct ctr_lid, sleep_work.work);
 	int tries = 0, ret;
 
 	while (READ_ONCE(lid->closed) && READ_ONCE(lid->sleep_on_close)) {
@@ -236,16 +238,16 @@ static void ctr_lid_sleep_work(struct work_struct *work)
 static irqreturn_t ctr_lid_irq(int irq, void *data)
 {
 	struct ctr_lid *lid = data;
+	int ev = irq == lid->irq_open;
 
 	ctr_lid_update(lid);
-	if (READ_ONCE(lid->closed)) {
-		if (READ_ONCE(lid->sleep_on_close))
-			queue_work(system_unbound_wq, &lid->sleep_work);
-	} else {
-		/* Cancel any wakelock-deferred retry so it cannot fire after
-		 * the lid opens. */
-		ctr_pm_cancel_suspend_request();
+	if (ev || !READ_ONCE(lid->closed)) {
+		/* Cancel any autosleep/retry from IRQ context; waiting here
+		 * would deadlock against pm_suspend() freezing userspace. */
+		ctr_pm_cancel_suspend_request_async();
 		pm_wakeup_event(lid->dev, 0);
+	} else if (READ_ONCE(lid->sleep_on_close)) {
+		schedule_delayed_work(&lid->sleep_work, 0);
 	}
 	return IRQ_HANDLED;
 }
@@ -280,7 +282,7 @@ static ssize_t lid_enabled_store(struct device *dev,
 	if (on) {
 		/* Mutually exclusive with kernel-direct sleep_on_close. */
 		WRITE_ONCE(lid->sleep_on_close, false);
-		cancel_work_sync(&lid->sleep_work);
+		cancel_delayed_work(&lid->sleep_work);
 	}
 	WRITE_ONCE(lid->lid_enabled, on);
 	if (on) {
@@ -316,9 +318,9 @@ static ssize_t sleep_on_close_store(struct device *dev,
 	}
 	WRITE_ONCE(lid->sleep_on_close, on);
 	if (!on)
-		cancel_work_sync(&lid->sleep_work);
+		cancel_delayed_work(&lid->sleep_work);
 	else if (READ_ONCE(lid->closed))
-		queue_work(system_unbound_wq, &lid->sleep_work);
+		schedule_delayed_work(&lid->sleep_work, 0);
 	return count;
 }
 static DEVICE_ATTR_RW(sleep_on_close);
@@ -371,14 +373,24 @@ ATTRIBUTE_GROUPS(ctr_lid);
  * runs with userspace still alive (before tasks are frozen); an autosleep
  * attempt that is about to be refused because of a wakelock must not repeat
  * the work, hence the pm_wakelocks_active() check.
+ *
+ * Rate-limit hook invocations to at most once per 30 s so repeated refused
+ * pm_suspend() retries do not spam /bin/presuspend.
  */
+#define LID_PRESUSPEND_COOLDOWN_NS	(30ULL * NSEC_PER_SEC)
+static u64 lid_last_presuspend_ns;
 static int ctr_lid_pm_notify(struct notifier_block *nb, unsigned long event,
 			     void *unused)
 {
 	struct ctr_lid *lid = container_of(nb, struct ctr_lid, pm_nb);
+	u64 now = ktime_get_boottime_ns();
 
-	if (event == PM_SUSPEND_PREPARE && !pm_wakelocks_active())
-		ctr_lid_run_hook(lid);
+	if (event == PM_SUSPEND_PREPARE && !pm_wakelocks_active()) {
+		if (now - lid_last_presuspend_ns >= LID_PRESUSPEND_COOLDOWN_NS) {
+			lid_last_presuspend_ns = now;
+			ctr_lid_run_hook(lid);
+		}
+	}
 	return NOTIFY_DONE;
 }
 
@@ -422,7 +434,7 @@ static int ctr_lid_probe(struct platform_device *pdev)
 	 */
 	WRITE_ONCE(lid->lid_enabled, false);
 	WRITE_ONCE(lid->sleep_on_close, false);
-	INIT_WORK(&lid->sleep_work, ctr_lid_sleep_work);
+	INIT_DELAYED_WORK(&lid->sleep_work, ctr_lid_sleep_work);
 	mutex_init(&lid->hook_lock);
 	platform_set_drvdata(pdev, lid);
 
@@ -473,7 +485,7 @@ static int ctr_lid_remove(struct platform_device *pdev)
 	unregister_pm_notifier(&lid->pm_nb);
 	WRITE_ONCE(lid->lid_enabled, false);
 	WRITE_ONCE(lid->sleep_on_close, false);
-	cancel_work_sync(&lid->sleep_work);
+	flush_delayed_work(&lid->sleep_work);
 	device_init_wakeup(&pdev->dev, false);
 	return 0;
 }

@@ -141,13 +141,24 @@ def scrub_upstream_comments(dst):
             continue
         lines = path.read_text().splitlines(keepends=True)
         changed = False
+        in_block = False
         for i, line in enumerate(lines):
+            stripped = line.strip()
+            # Only comment lines / continuation lines of a block comment are
+            # eligible; a C statement that happens to contain the same
+            # substrings must never be rewritten.
+            is_comment = in_block or stripped.startswith(('/*', '*', '//'))
             for first, second, newline in replacements:
-                if first in line and second in line:
+                if is_comment and first in line and second in line:
                     eol = "\n" if line.endswith("\n") else ""
                     lines[i] = newline + eol
                     changed = True
                     break
+            # Track block-comment state across every line.
+            if not in_block and stripped.startswith('/*') and '*/' not in stripped:
+                in_block = True
+            elif in_block and '*/' in stripped:
+                in_block = False
         if changed:
             path.write_text("".join(lines))
 

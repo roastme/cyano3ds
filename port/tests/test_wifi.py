@@ -12,10 +12,84 @@ mkinitramfs.sh) reads dhcpcd's DHCPACK file instead; this runs the real script
 on the host against a stub dhcpcd and checks the properties Android ends up
 with.
 """
+import importlib.util
+import re
 import struct
 import tempfile
 import time
 from t3ds import *
+
+# --- Unified-diff hunk headers of the ath6k driver patches ---
+HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def check_patch_hunks(patch):
+    """Every unified-diff hunk's line counts and new-file offsets must agree
+    with its body (and with preceding hunks of the same file)."""
+    lines = read(patch).splitlines()
+    i = 0
+    cur_file = None
+    prev = None  # (old_start, old_count, new_start, new_count)
+    hunks = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("--- a/"):
+            cur_file = line[6:]
+            prev = None
+            i += 1
+            continue
+        m = HUNK.match(line)
+        if not m:
+            i += 1
+            continue
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) is not None else 1
+        c = int(m.group(3))
+        d = int(m.group(4)) if m.group(4) is not None else 1
+        body = []
+        j = i + 1
+        while j < len(lines) and not (lines[j].startswith(("--- ", "+++ "))
+                                      or HUNK.match(lines[j])):
+            if lines[j].startswith((" ", "-", "+")):
+                body.append(lines[j])
+            elif lines[j].startswith("\\"):
+                pass  # "\ No newline at end of file"
+            j += 1
+        old = sum(1 for x in body if x.startswith((" ", "-")))
+        new = sum(1 for x in body if x.startswith((" ", "+")))
+        check((old, new) == (b, d),
+              f"{patch.name} ({cur_file}) {line}: header -{a},{b} +{c},{d}, "
+              f"body has -{old} +{new} lines")
+        expected_new = c if prev is None else (
+            prev[2] + prev[3] + (a - (prev[0] + prev[1])))
+        check(c == expected_new,
+              f"{patch.name} ({cur_file}) {line}: new-file offset {c}, "
+              f"expected {expected_new} from previous hunk")
+        prev = (a, b, c, d)
+        hunks += 1
+        i = j
+    check(hunks > 0, f"{patch.name}: no unified-diff hunks found")
+
+
+for patch in sorted((REPO / "port/kernel/patches").glob("ath6k_legacy-*.patch")):
+    check_patch_hunks(patch)
+
+# --- scrub_upstream_comments() must leave C code untouched ---
+spec = importlib.util.spec_from_file_location(
+    "fix_wifi_octoblimp", SCRIPTS / "fix-wifi-octoblimp.py")
+fix_wifi = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fix_wifi)
+with tempfile.TemporaryDirectory() as td:
+    td = pathlib.Path(td)
+    comment = "/* N3DS_AR6014_CONNECT_SCAN_DWELL_REGRESSION: the #245->#247 split */"
+    code = ("int dwell_recovered_at_0x0012ad70_entry = "
+            "command_8_with_periods_0xffff_and_dwell_20_ms_invented_105_ms;")
+    f = td / "scrub.c"
+    f.write_text(comment + "\n" + code + "\n")
+    fix_wifi.scrub_upstream_comments(td)
+    got = f.read_text().splitlines()
+    check(len(got) == 2 and got[0] != comment and got[1] == code,
+          f"scrub_upstream_comments modified C code or missed the comment: {got!r}")
 
 nwm = REPO / "firmware/ath6k/AR6002/nwm"
 sizes = {"stub_data.bin": 0x38, "stub_code.bin": 0x316, "database.bin": 0x1E8}

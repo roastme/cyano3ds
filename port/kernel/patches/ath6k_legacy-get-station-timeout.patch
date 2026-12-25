@@ -1,6 +1,6 @@
 --- a/os/linux/cfg80211.c
 +++ b/os/linux/cfg80211.c
-@@ -2686,41 +2686,71 @@
+@@ -2686,41 +2686,86 @@
  	return false;
  }
  
@@ -18,20 +18,26 @@
 +{
 +	const u8 *ies[2];
 +	s32 best = 0;
-+	int i, j;
++	int i;
 +
 +	ies[0] = bss->ni_cie.ie_rates;
 +	ies[1] = bss->ni_cie.ie_xrates;
 +	for (i = 0; i < 2; i++) {
++		const u8 *ie = ies[i];
++		const u8 *buf = bss->ni_buf;
++		const u8 *buf_end = buf + bss->ni_framelen;
 +		u8 len;
++		int j;
 +
-+		if (!ies[i])
++		if (!ie || !buf)
 +			continue;
-+		len = ies[i][1];
++		if (ie < buf || ie + 2 > buf_end || ie + 2 + ie[1] > buf_end)
++			continue;
++		len = ie[1];
 +		if (len > 32)
 +			len = 32;
 +		for (j = 0; j < len; j++) {
-+			s32 rate = (ies[i][2 + j] & 0x7f) * 500;
++			s32 rate = (ie[2 + j] & 0x7f) * 500;
 +
 +			if (rate > best && is_rate_legacy(rate))
 +				best = rate;
@@ -44,6 +50,7 @@
  			    const u8 *mac, struct station_info *sinfo)
  {
  	struct ar6_softc *ar = ar6k_priv(dev);
++	void *wmi;
 -	long left;
 -	bool sgi;
 +	bss_t *bss = NULL;
@@ -78,6 +85,15 @@
 -		return -ETIMEDOUT;
 -	else if (left < 0)
 -		return left;
++	if (down_interruptible(&ar->arSem))
++		return -ERESTARTSYS;
++
++	wmi = ar->arWmi;
++	if (!wmi || !ar->arWmiReady || !ar->arConnected) {
++		up(&ar->arSem);
++		return -ENOENT;
++	}
++
 +	/*
 +	 * N3DS_GET_STATION_CACHED: the NWM firmware never answers
 +	 * WMI_GET_STATISTICS_CMDID with WMI_REPORT_STATISTICS_EVENTID (no
@@ -93,12 +109,11 @@
 +	 * rate in the connected BSS's rate IEs.  This makes SIOCGIWSTATS and
 +	 * SIOCGIWRATE succeed immediately in the common case.
 +	 */
-+	if (ar->arWmi)
-+		bss = wmi_find_node(ar->arWmi, ar->arBssid);
++	bss = wmi_find_node(wmi, ar->arBssid);
  
  	if (ar->arTargetStats.rx_bytes) {
  		sinfo->rx_bytes = ar->arTargetStats.rx_bytes;
-@@ -2736,10 +2766,24 @@
+@@ -2736,10 +2781,24 @@
  		sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_PACKETS);
  	}
  
@@ -125,7 +140,7 @@
  
  	if (is_rate_legacy(rate)) {
  		sinfo->txrate.legacy = rate / 100;
-@@ -2762,13 +2806,13 @@
+@@ -2762,13 +2821,14 @@
  
  		sinfo->txrate.bw = RATE_INFO_BW_40;
  		sinfo->txrate.flags |= RATE_INFO_FLAGS_MCS;
@@ -137,8 +152,9 @@
  	sinfo->filled |= BIT_ULL(NL80211_STA_INFO_TX_BITRATE);
  
 +	if (bss)
-+		wmi_node_return(ar->arWmi, bss);
++		wmi_node_return(wmi, bss);
 +
++	up(&ar->arSem);
  	return 0;
  }
  

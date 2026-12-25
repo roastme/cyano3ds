@@ -122,7 +122,7 @@ while true; do
 	# Parse/log only when the file's size or mtime changes: the hook writes
 	# it on renewal, not on every loop pass.
 	if [ -s "$LEASE" ]; then
-		lsig=$($BB stat -c '%s:%Y' "$LEASE" 2>/dev/null)
+		lsig=$($BB stat -c '%i:%s:%Y' "$LEASE" 2>/dev/null)
 		if [ -z "$lsig" ] || [ "$lsig" != "$last_lease_sig" ]; then
 			last_lease_sig="$lsig"
 			lf_ip=""; lf_mask=""; lf_gw=""; lf_dns1=""
@@ -171,7 +171,7 @@ while true; do
 	# cached; the old code re-ran od+awk and logged the whole lease every
 	# second.
 	if [ -z "$ip" ] && [ -s "$LEASEPKT" ]; then
-		psig=$($BB stat -c '%s:%Y' "$LEASEPKT" 2>/dev/null)
+		psig=$($BB stat -c '%i:%s:%Y' "$LEASEPKT" 2>/dev/null)
 		if [ -z "$psig" ] || [ "$psig" != "$last_pkt_sig" ]; then
 			last_pkt_sig="$psig"
 			pkt_ip=""; pkt_mask=""; pkt_gw=""; pkt_dns1=""
@@ -257,21 +257,14 @@ while true; do
 		if [ "$sig" != "$last_pub" ]; then
 			last_pub="$sig"
 			setprop dhcp.$IFACE.ipaddress "$ip"
-			[ -n "$mask" ] && setprop dhcp.$IFACE.mask "$mask"
-			[ -n "$gw" ] && setprop dhcp.$IFACE.gateway "$gw"
-			[ -n "$server" ] && setprop dhcp.$IFACE.server "$server"
-			[ -n "$lease" ] && setprop dhcp.$IFACE.leasetime "$lease"
-			# WifiStateTracker reads the DNS servers from dhcp.<iface>.dns1/2
-			# (unset, it configured "dns1 0.0.0.0"); bionic reads net.dns*, which
-			# uid 1014 is refused ("net." is AID_SYSTEM only).  Only a DNS
-			# server the lease actually carried is published - the gateway
-			# is not assumed to be one.
-			[ -n "$dns1" ] && setprop dhcp.$IFACE.dns1 "$dns1"
+			setprop dhcp.$IFACE.mask "$mask"
+			setprop dhcp.$IFACE.gateway "$gw"
+			setprop dhcp.$IFACE.server "$server"
+			setprop dhcp.$IFACE.leasetime "$lease"
+			setprop dhcp.$IFACE.dns1 "$dns1"
 			setprop dhcp.$IFACE.dns2 "$dns2"
-			if [ -n "$dns1" ]; then
-				setprop net.dns1 "$dns1"
-				[ -n "$dns2" ] && setprop net.dns2 "$dns2"
-			fi
+			setprop net.dns1 "$dns1"
+			setprop net.dns2 "$dns2"
 			setprop dhcp.$IFACE.result ok
 			L "published: result=[$(getprop dhcp.$IFACE.result)] ip=[$(getprop dhcp.$IFACE.ipaddress)] mask=[$(getprop dhcp.$IFACE.mask)] gw=[$(getprop dhcp.$IFACE.gateway)] dns1=[$(getprop net.dns1)]"
 

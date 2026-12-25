@@ -67,6 +67,8 @@ public class Cyano3DS extends PreferenceActivity
     public static final String KEY_DIAG = "cyano3ds_diag";
     public static final String KEY_SELFTEST = "cyano3ds_selftest";
     public static final String KEY_LID_SLEEP = "cyano3ds_lid_sleep";
+    public static final String KEY_LID_SLEEP_LEGACY = "cyano3ds_lid_sleep_legacy";
+    public static final String KEY_LID_SLEEP_ANDROID = "cyano3ds_lid_sleep_android";
     public static final String KEY_SUSPEND_MODE = "cyano3ds_suspend_mode";
     public static final String KEY_POWER_MODE = "cyano3ds_power_mode";
     public static final String KEY_POWER_KEY = "cyano3ds_power_key";
@@ -81,6 +83,8 @@ public class Cyano3DS extends PreferenceActivity
     private static final String DEFAULT_DIAG = "0";
     private static final String DEFAULT_SELFTEST = "1";
     private static final String DEFAULT_LID_SLEEP = "0";
+    private static final String DEFAULT_LID_SLEEP_LEGACY = "1";
+    private static final String DEFAULT_LID_SLEEP_ANDROID = "0";
     private static final String DEFAULT_SUSPEND_MODE = "light";
     private static final String DEFAULT_POWER_MODE = "legacy";
     private static final String DEFAULT_POWER_KEY = "android";
@@ -119,7 +123,7 @@ public class Cyano3DS extends PreferenceActivity
         mPowerMode = (ListPreference) findPreference(KEY_POWER_MODE);
         initList(mPowerMode, cr, DEFAULT_POWER_MODE, false);
 
-        mLidSleep = (CheckBoxPreference) findPreference(KEY_LID_SLEEP);
+        mLidSleep = (CheckBoxPreference) findPreference(KEY_LID_SLEEP_LEGACY);
         mLidSleep.setOnPreferenceChangeListener(this);
 
         mSuspendMode = (ListPreference) findPreference(KEY_SUSPEND_MODE);
@@ -154,6 +158,14 @@ public class Cyano3DS extends PreferenceActivity
     private String getStringOr(ContentResolver cr, String key, String def) {
         String value = Settings.System.getString(cr, key);
         return value == null ? def : value;
+    }
+
+    private String activeLidSleepKey(String mode) {
+        return "android".equals(mode) ? KEY_LID_SLEEP_ANDROID : KEY_LID_SLEEP_LEGACY;
+    }
+
+    private String activeLidSleepDefault(String mode) {
+        return "android".equals(mode) ? DEFAULT_LID_SLEEP_ANDROID : DEFAULT_LID_SLEEP_LEGACY;
     }
 
     private void initBrightness(EditTextPreference pref, ContentResolver cr) {
@@ -209,9 +221,14 @@ public class Cyano3DS extends PreferenceActivity
                 ? R.string.cyano3ds_power_mode_android_summary
                 : R.string.cyano3ds_power_mode_legacy_summary));
         mPowerKey.setEnabled(isAndroid);
-        String lidDefault = isAndroid ? DEFAULT_LID_SLEEP : "1";
-        String lidRaw = Settings.System.getString(cr, KEY_LID_SLEEP);
+        String lidDefault = activeLidSleepDefault(mode);
+        String lidRaw = Settings.System.getString(cr, activeLidSleepKey(mode));
+        if (lidRaw == null) {
+            // Fall back to the original shared key if the mode-specific key is unset.
+            lidRaw = Settings.System.getString(cr, KEY_LID_SLEEP);
+        }
         boolean lidOn = "1".equals(lidRaw == null ? lidDefault : lidRaw);
+        mLidSleep.setKey(activeLidSleepKey(mode));
         mLidSleep.setChecked(lidOn);
         mLidSleep.setSummary(getString(isAndroid
                 ? (lidOn ? R.string.cyano3ds_lid_sleep_android_on
@@ -279,8 +296,9 @@ public class Cyano3DS extends PreferenceActivity
 
         if (preference == mLidSleep) {
             boolean on = Boolean.TRUE.equals(newValue);
-            Settings.System.putString(cr, key, on ? "1" : "0");
             String mode = getStringOr(cr, KEY_POWER_MODE, DEFAULT_POWER_MODE);
+            String activeKey = activeLidSleepKey(mode);
+            Settings.System.putString(cr, activeKey, on ? "1" : "0");
             updatePowerModeUi(cr, mode);
             return true;
         }
@@ -386,7 +404,7 @@ XML = '''<?xml version="1.0" encoding="utf-8"?>
             android:defaultValue="legacy"
             android:persistent="false" />
         <CheckBoxPreference
-            android:key="cyano3ds_lid_sleep"
+            android:key="cyano3ds_lid_sleep_legacy"
             android:title="@string/cyano3ds_lid_sleep_title"
             android:summary="@string/cyano3ds_lid_sleep_summary"
             android:defaultValue="true"

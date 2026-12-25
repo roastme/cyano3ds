@@ -158,6 +158,21 @@ with tempfile.TemporaryDirectory() as td:
           and '@array/cyano3ds_power_key_entries' in xml
           and '@array/cyano3ds_power_key_values' in xml,
           "preference XML does not define the android-default power key list")
+    check('KEY_LID_SLEEP = "cyano3ds_lid_sleep"' in java
+          and 'KEY_LID_SLEEP_LEGACY = "cyano3ds_lid_sleep_legacy"' in java
+          and 'KEY_LID_SLEEP_ANDROID = "cyano3ds_lid_sleep_android"' in java
+          and 'DEFAULT_LID_SLEEP_LEGACY = "1"' in java
+          and 'DEFAULT_LID_SLEEP_ANDROID = "0"' in java
+          and 'activeLidSleepKey' in java
+          and 'Settings.System.getString(cr, KEY_LID_SLEEP)' in java
+          and 'mLidSleep.setKey(activeLidSleepKey(mode));' in java,
+          "Java does not wire mode-specific lid sleep keys with KEY_LID_SLEEP fallback")
+    check('android:key="cyano3ds_lid_sleep_legacy"' in xml
+          and 'android:defaultValue="true"' in xml
+          and 'name="cyano3ds_lid_sleep_legacy_on"' in strings
+          and 'name="cyano3ds_lid_sleep_android_on"' in strings
+          and 'name="cyano3ds_lid_sleep_android_off"' in strings,
+          "preference XML/strings do not default lid sleep to legacy mode")
     check('DEFAULT_POWER_MODE = "legacy"' in java
           and 'KEY_POWER_MODE = "cyano3ds_power_mode"' in java
           and 'DEFAULT_POWER_KEY = "android"' in java

@@ -163,6 +163,8 @@ STOCK_SYSTEM_READY = (
     "    public void systemReady() {\n"
     "        // tell the keyguard\n"
     "        mKeyguardMediator.onSystemReady();\n"
+    "        mSettingsObserver.observe();\n"
+    "    }\n"
 )
 STOCK_ENABLE_KEYGUARD = (
     "    public void enableKeyguard(boolean enabled) {\n"
@@ -232,24 +234,45 @@ for flavor in ("cm6", "cm7"):
         check("mKeyguardMediator.doLidChangeTq(" not in pwm_text,
               "%s: lid handler still calls doLidChangeTq" % flavor)
 
-        # Power mode + power key: read cyano3ds_power_mode (default legacy)
-        # and cyano3ds_power_key (android mode sub-option, default android).
-        check('Settings.System.getString(\n'
-              '                mContext.getContentResolver(), "cyano3ds_power_mode")'
-              in pwm_text,
-              "%s: PhoneWindowManager does not read cyano3ds_power_mode" % flavor)
-        check('Settings.System.getString(\n'
-              '                mContext.getContentResolver(), "cyano3ds_power_key")'
-              in pwm_text,
-              "%s: PhoneWindowManager does not read cyano3ds_power_key" % flavor)
-        check('return !"android".equals(mode);' in pwm_text
-              and 'return "shutdown".equals(mode);' in pwm_text,
-              "%s: power mode/key defaults are wrong" % flavor)
+        # Power mode + power key: cached volatile fields refreshed by a
+        # ContentObserver registered in systemReady(), fail-closed to legacy.
+        check('private volatile boolean mCyano3dsLegacyPowerMode = true;' in pwm_text
+              and 'private volatile boolean mCyano3dsLegacyPowerKey = true;' in pwm_text,
+              "%s: power mode/key are not volatile cached fields" % flavor)
+        check('Settings.System.getUriFor("cyano3ds_power_mode")' in pwm_text
+              and 'Settings.System.getUriFor("cyano3ds_power_key")' in pwm_text
+              and pwm_text.count('registerContentObserver(') == 2,
+              "%s: systemReady() does not register both power observers" % flavor)
+        check('!"android".equals(mode)' in pwm_text
+              and '"shutdown".equals(key)' in pwm_text,
+              "%s: power mode/key settings are not read" % flavor)
+        check('if (changed && mKeyguardMediator != null)' in pwm_text
+              and 'mKeyguardMediator.setKeyguardEnabled(!legacyMode);' in pwm_text,
+              "%s: runtime power mode switch does not update keyguard" % flavor)
+        ready = pwm_text[pwm_text.index("    public void systemReady() {"):]
+        ready = ready[:ready.index("    public void enableKeyguard(")]
+        check(ready.count("{") == ready.count("}"),
+              "%s: systemReady() has unbalanced braces" % flavor)
+        check(ready.index("cyano3dsRefreshPowerSettings()")
+              < ready.index("if (cyano3dsLegacyPowerMode())"),
+              "%s: power settings are not refreshed before legacy keyguard check"
+              % flavor)
+        check(ready.index('registerContentObserver(')
+              < ready.index("if (cyano3dsLegacyPowerMode())"),
+              "%s: observers are not registered before legacy keyguard check"
+              % flavor)
+        check(ready.index("mKeyguardMediator.onSystemReady();")
+              < ready.index("mSettingsObserver.observe();"),
+              "%s: systemReady() closed prematurely before trailing statement"
+              % flavor)
         check('mKeyguardMediator.setKeyguardEnabled(false);' in pwm_text
               and 'mKeyguardMediator.setKeyguardEnabled(enabled && !cyano3dsLegacyPowerMode());'
               in pwm_text,
               "%s: PhoneWindowManager does not suppress keyguard in legacy mode"
               % flavor)
+        check('if (rc != 0)' in pwm_text
+              and 'mCyano3dsPowerShutdownStarted = false;' in pwm_text,
+              "%s: non-zero pre-shutdown does not reset the latch" % flavor)
         check('&& cyano3dsLegacyPowerKey()' in pwm_text
               and 'return 0;' in pwm_text
               and ('mPowerKeyHandled = true;' if flavor == "cm7"

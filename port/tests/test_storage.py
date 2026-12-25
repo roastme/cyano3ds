@@ -70,6 +70,30 @@ with tempfile.TemporaryDirectory() as td:
                   "asec path of a missing container must be 406 (StorageNotFound)")
             check(ask("asec create com.example-1", 1)[0].startswith("500 "),
                   "asec create with wrong argc must be a syntax error")
+            # Reject path-traversal / malformed ASEC IDs on every command that
+            # takes a container id, not just create/rename.
+            for cmd in (
+                "asec mount ../escape none 1000",
+                "asec finalize ../escape",
+                "asec unmount ../escape force",
+                "asec destroy ../escape force",
+                "asec path ../escape",
+                "asec path /etc/passwd",
+                "asec destroy .hidden force",
+            ):
+                got = ask(cmd, 1)
+                check(len(got) == 1 and got[0].startswith("400 "),
+                      f"{cmd} must reject invalid id (got {got})")
+            # Reject zero, negative, overflowing, non-numeric and huge sizes.
+            for size in ("0", "-1", "999999999999",
+                         "999999999999999999999999999999", "abc", "8abc",
+                         "32769"):
+                got = ask(f"asec create com.example-8 {size} fat "
+                          "00112233445566778899aabbccddeeff 1000", 1)
+                check(len(got) == 1 and got[0].startswith("400 "),
+                      f"asec create with size_mb={size} must fail (got {got})")
+            check(ask("volume list", 1) == ["110 sdcard /mnt/sdcard 4", "200 Volumes listed."],
+                  "fakevold stopped responding after invalid requests")
             # A container file on the card shows up in list/path, renames, destroys.
             (secure / "com.example-1.asec").write_bytes(b"x")
             check(ask("asec list", 1) == ["111 com.example-1", "200 asec operation succeeded"],

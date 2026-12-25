@@ -103,6 +103,12 @@ for flavor, rev in (("cm7", "ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT"),
                   and "mUpsideDownRotation = Surface.ROTATION_180;" in p
                   and "return mUpsideDownRotation;" in p,
                   "fix-cm-display.py cm6: PhoneWindowManager lacks reverse portrait")
+            check("int mSeascapeRotation = -1;" in p
+                  and "mSeascapeRotation = Surface.ROTATION_180;" in p
+                  and "mSeascapeRotation = Surface.ROTATION_270;" in p
+                  and "case 8: // [3ds] SCREEN_ORIENTATION_REVERSE_LANDSCAPE" in p
+                  and "return mSeascapeRotation;" in p,
+                  "fix-cm-display.py cm6: PhoneWindowManager lacks reverse landscape")
         r2 = run_patcher(root, flavor)
         check(r2.returncode == 0, f"fix-cm-display.py {flavor} second run failed: {r2.stderr}")
         check(read(wms) == s1, f"fix-cm-display.py {flavor} is not idempotent")

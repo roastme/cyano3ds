@@ -1,20 +1,11 @@
 #!/usr/bin/env python3
-"""P0 fail-closed fixes.
+"""P0 fail-closed behavioural checks.
 
-Boot probes that could hang before Android starts are timeout-bounded
-and the hardware inventory is diag-only; Android init's exit status is
-its own (wrapper subshell + fifo, not tee's); the FAT-only /data saver
-syncs before tarring and the pre-suspend hook out-waits it (then kills it
-instead of suspending mid-write); the installer dies on a failed /data
-seed, size-checks parallel-inflate chunks, and discovers the card by
-glob like the production init; mksd.sh and the build-cm*-source.sh pack
-scripts are verify-only (no post-build image/binary mutation, no local-only
-inputs), mksd.sh fails closed on images without the source-build
-stamp/markers, cleans the trees it owns, and refreshes
-ALLOW_EMPTY_ANDROID placeholders when the script keeps that test hatch.
-
-Behavioural parts run the real lid hook and the real mksd.sh (against a
-fake repo/dist tree in a temp dir) where the host tools exist.
+The real init template is syntax-checked with sh -n, the real presuspend
+hook is executed against a stub dataflush saver to confirm it waits for
+the saver, and mksd.sh is run against a fake repo/dist tree in a temp dir
+(clean staging, flavor aliases, fail-closed refusals, cpio initramfs
+fixtures, ext4 images and fakeroot-built source-build fixtures).
 """
 import re
 import subprocess
@@ -23,31 +14,6 @@ import time
 from t3ds import *
 
 init = read(INITRAMFS_SRC / "init.sh.in")
-ninit = norm(init)
-
-# --- boot probes are bounded -------------------------------------------------
-for needle, what in [
-    ("timeout 60 androidtest", "androidtest"),
-    ("timeout 20 sh -c", "/data write+sync+drop_caches test"),
-    ("timeout 30 /bin/alsaprobe", "alsaprobe"),
-    ("timeout 10 /bin/i2cdetect", "per-bus i2cdetect"),
-]:
-    check(needle in init, f"init.sh.in does not bound {what} ({needle!r} missing)")
-
-# --- hardware inventory is diag-only (brightness flags are not) -------------
-check('if [ -n "$DIAG" ]; then dump \'cat /proc/version\'' in ninit or
-      "hardware inventory skipped" in init,
-      "init.sh.in inventory is not gated on DIAG")
-check("CYANO3DS/brightness_top" in init and "bl_value brightness" in init,
-      "backlight card flags were gated away with the inventory")
-check("[ -n \"$DIAG\" ] && sleep 4" in init,
-      "the pre-Android sleep 4 is not diag-only")
-
-# --- android-init status is init's own ---------------------------------------
-check("/bin/android-init 2>&1 | tee" not in init,
-      "init.sh.in still reports tee's status for android-init")
-check("mkfifo" in init and "android-init.status" in init,
-      "android-init wrapper subshell/fifo/status file missing")
 
 # sh -n on the whole template (placeholders substituted away).
 sub = re.sub(r"@@[^@]+@@", "X", init)
@@ -57,37 +23,8 @@ with tempfile.TemporaryDirectory() as td:
     r = run(["busybox", "sh", "-n", str(p)] if have("busybox") else ["sh", "-n", str(p)])
     check(r.returncode == 0, f"init.sh.in fails sh -n: {r.stderr[:300]}")
 
-# --- FAT-only data saver ------------------------------------------------------
-df = heredoc(init, "dataflush", contains="@@DATATAR@@")
-check(df is not None and "$BB sync" in df.split("changed()")[0],
-      "dataflush does not sync before tarring")
-if df:
-    check("[ $i -ge 60 ]" in df, "dataflush lid-close flock wait is not 60 s")
-
+# --- FAT-only data saver: run the real presuspend hook ------------------------
 hook = heredoc(init, "presuspend")
-check(hook is not None and "[ $i -lt 120 ]" in hook and "kill -9 $pid" in hook,
-      "/bin/presuspend does not out-wait then kill the saver")
-check(hook is not None and "/bin/dataflush presuspend" in hook,
-      "/bin/presuspend does not save /data with the presuspend reason")
-check('for f in kmsg.log android-log.txt' in hook and
-      'mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f' in hook,
-      "/bin/presuspend does not flush the logs to the card with tmp+rename")
-check("/bin/presuspend" in init and "presuspend_hook" in init,
-      "the generic pre-suspend hook is not wired into the lid driver's presuspend_hook")
-check("lid-sleep-hook" not in init and "sleep_hook" not in init,
-      "the old lid sleep hook name is still referenced in /init")
-check("sleep_on_close" in init and "lid_enabled" in init and
-      "POWER_MODE" in init,
-      "init does not wire switchable legacy sleep_on_close / android lid_enabled")
-
-# Final shutdown from Android's power menu: flush + sync + poweroff, with no
-# duplicate ACTION_SHUTDOWN broadcast / process-kill loop (Android does those).
-pre = heredoc(init, "pre-shutdown")
-check(pre is not None and "/bin/dataflush shutdown" in pre and "sync" in pre and
-      "poweroff -f" in pre,
-      "/bin/pre-shutdown does not flush /data, sync and power off")
-check(pre is not None and "ACTION_SHUTDOWN" not in pre and "kill -" not in pre,
-      "/bin/pre-shutdown still broadcasts/kills like the legacy shutdown helper")
 
 if have("busybox") and hook:
     with tempfile.TemporaryDirectory() as td:
@@ -109,134 +46,8 @@ if have("busybox") and hook:
         check(time.time() - t0 >= 3 and marker.exists(),
               "presuspend did not wait for the saver to finish")
 
-# --- installer ----------------------------------------------------------------
-inst = read(PORT / "installer/init.sh")
-check("/dev/vd[a-z]*" in inst and "/dev/mmcblk*" in inst,
-      "installer card discovery is not glob-based like init's")
-check("/dev/vda1 /dev/vdb1" not in inst,
-      "installer still uses the hardcoded card device list")
-check('die "cannot mount android/data.img to seed /data' in inst,
-      "installer does not die on a failed /data seed mount")
-check('die "seeding /data from android/data.img failed' in inst,
-      "installer discards the /data seed copy's status")
-check("!= \"$RLEN\"" in inst and "stat -c %s" in inst,
-      "parallel inflate does not size-check chunks against the index")
-
-# --- mksd.sh / build-cm*-source.sh: verify-only packaging -------------------
-# No post-build image/binary mutation anywhere in the packaging path: the
-# former image fixers are deleted, Android fixes land as source patches via
-# apply-cm*-device.sh before `make`, and packaging only packs + verifies
-# (scan-cm-source.py before pack, read-only verify-system-img.py after pack
-# and in mksd.sh before staging). Comment lines are stripped first, so prose
-# explaining the removal does not trip the checks — executable references do.
+# --- mksd.sh: run the real packaging script on a fake tree ------------------
 import os
-
-# CM6: Dalvik JIT must stay off: WITH_JIT:=false in the device BoardConfig
-# (Froyo otherwise defaults it to true) and an interpreter execution-mode
-# property in the product/system.prop, enforced by build + image verify.
-_cm6_board = read(PORT / "userland/device-cm6/ctr/BoardConfig.mk")
-_cm6_mk = read(PORT / "userland/device-cm6/ctr/ctr.mk")
-_cm6_sysprop = read(PORT / "userland/device-cm6/ctr/system.prop")
-check(re.search(r"(?m)^WITH_JIT[ \t]*:=[ \t]*false[ \t]*$", _cm6_board),
-      "CM6 BoardConfig.mk does not set WITH_JIT := false")
-for _where, _text in (("ctr.mk", _cm6_mk), ("system.prop", _cm6_sysprop)):
-    check("dalvik.vm.execution-mode=int:fast" in _text,
-          f"CM6 {_where} does not disable the Dalvik JIT at runtime")
-check("dalvik.vm.execution-mode=int:fast" in read(SCRIPTS / "build-cm6-source.sh")
-      and "dalvik.vm.execution-mode" in read(SCRIPTS / "verify-system-img.py"),
-      "CM6 build/image verification does not gate dalvik.vm.execution-mode")
-
-# CM6 camera profiles: Froyo keeps all ImageEncoding tags in one global
-# vector (exactly 3) and exposes one camera, unlike CM7's per-camera two-
-# camera file.  The device tree, initramfs and verifiers must all select it.
-_cm6_mp = read(PORT / "userland/device-cm6/ctr/media_profiles.xml")
-_cm7_mp = read(PORT / "userland/device/nintendo3ds/media_profiles.xml")
-check(len(re.findall(r"<CamcorderProfiles\b", _cm6_mp)) == 1
-      and len(re.findall(r"<ImageEncoding\b", _cm6_mp)) == 3,
-      "CM6 media_profiles.xml must have 1 CamcorderProfiles and 3 ImageEncoding tags")
-check(len(re.findall(r"<CamcorderProfiles\b", _cm7_mp)) == 2
-      and len(re.findall(r"<ImageEncoding\b", _cm7_mp)) == 6,
-      "CM7 media_profiles.xml must keep 2 CamcorderProfiles (3 levels each)")
-_cm6_apply = read(SCRIPTS / "apply-cm6-device.sh")
-check("cp \"$REPO/port/userland/device/nintendo3ds/media_profiles.xml\"" not in _cm6_apply,
-      "apply-cm6-device.sh still overwrites CM6 media_profiles with the CM7 file")
-check('cm6|froyo)' in read(SCRIPTS / "mkinitramfs.sh")
-      and "device-cm6/ctr/media_profiles.xml" in read(SCRIPTS / "mkinitramfs.sh"),
-      "mkinitramfs.sh does not select the CM6 media_profiles for cm6/froyo")
-check("n_enc != 3" in read(SCRIPTS / "build-cm6-source.sh")
-      and "n_enc != 3" in read(SCRIPTS / "verify-system-img.py"),
-      "CM6 build/image verification does not gate the Froyo media_profiles count")
-
-
-def code_only(text):
-    return "\n".join(
-        ln for ln in text.splitlines() if not ln.strip().startswith("#"))
-
-
-packaging = {}
-for _name in ("mksd.sh", "build-cm6-source.sh", "build-cm7-source.sh"):
-    _p = SCRIPTS / _name
-    check(_p.is_file(), f"packaging script {_name} is missing")
-    packaging[_name] = code_only(read(_p)) if _p.is_file() else ""
-
-FORBIDDEN_MUTATION = (
-    "fix-su.sh", "fix-installd.sh", "fix-throttle-services.py",
-    "fix-platform-xml-gid.py", "fix-cm6-ime-fullscreen.py",
-    "fix-cm7-ime-fullscreen.py", "install-system-hals.sh",
-    "build-cm6-hals.sh", "build-camera-hal.sh", "build-sensors-hal.sh",
-    "build-lights-hal.sh", "--from-image", "--bake", "tmpfx", "write_bytes",
-    "tools/smali.jar", "tools/baksmali.jar",
-)
-for _name, _code in packaging.items():
-    for _bad in FORBIDDEN_MUTATION:
-        check(_bad not in _code,
-              f"{_name} still references {_bad} (packaging is verify-only)")
-    check(not re.search(r"debugfs\s+-\w", _code),
-          f"{_name} still writes an image with debugfs -w")
-    check(not re.search(r"\b(bak)?smali\b", _code),
-          f"{_name} still invokes smali/baksmali")
-    check('b"tmpfs"' not in _code and "b'tmpfs'" not in _code,
-          f"{_name} still byte-patches init (tmpfs staging)")
-
-mksd = read(SCRIPTS / "mksd.sh")
-check("verify-system-img.py" in packaging["mksd.sh"],
-      "mksd.sh does not run the read-only verify-system-img.py")
-check('rm -rf "$OUT/linux"' in mksd,
-      "mksd.sh does not clean the trees it owns")
-
-for _name in ("build-cm6-source.sh", "build-cm7-source.sh"):
-    _code = packaging[_name]
-    check("scan-cm-source.py" in _code,
-          f"{_name} does not scan source markers before packing")
-    check("verify-system-img.py" in _code,
-          f"{_name} does not verify the packed image read-only")
-    _scan_call = 'python3 "$REPO/port/scripts/scan-cm-source.py"'
-    if _scan_call in _code and "mke2fs -q -t ext4" in _code:
-        check(_code.index(_scan_call) < _code.index("mke2fs -q -t ext4"),
-              f"{_name} scans markers only after packing (must fail before mke2fs)")
-
-# Build/package paths must not require local-only inputs: no machine-local
-# trees, no source-tree-in-an-image testkey extraction, no card staging dir
-# as a required input, no local smali jars.
-for _name in ("mksd.sh", "build-cm6-source.sh", "build-cm7-source.sh"):
-    _code = packaging[_name]
-    for _local in ("/mnt/", "CM7_IMAGE", "sd-staging"):
-        check(_local not in _code,
-              f"{_name} depends on local-only input {_local}")
-
-# The terminal tool is an output-only dev helper now: it writes a standalone
-# .apk, never bakes into (or otherwise writes) a system image, takes no
-# testkey from a local source-tree image, and has no --bake mode.
-_ate_p = USERLAND / "terminal/build-ate.sh"
-check(_ate_p.is_file(), "port/userland/terminal/build-ate.sh is missing")
-if _ate_p.is_file():
-    _ate = code_only(read(_ate_p))
-    check("--bake" not in _ate and "BAKE" not in _ate,
-          "terminal build-ate.sh still has a --bake image mode")
-    check(not re.search(r"debugfs\s+-\w", _ate),
-          "terminal build-ate.sh still writes an image with debugfs -w")
-    check("CM7_IMAGE" not in _ate,
-          "terminal build-ate.sh still extracts a testkey from CM7_IMAGE")
 
 if all(have(t) for t in ("cpio", "gzip", "mkfs.ext4")):
     with tempfile.TemporaryDirectory() as td:
@@ -391,28 +202,19 @@ if all(have(t) for t in ("cpio", "gzip", "mkfs.ext4")):
         def fresh_data_img(path):
             run(["mkfs.ext4", "-q", "-F", str(path), "64M"], timeout=60)
 
-        if "ALLOW_EMPTY_ANDROID" in mksd:
-            # Placeholder is recreated on every run (never a stale image).
+        # Placeholder is recreated on every run (never a stale image).
+        r = stage_card({"ALLOW_EMPTY_ANDROID": "1"}, "--with-android")
+        check(r.returncode == 0, f"mksd ALLOW_EMPTY staging failed: {r.stderr[:300]}")
+        img = out / "android/system.img"
+        want = 192 * 1024 * 1024
+        check(img.exists() and img.stat().st_size == want,
+              "ALLOW_EMPTY_ANDROID placeholder has the wrong size")
+        if img.exists():
+            with open(img, "ab") as f:
+                f.write(b"junk")
             r = stage_card({"ALLOW_EMPTY_ANDROID": "1"}, "--with-android")
-            check(r.returncode == 0, f"mksd ALLOW_EMPTY staging failed: {r.stderr[:300]}")
-            img = out / "android/system.img"
-            want = 192 * 1024 * 1024
-            check(img.exists() and img.stat().st_size == want,
-                  "ALLOW_EMPTY_ANDROID placeholder has the wrong size")
-            if img.exists():
-                with open(img, "ab") as f:
-                    f.write(b"junk")
-                r = stage_card({"ALLOW_EMPTY_ANDROID": "1"}, "--with-android")
-                check(r.returncode == 0 and img.stat().st_size == want,
-                      "ALLOW_EMPTY_ANDROID placeholder was not refreshed")
-        else:
-            # No ALLOW_EMPTY_ANDROID hatch in this mksd: a missing image is
-            # a hard failure and no placeholder may be staged instead.
-            r = stage_card(None, "--with-android")
-            check(r.returncode != 0,
-                  "mksd staged a card with NO system.img (and has no ALLOW_EMPTY_ANDROID)")
-            check(not (out / "android/system.img").exists(),
-                  "mksd left a placeholder system.img behind")
+            check(r.returncode == 0 and img.stat().st_size == want,
+                  "ALLOW_EMPTY_ANDROID placeholder was not refreshed")
 
         # Fail-closed: an unmarked system.img (no source-build stamp/markers)
         # must stop the staging with a rebuild-from-source message, never

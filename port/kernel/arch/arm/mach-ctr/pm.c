@@ -42,6 +42,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/smp.h>
+#include <linux/spinlock.h>
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
@@ -196,10 +197,35 @@ bool ctr_pm_sleep_is_deep(void)
  */
 static struct delayed_work ctr_suspend_retry;
 static bool ctr_suspend_requested;
+static DEFINE_SPINLOCK(ctr_suspend_lock);
+static unsigned int ctr_suspend_gen;
+static int ctr_suspend_ebusy_retries;
+
+/* Clear the request and invalidate in-flight work from IRQ/threaded-IRQ
+ * context.  cancel_delayed_work() does not wait, so this is safe even when
+ * the retry work itself is currently in pm_suspend(). */
+void ctr_pm_cancel_suspend_request_async(void)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctr_suspend_lock, flags);
+	WRITE_ONCE(ctr_suspend_requested, false);
+	ctr_suspend_gen++;
+	ctr_suspend_ebusy_retries = 0;
+	spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+	cancel_delayed_work(&ctr_suspend_retry);
+}
+EXPORT_SYMBOL_GPL(ctr_pm_cancel_suspend_request_async);
 
 void ctr_pm_cancel_suspend_request(void)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctr_suspend_lock, flags);
 	WRITE_ONCE(ctr_suspend_requested, false);
+	ctr_suspend_gen++;
+	ctr_suspend_ebusy_retries = 0;
+	spin_unlock_irqrestore(&ctr_suspend_lock, flags);
 	cancel_delayed_work_sync(&ctr_suspend_retry);
 }
 EXPORT_SYMBOL_GPL(ctr_pm_cancel_suspend_request);
@@ -213,7 +239,12 @@ EXPORT_SYMBOL_GPL(ctr_pm_cancel_suspend_request);
  */
 void ctr_pm_schedule_suspend_retry(void)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&ctr_suspend_lock, flags);
 	WRITE_ONCE(ctr_suspend_requested, true);
+	ctr_suspend_ebusy_retries = 0;
+	spin_unlock_irqrestore(&ctr_suspend_lock, flags);
 	schedule_delayed_work(&ctr_suspend_retry, 2 * HZ);
 }
 EXPORT_SYMBOL_GPL(ctr_pm_schedule_suspend_retry);
@@ -227,12 +258,20 @@ EXPORT_SYMBOL_GPL(ctr_pm_schedule_suspend_retry);
  */
 bool ctr_pm_defer_if_wakelock(void)
 {
+	unsigned long flags;
+	bool defer;
+
 	if (!pm_wakelocks_active())
 		return false;
-	if (!READ_ONCE(ctr_suspend_requested)) {
+
+	spin_lock_irqsave(&ctr_suspend_lock, flags);
+	defer = READ_ONCE(ctr_suspend_requested);
+	if (!defer) {
 		pr_info("ctr-pm: Android wakelock held, suspend deferred (will retry)\n");
 		WRITE_ONCE(ctr_suspend_requested, true);
+		ctr_suspend_ebusy_retries = 0;
 	}
+	spin_unlock_irqrestore(&ctr_suspend_lock, flags);
 	schedule_delayed_work(&ctr_suspend_retry, 2 * HZ);
 	return true;
 }
@@ -240,13 +279,52 @@ EXPORT_SYMBOL_GPL(ctr_pm_defer_if_wakelock);
 
 static void ctr_suspend_retry_work(struct work_struct *work)
 {
-	if (!READ_ONCE(ctr_suspend_requested))
+	unsigned int gen;
+	unsigned long flags;
+	int ret;
+
+	spin_lock_irqsave(&ctr_suspend_lock, flags);
+	if (!READ_ONCE(ctr_suspend_requested)) {
+		spin_unlock_irqrestore(&ctr_suspend_lock, flags);
 		return;
+	}
+	gen = ctr_suspend_gen;
+	spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+
 	if (ctr_pm_defer_if_wakelock())
 		return;
-	WRITE_ONCE(ctr_suspend_requested, false);
-	if (pm_suspend(PM_SUSPEND_MEM))
-		pr_info("ctr-pm: retried suspend refused, giving up\n");
+
+	while (1) {
+		spin_lock_irqsave(&ctr_suspend_lock, flags);
+		if (!READ_ONCE(ctr_suspend_requested) || ctr_suspend_gen != gen) {
+			spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+			return;
+		}
+		spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+
+		ret = pm_suspend(PM_SUSPEND_MEM);
+		if (!ret)
+			return;
+		if (ret != -EBUSY) {
+			pr_info("ctr-pm: retried suspend refused (%d), giving up\n",
+				ret);
+			return;
+		}
+
+		spin_lock_irqsave(&ctr_suspend_lock, flags);
+		if (!READ_ONCE(ctr_suspend_requested) || ctr_suspend_gen != gen) {
+			spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+			return;
+		}
+		if (++ctr_suspend_ebusy_retries > 5) {
+			WRITE_ONCE(ctr_suspend_requested, false);
+			spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+			pr_info("ctr-pm: retried suspend -EBUSY 5 times, giving up\n");
+			return;
+		}
+		spin_unlock_irqrestore(&ctr_suspend_lock, flags);
+		msleep(2000);
+	}
 }
 
 /*
@@ -357,6 +435,7 @@ void ctr_cpu_die(unsigned int cpu)
 	if (ctr_scu_base)
 		scu_power_mode(ctr_scu_base, SCU_PM_NORMAL);
 	ctr_cpu_release = -1;
+	sync_cache_w(&ctr_cpu_release);
 
 	if (spurious)
 		pr_debug("CPU%u: %u spurious wakeups while parked\n", cpu, spurious);

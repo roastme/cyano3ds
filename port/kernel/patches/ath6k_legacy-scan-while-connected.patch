@@ -1,6 +1,6 @@
 --- a/os/linux/wireless_ext.c
 +++ b/os/linux/wireless_ext.c
-@@ -39,6 +39,17 @@
+@@ -39,6 +39,16 @@
  int ar6014_dwell_pas = 150;
  int ar6014_scanflags = 0x3f;
  int ar6014_home_dwell = 0;
@@ -17,7 +17,7 @@
  extern int ar6014_dwell_min, ar6014_dwell_act, ar6014_dwell_pas;
  extern int ar6014_scanflags;
  extern int ar6014_home_dwell;
-@@ -2520,6 +2531,20 @@
+@@ -2520,6 +2530,20 @@
          return -EIO;
      }
  

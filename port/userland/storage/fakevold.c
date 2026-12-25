@@ -437,6 +437,7 @@ static int loop_create(const char *hash, const char *file, char *buf, size_t len
 		snprintf((char *)li.lo_file_name, LO_NAME_SIZE, "%s", file);
 		if (ioctl(fd, LOOP_SET_STATUS64, &li) < 0) {
 			logmsg("asec: LOOP_SET_STATUS64 %s: %s", path, strerror(errno));
+			ioctl(fd, LOOP_CLR_FD, 0);
 			close(file_fd);
 			close(fd);
 			return -1;
@@ -903,7 +904,8 @@ static int do_mount(const char *id, const char *key, int owner_uid)
 	if (nr_sec < 1 || lseek(fd, (off_t)(nr_sec - 1) * 512, SEEK_SET) < 0 ||
 	    read(fd, &sb, sizeof(sb)) != (ssize_t)sizeof(sb)) {
 		close(fd);
-		loop_destroy(loopdev);
+		if (created_loop)
+			loop_destroy(loopdev);
 		errno = EIO;
 		return -1;
 	}
@@ -911,7 +913,8 @@ static int do_mount(const char *id, const char *key, int owner_uid)
 	if (sb.magic != ASEC_SB_MAGIC || sb.ver != ASEC_SB_VER) {
 		logmsg("asec: %s: bad superblock magic/ver (%08x/%02x)", id,
 		     sb.magic, sb.ver);
-		loop_destroy(loopdev);
+		if (created_loop)
+			loop_destroy(loopdev);
 		errno = EMEDIUMTYPE;
 		return -1;
 	}
@@ -921,7 +924,8 @@ static int do_mount(const char *id, const char *key, int owner_uid)
 		if (dm_lookup(hash, dmdev, sizeof(dmdev)) < 0) {
 			if (dm_create(hash, loopdev, key, nr_sec,
 				      dmdev, sizeof(dmdev)) < 0) {
-				loop_destroy(loopdev);
+				if (created_loop)
+					loop_destroy(loopdev);
 				return -1;
 			}
 		}
@@ -930,14 +934,16 @@ static int do_mount(const char *id, const char *key, int owner_uid)
 	if (mkdir(mp, 0777) < 0 && errno != EEXIST) {
 		if (have_dm)
 			dm_destroy(hash);
-		loop_destroy(loopdev);
+		if (created_loop)
+			loop_destroy(loopdev);
 		return -1;
 	}
 	if (fat_mount(dmdev, mp, 1, 0, 1, owner_uid, 0, 0222) < 0) {
 		logmsg("asec: mount %s on %s: %s", id, mp, strerror(errno));
 		if (have_dm)
 			dm_destroy(hash);
-		loop_destroy(loopdev);
+		if (created_loop)
+			loop_destroy(loopdev);
 		return -1;
 	}
 	logmsg("asec: mounted %s", id);
@@ -1071,7 +1077,23 @@ static int run_asec_op(const struct asec_req *q)
  * hardware ASEC create hang was stuck exactly this way.  The child
  * reports its rc/errno through a pipe; on timeout it is killed and the client
  * gets an ordinary failure, while the main process stays responsive.
- */
+
+ * Kill the worker's entire process group (fat_format spawns a grandchild)
+ * and reap it without blocking the accept loop on a D-state task. */
+static void kill_worker_group(pid_t pid)
+{
+	int status, i;
+
+	kill(-pid, SIGKILL);
+	for (i = 0; i < 100; i++) {	/* reap briefly; a D-state child may linger */
+		if (waitpid(pid, &status, WNOHANG) == pid)
+			break;
+		if (errno == ECHILD)
+			break;
+		usleep(20000);
+	}
+}
+
 static int run_guarded_op(const char *what, int timeout_ms,
 			  const struct asec_req *q)
 {
@@ -1082,6 +1104,25 @@ static int run_guarded_op(const char *what, int timeout_ms,
 
 	if (pipe(pfd) < 0)
 		return -1;
+	for (i = 0; i < 2; i++) {
+		if (fcntl(pfd[i], F_SETFD, FD_CLOEXEC) < 0) {
+			int e = errno;
+
+			close(pfd[0]);
+			close(pfd[1]);
+			errno = e;
+			return -1;
+		}
+	}
+	/* The reply must never block fakevold if a child/grandchild wedges. */
+	if (fcntl(pfd[0], F_SETFL, O_NONBLOCK) < 0) {
+		int e = errno;
+
+		close(pfd[0]);
+		close(pfd[1]);
+		errno = e;
+		return -1;
+	}
 	pid = fork();
 	if (pid < 0) {
 		int e = errno;
@@ -1093,6 +1134,7 @@ static int run_guarded_op(const char *what, int timeout_ms,
 	}
 	if (pid == 0) {
 		close(pfd[0]);
+		setpgid(0, 0);
 		errno = 0;
 		rep.rc = run_asec_op(q);
 		rep.err = errno;
@@ -1100,15 +1142,33 @@ static int run_guarded_op(const char *what, int timeout_ms,
 			_exit(1);
 		_exit(0);
 	}
+	setpgid(pid, pid);	/* race with the child's setpgid: one of them wins */
 	close(pfd[1]);
 	ticks = timeout_ms / 20;
 	for (i = 0; i < ticks; i++) {
 		pid_t w = waitpid(pid, &status, WNOHANG);
 
 		if (w == pid) {
-			n = read(pfd[0], &rep, sizeof(rep));
+			size_t got = 0;
+			int tries = 0;
+
+			while (got < sizeof(rep)) {
+				n = read(pfd[0], (char *)&rep + got,
+					 sizeof(rep) - got);
+				if (n > 0) {
+					got += n;
+					continue;
+				}
+				if (n < 0 && (errno == EINTR || errno == EAGAIN ||
+					      errno == EWOULDBLOCK) && tries < 25) {
+					tries++;
+					usleep(20000);
+					continue;
+				}
+				break;
+			}
 			close(pfd[0]);
-			if (n != (ssize_t)sizeof(rep)) {
+			if (got != sizeof(rep)) {
 				errno = EIO;
 				return -1;
 			}
@@ -1118,7 +1178,7 @@ static int run_guarded_op(const char *what, int timeout_ms,
 		if (w < 0 && errno != EINTR) {
 			int e = errno;
 
-			kill(pid, SIGKILL);
+			kill_worker_group(pid);
 			close(pfd[0]);
 			errno = e;
 			return -1;
@@ -1127,12 +1187,7 @@ static int run_guarded_op(const char *what, int timeout_ms,
 	}
 	logmsg("asec: %s timed out after %d ms (worker pid %d), aborting",
 	       what, timeout_ms, (int)pid);
-	kill(pid, SIGKILL);
-	for (i = 0; i < 100; i++) {	/* reap briefly; a D-state child may linger */
-		if (waitpid(pid, &status, WNOHANG) == pid)
-			break;
-		usleep(20000);
-	}
+	kill_worker_group(pid);
 	close(pfd[0]);
 	errno = ETIMEDOUT;
 	return -1;
@@ -1177,9 +1232,19 @@ static int handle_asec(int fd, char *cmd)
 		return asec_ok(fd);
 	}
 	if (!strcmp(argv[1], "create")) {
+		char *end;
+		unsigned long size;
+
 		if (argc != 7)
 			return reply(fd, "500 Usage: asec create <container-id> <size_mb> <fstype> <key> <ownerUid>");
 		if (!valid_id(argv[2])) {
+			errno = EINVAL;
+			return asec_fail(fd);
+		}
+		errno = 0;
+		size = strtoul(argv[3], &end, 10);
+		if (errno == ERANGE || end == argv[3] || *end != '\0' ||
+		    size == 0 || size > 32768) {
 			errno = EINVAL;
 			return asec_fail(fd);
 		}
@@ -1188,7 +1253,7 @@ static int handle_asec(int fd, char *cmd)
 		snprintf(q.id, sizeof(q.id), "%s", argv[2]);
 		snprintf(q.fstype, sizeof(q.fstype), "%s", argv[4]);
 		snprintf(q.key, sizeof(q.key), "%s", argv[5]);
-		q.size_mb = (unsigned int)strtoul(argv[3], NULL, 10);
+		q.size_mb = (unsigned int)size;
 		q.uid = atoi(argv[6]);
 		rc = run_guarded_op("create", 60000, &q);
 		return rc ? asec_fail(fd) : asec_ok(fd);
@@ -1196,6 +1261,10 @@ static int handle_asec(int fd, char *cmd)
 	if (!strcmp(argv[1], "finalize")) {
 		if (argc != 3)
 			return reply(fd, "500 Usage: asec finalize <container-id>");
+		if (!valid_id(argv[2])) {
+			errno = EINVAL;
+			return asec_fail(fd);
+		}
 		memset(&q, 0, sizeof(q));
 		q.kind = ASEC_OP_FINALIZE;
 		snprintf(q.id, sizeof(q.id), "%s", argv[2]);
@@ -1205,6 +1274,10 @@ static int handle_asec(int fd, char *cmd)
 	if (!strcmp(argv[1], "destroy")) {
 		if (argc < 3)
 			return reply(fd, "500 Usage: asec destroy <container-id> [force]");
+		if (!valid_id(argv[2])) {
+			errno = EINVAL;
+			return asec_fail(fd);
+		}
 		memset(&q, 0, sizeof(q));
 		q.kind = ASEC_OP_DESTROY;
 		snprintf(q.id, sizeof(q.id), "%s", argv[2]);
@@ -1215,6 +1288,10 @@ static int handle_asec(int fd, char *cmd)
 	if (!strcmp(argv[1], "mount")) {
 		if (argc != 5)
 			return reply(fd, "500 Usage: asec mount <namespace-id> <key> <ownerUid>");
+		if (!valid_id(argv[2])) {
+			errno = EINVAL;
+			return asec_fail(fd);
+		}
 		memset(&q, 0, sizeof(q));
 		q.kind = ASEC_OP_MOUNT;
 		snprintf(q.id, sizeof(q.id), "%s", argv[2]);
@@ -1226,6 +1303,10 @@ static int handle_asec(int fd, char *cmd)
 	if (!strcmp(argv[1], "unmount")) {
 		if (argc < 3)
 			return reply(fd, "500 Usage: asec unmount <container-id> [force]");
+		if (!valid_id(argv[2])) {
+			errno = EINVAL;
+			return asec_fail(fd);
+		}
 		memset(&q, 0, sizeof(q));
 		q.kind = ASEC_OP_UNMOUNT;
 		snprintf(q.id, sizeof(q.id), "%s", argv[2]);
@@ -1252,6 +1333,10 @@ static int handle_asec(int fd, char *cmd)
 
 		if (argc != 3)
 			return reply(fd, "500 Usage: asec path <container-id>");
+		if (!valid_id(argv[2])) {
+			errno = EINVAL;
+			return asec_fail(fd);
+		}
 		asec_file(file, sizeof(file), argv[2]);
 		if (access(file, F_OK) < 0)
 			return asec_fail(fd);

@@ -130,12 +130,13 @@ def patch_pwm_cm6(cm_dir):
     """Froyo's policy has no 180-degree portrait rotation at all."""
     p = cm_dir / PWM_CM6
     s = p.read_text()
-    if "mUpsideDownRotation" in s:
-        print(f"    {PWM_CM6}: reverse portrait rotation already present")
+    if "mUpsideDownRotation" in s or "mSeascapeRotation" in s:
+        print(f"    {PWM_CM6}: reverse portrait/landscape rotation already present")
         return
     old_field = "    int mPortraitRotation = -1;\n"
     new_field = (old_field +
-                 "    int mUpsideDownRotation = -1; // [3ds] 180 deg from portrait\n")
+                 "    int mUpsideDownRotation = -1; // [3ds] 180 deg from portrait\n"
+                 "    int mSeascapeRotation = -1; // [3ds] 180 deg from landscape\n")
     if old_field not in s or s.count(old_field) != 1:
         raise SystemExit(f"error: {p}: mPortraitRotation field not found")
     s = s.replace(old_field, new_field, 1)
@@ -151,10 +152,12 @@ def patch_pwm_cm6(cm_dir):
                 "                mPortraitRotation = Surface.ROTATION_90;\n"
                 "                mLandscapeRotation = Surface.ROTATION_0;\n"
                 "                mUpsideDownRotation = Surface.ROTATION_270;\n"
+                "                mSeascapeRotation = Surface.ROTATION_180;\n"
                 "            } else {\n"
                 "                mPortraitRotation = Surface.ROTATION_0;\n"
                 "                mLandscapeRotation = Surface.ROTATION_90;\n"
                 "                mUpsideDownRotation = Surface.ROTATION_180;\n"
+                "                mSeascapeRotation = Surface.ROTATION_270;\n"
                 "            }\n")
     if old_init not in s or s.count(old_init) != 1:
         raise SystemExit(f"error: {p}: rotation init not found")
@@ -169,12 +172,14 @@ def patch_pwm_cm6(cm_dir):
                     "                    return mPortraitRotation;\n")
     new_case = (old_case +
                 "                case 9: // [3ds] SCREEN_ORIENTATION_REVERSE_PORTRAIT\n"
-                "                    return mUpsideDownRotation;\n")
+                "                    return mUpsideDownRotation;\n"
+                "                case 8: // [3ds] SCREEN_ORIENTATION_REVERSE_LANDSCAPE\n"
+                "                    return mSeascapeRotation;\n")
     if old_case not in s or s.count(old_case) != 1:
         raise SystemExit(f"error: {p}: portrait rotation case not found")
     s = s.replace(old_case, new_case, 1)
     p.write_text(s)
-    print(f"    {PWM_CM6}: reverse portrait rotation applied")
+    print(f"    {PWM_CM6}: reverse portrait/landscape rotation applied")
 
 
 def main():

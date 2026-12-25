@@ -11,7 +11,8 @@
  *
  * It scans /dev/input/event* for a device that can emit KEY_POWER (rather
  * than hard-coding event2, whose number depends on probe order).  The scan is
- * retried because the input nodes may not exist yet when started early.
+ * repeated every 2 s so devices probed late (e.g. mcu_buttons appearing after
+ * Android's EventHub has opened other event nodes) are picked up too.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -24,6 +25,10 @@
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/reboot.h>
+#include <sys/time.h>
+
+#define WATCH_MAX 64
+#define RESCAN_SEC 2
 
 /* Log through /dev/kmsg: it needs no storage, unlike stdout (which init
  * points at a file on the SD card). */
@@ -50,33 +55,48 @@ static int has_power_key(int fd)
 		  (1UL << (KEY_POWER % (8 * sizeof(unsigned long)))));
 }
 
-/* Open every /dev/input/event* that can emit KEY_POWER.  Returns the count. */
-static int scan_inputs(int *fds, int max)
+/* Add any /dev/input/event* with KEY_POWER that is not already watched.
+ * Returns the new watch count. */
+static int scan_inputs(int *fds, char (*paths)[128], int n, int max)
 {
 	DIR *d = opendir("/dev/input");
 	struct dirent *de;
-	int n = 0;
 
 	if (!d)
-		return 0;
+		return n;
 	while ((de = readdir(d)) != NULL && n < max) {
 		char path[128];
-		int fd;
+		int fd, i, found = 0;
 
-		if (strncmp(de->d_name, "event", 5) != 0)
+		if (strncmp(de->d_name, "event", 5) != 0 ||
+		    strlen(de->d_name) >= sizeof(path) - sizeof("/dev/input/"))
 			continue;
 		snprintf(path, sizeof(path), "/dev/input/%s", de->d_name);
+		for (i = 0; i < n; i++) {
+			if (strcmp(paths[i], path) == 0) {
+				found = 1;
+				break;
+			}
+		}
+		if (found)
+			continue;
 		fd = open(path, O_RDONLY | O_NONBLOCK);
 		if (fd < 0)
 			continue;
 		if (has_power_key(fd)) {
 			/* Grab it: Android's EventHub opens the same node and
 			 * reading without the grab stopped working once the
-			 * framework was up. */
-			if (ioctl(fd, EVIOCGRAB, 1) < 0)
+			 * framework was up.  A failed grab means another reader
+			 * owns this device; close it so select() never wakes on
+			 * an ungrabbed fd (and can retry on a later scan). */
+			if (ioctl(fd, EVIOCGRAB, 1) < 0) {
 				printf("powerkey: EVIOCGRAB %s failed: %s\n",
 				       path, strerror(errno));
+				close(fd);
+				continue;
+			}
 			printf("powerkey: listening on %s\n", path);
+			snprintf(paths[n], 128, "%s", path);
 			fds[n++] = fd;
 		} else {
 			close(fd);
@@ -88,21 +108,18 @@ static int scan_inputs(int *fds, int max)
 
 int main(void)
 {
-	int fds[64];
-	int n, i;
+	int fds[WATCH_MAX];
+	char paths[WATCH_MAX][128];
+	int n = 0, i;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	for (;;) {
-		n = scan_inputs(fds, sizeof(fds) / sizeof(fds[0]));
-		if (n > 0)
-			break;
-		sleep(1);
-	}
-
-	for (;;) {
+		struct timeval tv = { .tv_sec = RESCAN_SEC, .tv_usec = 0 };
 		fd_set rfds;
 		int maxfd = -1;
+
+		n = scan_inputs(fds, paths, n, WATCH_MAX);
 
 		FD_ZERO(&rfds);
 		for (i = 0; i < n; i++) {
@@ -110,7 +127,7 @@ int main(void)
 			if (fds[i] > maxfd)
 				maxfd = fds[i];
 		}
-		if (select(maxfd + 1, &rfds, NULL, NULL, NULL) < 0) {
+		if (select(maxfd + 1, &rfds, NULL, NULL, &tv) < 0) {
 			if (errno == EINTR)
 				continue;
 			break;
