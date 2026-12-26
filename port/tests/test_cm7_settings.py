@@ -106,15 +106,32 @@ with tempfile.TemporaryDirectory() as td:
           and man.count("</application>") == 1,
           "AndroidManifest.xml activity is missing or duplicated")
 
-    for key in ("cyano3ds_brightness", "cyano3ds_brightness_top",
-                "cyano3ds_screen_timeout", "cyano3ds_animation_scale",
-                "cyano3ds_jit", "cyano3ds_console_log", "cyano3ds_diag",
-                "cyano3ds_selftest", "cyano3ds_power_mode",
-                "cyano3ds_lid_sleep", "cyano3ds_suspend_mode",
-                "cyano3ds_power_key", "cyano3ds_calibrate",
-                "cyano3ds_inputtest"):
-        check(key in java and key in xml,
-              f"key {key} is missing from generated Java or preference XML")
+    java_keys = ("cyano3ds_brightness", "cyano3ds_brightness_top",
+                 "cyano3ds_screen_timeout", "cyano3ds_animation_scale",
+                 "cyano3ds_jit", "cyano3ds_console_log", "cyano3ds_diag",
+                 "cyano3ds_selftest", "cyano3ds_power_mode",
+                 "cyano3ds_lid_sleep", "cyano3ds_lid_sleep_legacy",
+                 "cyano3ds_lid_sleep_android", "cyano3ds_suspend_mode",
+                 "cyano3ds_power_key", "cyano3ds_calibrate",
+                 "cyano3ds_inputtest")
+    for key in java_keys:
+        check(key in java, f"key {key} is missing from generated Java")
+    # Check actual android:key values: a substring test for cyano3ds_lid_sleep
+    # would pass on cyano3ds_lid_sleep_legacy (the XML preference key).
+    xml_keys = set(re.findall(r'android:key="([^"]+)"', xml))
+    expected_xml_keys = {
+        "cyano3ds_brightness", "cyano3ds_brightness_top",
+        "cyano3ds_screen_timeout", "cyano3ds_animation_scale",
+        "cyano3ds_auto_brightness_info", "cyano3ds_restart_note",
+        "cyano3ds_power_mode", "cyano3ds_lid_sleep_legacy",
+        "cyano3ds_suspend_mode", "cyano3ds_deep_pdn_note",
+        "cyano3ds_power_key", "cyano3ds_jit", "cyano3ds_console_log",
+        "cyano3ds_diag", "cyano3ds_selftest", "cyano3ds_calibrate",
+        "cyano3ds_inputtest",
+    }
+    check(xml_keys == expected_xml_keys,
+          f"preference XML android:key values differ: "
+          f"got {sorted(xml_keys)}, want {sorted(expected_xml_keys)}")
 
     for text in ("Settings.System.putString", "Settings.System.putInt",
                  "Settings.System.SCREEN_OFF_TIMEOUT",

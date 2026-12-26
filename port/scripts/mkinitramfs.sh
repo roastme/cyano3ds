@@ -300,7 +300,7 @@ arm-linux-gnueabi-gcc -static -O2 -Wall \
 # selftest: on-device subsystem checks, run by the init after boot
 install -m 755 "$PORT/userland/tests/selftest.sh" "$ROOT/bin/selftest"
 # fakevold: answers MountService in place of vold (the card is ours)
-arm-linux-gnueabi-gcc -static -O2 -Wall \
+arm-linux-gnueabi-gcc -static -O2 -Wall -D_FILE_OFFSET_BITS=64 \
 	-o "$ROOT/bin/fakevold" "$PORT/userland/storage/fakevold.c"
 # pcmtest: record from (or play to) the ALSA PCM through the raw ioctls, so
 # the microphone stream can be checked without alsa-lib or Android.

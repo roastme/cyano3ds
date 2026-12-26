@@ -10,9 +10,10 @@
  *
  * Subcommands:
  *
- *   partmgr info <whole-disk>          print card size, MBR entries, FAT32
- *                                      free space, ext4 size/usage and the
- *                                      read-only ext4 check result
+ *   partmgr info <whole-disk>          print card size, MBR entries, a machine-
+ *                                      readable EXT4-GEOM line, FAT32 free
+ *                                      space, ext4 size/usage and the read-only
+ *                                      ext4 check result
  *   partmgr check <whole-disk>         read-only ext4 check; 0 = clean,
  *                                      1 = problems, 2 = usage error
  *   partmgr delete --yes <whole-disk>  remove the ext4 MBR entry and restore
@@ -154,6 +155,26 @@ static void disk_close(struct disk *d)
 	if (d->fd >= 0)
 		close(d->fd);
 	d->fd = -1;
+}
+
+/* Tell the kernel to re-read the partition table after an MBR rewrite.  On a
+ * block device a failure leaves the kernel with stale partitions, so subsequent
+ * writes to $PART2 would hit the wrong sectors: that is fatal.  Regular files
+ * (host tests) have no kernel partition table to refresh. */
+static int reread_parttable(int fd)
+{
+#ifdef BLKRRPART
+	struct stat st;
+
+	if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) &&
+	    ioctl(fd, BLKRRPART) < 0) {
+		fprintf(stderr, "partmgr: BLKRRPART failed (%s); the kernel "
+			"partition table is stale, run partprobe or reboot "
+			"before writing\n", strerror(errno));
+		return -1;
+	}
+#endif
+	return 0;
 }
 
 static int disk_open(struct disk *d, const char *path, int rw)
@@ -587,6 +608,10 @@ static int cmd_info(struct disk *d)
 		printf("MBR %d: %-5s LBA %llu, %s (type %02x)\n", i + 1, type,
 		       (unsigned long long)st, b, p[4]);
 	}
+	if (d->ext4 >= 0)
+		printf("EXT4-GEOM LBA %llu SECTORS %llu\n",
+		       (unsigned long long)part_start(d, d->ext4),
+		       (unsigned long long)part_sectors(d, d->ext4));
 	mib(a, sizeof(a), f.tot * (uint64_t)f.bps);
 	mib(b, sizeof(b), fat_free * f.spc * SECTOR);
 	printf("FAT32 free: %s (%llu free clusters, highest used %llu)\n", b,
@@ -699,11 +724,8 @@ static int cmd_delete(struct disk *d)
 		return 1;
 	}
 	fsync(d->fd);
-#ifdef BLKRRPART
-	if (ioctl(d->fd, BLKRRPART) < 0)
-		fprintf(stderr, "partmgr: warning: BLKRRPART failed (%s); "
-			"run partprobe\n", strerror(errno));
-#endif
+	if (reread_parttable(d->fd) < 0)
+		return 1;
 	printf("partmgr: ext4 MBR entry cleared; FAT32 volume restored "
 	       "to %llu sectors\n", (unsigned long long)restore_tot);
 	return 0;

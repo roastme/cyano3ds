@@ -5,19 +5,20 @@
 --   --system-type 2|1 --no-limit --timeout SECONDS
 --
 -- Environment:
---   CARD_DIR            staged card directory (host view, for BOOT-OK.txt probe)
+--   CARD_DIR            staged card directory (host view, for mounted FIRM check)
 --   SHOT_DIR            directory for periodic screenshots
 --   MAX_FRAMES          frame cap (bounds host runtime even before --timeout)
 --   SHOT_EVERY          screenshot interval in emulated frames
 --   POST_VISUAL_FRAMES  extra frames after the launcher appears, so sysmon can
---                       write CYANO3DS/BOOT-OK.txt before --sd-commit mirrors it
+--                       write CYANO3DS/BOOT-OK.txt into the FAT32 --sd image
 --   CHECK_SHOT          path to port/ci/check_shot.py
 --   PYTHON              python3 interpreter (default: python3)
 --
--- The Lua script deliberately does not raise on a missing marker.  With a
--- plain FAT32 --sd image the guest writes CYANO3DS/BOOT-OK.txt and its logs
--- into the image, so the workflow extracts them with make-smoke-sd.sh
--- --extract before port/ci/verify-smoke.py runs.
+-- With a plain FAT32 --sd image all guest files (CYANO3DS/BOOT-OK.txt and logs)
+-- go into the image rather than CARD_DIR, so the Lua side has no host BOOT-OK
+-- probe: the visual launcher check decides when to stop, and the workflow
+-- extracts the guest logs with make-smoke-sd.sh --extract before
+-- port/ci/verify-smoke.py runs.
 
 local card = assert(os.getenv('CARD_DIR'), 'CARD_DIR required')
 local shots = assert(os.getenv('SHOT_DIR'), 'SHOT_DIR required')
@@ -32,14 +33,6 @@ local function mark(s)
     io.stdout:flush()
 end
 
-local function readFile(path)
-    local f = io.open(path, 'rb')
-    if not f then return nil end
-    local s = f:read('a')
-    f:close()
-    return s
-end
-
 mark('card=' .. card .. ' shots=' .. shots .. ' maxFrames=' .. tostring(maxFrames) ..
      ' postVisual=' .. tostring(postVisual))
 local paths = emu:getPaths()
@@ -50,24 +43,16 @@ mark('mounted firm=' .. tostring(mounted.firm) .. ' sd=' .. tostring(mounted.sd)
 assert(tostring(mounted.firm) == card .. '/Cyano3DS.firm',
     'unexpected mounted FIRM: ' .. tostring(mounted.firm))
 
-local markerPath = card .. '/CYANO3DS/BOOT-OK.txt'
 local status = 'frame'
 local frames = 0
 local visual = false
 local visualFrame = nil
-local marker = false
 
 for i = 1, maxFrames do
     status = emu:runFrame()
     frames = emu:currentFrame()
     if status ~= 'frame' then
         mark('runFrame stopped at frame=' .. frames .. ' status=' .. tostring(status))
-        break
-    end
-    local content = readFile(markerPath)
-    if content then
-        mark('BOOT-OK.txt at frame=' .. frames .. ': ' .. content:gsub('\n', ' '))
-        marker = true
         break
     end
     if frames % shotEvery == 0 then
@@ -85,7 +70,7 @@ for i = 1, maxFrames do
                 visualFrame = frames
                 emu:screenshot(shots .. '/launcher.png')
                 mark('launcher visible at frame=' .. frames ..
-                     '; running ' .. postVisual .. ' more frames for BOOT-OK')
+                     '; running ' .. postVisual .. ' more frames for guest logs')
             end
         else
             mark('screenshot failed at frame=' .. frames .. ': ' .. tostring(err))
@@ -98,9 +83,9 @@ for i = 1, maxFrames do
 end
 
 pcall(function() emu:screenshot(shots .. '/final.png') end)
-mark(string.format('done frames=%d cycles=%d status=%s visual=%s marker=%s',
-    frames, emu:currentCycle(), tostring(status), tostring(visual), tostring(marker)))
-if visual or marker then
+mark(string.format('done frames=%d cycles=%d status=%s visual=%s',
+    frames, emu:currentCycle(), tostring(status), tostring(visual)))
+if visual then
     print('BOOT-SMOKE PASS')
 else
     print('BOOT-SMOKE NO-MARKER')

@@ -150,6 +150,26 @@ static int clear_fat_tail(int fd, uint64_t p1_start, uint32_t reserved,
 	return 0;
 }
 
+/* Tell the kernel to re-read the MBR after updating it.  A failure on a block
+ * device leaves stale kernel partitions, so the caller must refuse to write the
+ * ext4 image until the geometry is refreshed (partprobe or reboot).  Regular
+ * files (host tests) have no kernel partition table to refresh. */
+static int reread_parttable(int fd)
+{
+#ifdef BLKRRPART
+	struct stat st;
+
+	if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode) &&
+	    ioctl(fd, BLKRRPART) < 0) {
+		fprintf(stderr, "ctr-part: BLKRRPART failed (%s); the kernel "
+			"partition table is stale, run partprobe or reboot "
+			"before writing\n", strerror(errno));
+		return -1;
+	}
+#endif
+	return 0;
+}
+
 static int is_fat_type(uint8_t t)
 {
 	return t == 0x01 || t == 0x04 || t == 0x06 ||
@@ -291,6 +311,15 @@ int main(int argc, char **argv)
 				"already-installed FAT+ext4)\n", disk, npart);
 			return 1;
 		}
+	}
+
+	/* The new ext4 entry goes in slot `part + 1`, so a FAT in slot 3 would
+	 * overwrite the 0x55aa MBR signature at offset 510.  Keep FAT in slot 1
+	 * or 2 (the 3DS expects FAT first anyway). */
+	if (part >= 2) {
+		fprintf(stderr, "ctr-part: FAT32 partition is in MBR slot %d; "
+			"refusing to write an ext4 entry past slot 3\n", part + 1);
+		return 1;
 	}
 
 	p1_start = le32(mbr + 446 + part * 16 + 8);
@@ -579,11 +608,11 @@ int main(int argc, char **argv)
 	}
 	fsync(fd);
 
-#ifdef BLKRRPART
-	if (ioctl(fd, BLKRRPART) < 0)
-		fprintf(stderr, "ctr-part: warning: BLKRRPART failed (%s); "
-			"run partprobe\n", strerror(errno));
-#endif
+	if (reread_parttable(fd) < 0) {
+		free(fat);
+		close(fd);
+		return 1;
+	}
 	printf("ctr-part: done; partition table updated\n");
 	free(fat);
 	close(fd);

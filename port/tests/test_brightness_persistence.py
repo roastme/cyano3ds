@@ -279,6 +279,12 @@ db_sql_fn = extract(init, "db_sql() {", "\n\t\tsettings_get() {")
 settings_get_fn = extract(init, "settings_get() {", "\n\t\tUI_SCREEN_TIMEOUT=")
 bright_block = extract(init, "\t\t# Settings.System brightness keys.",
                        "\n\t\t# Settings.System cyano3ds_diag")
+BACKLIGHT_GUARD = "if [ -d /sys/class/backlight ]; then"
+check(BACKLIGHT_GUARD in bright_block,
+      "init.sh.in brightness block no longer has the /sys/class/backlight guard")
+# Headless CI has no backlight class device; bypass the sysfs guard in the
+# extracted snippet so the real boot-handoff logic always runs.
+bright_block_test = bright_block.replace(BACKLIGHT_GUARD, "if :; then", 1)
 
 shim = """#!/usr/bin/env python3
 import sqlite3, sys
@@ -328,11 +334,9 @@ say() {{ echo "$*"; }}
                  for p in [helpers, db_sql_fn, settings_get_fn]) + """
 UI_BRIGHTNESS=$(settings_get cyano3ds_brightness)
 UI_BRIGHTNESS_TOP=$(settings_get cyano3ds_brightness_top)
-""" + bright_block
+""" + bright_block_test
     (td / "scenario.sh").write_text(body)
     r = run(runner + [str(td / "scenario.sh")], cwd=str(td))
-    # bright_block is gated on /sys/class/backlight; if the host has none,
-    # it is a no-op.  That is also the init script's real behavior.
     text = state_file.read_text() if state_file.exists() else ""
     return text, r.stderr
 
@@ -351,14 +355,10 @@ with tempfile.TemporaryDirectory() as td:
         ("invalid-ui", {"cyano3ds_brightness": "999",
                         "cyano3ds_brightness_top": "abc"}, {}, "-1\n-1\n"),
     ]
-    has_backlight = pathlib.Path("/sys/class/backlight").is_dir()
     for name, db_rows, card_files, expected in cases:
         text, err = init_scenario(pathlib.Path(td) / name, db_rows, card_files)
-        if has_backlight:
-            check(text == expected,
-                  f"init boot-brightness state for {name}: got {text!r}, want {expected!r}; {err}")
-        else:
-            check(text == "", f"init wrote a state file with no backlight class: {text!r}")
+        check(text == expected,
+              f"init boot-brightness state for {name}: got {text!r}, want {expected!r}; {err}")
 
 
 # --- fix-cm-brightness.py: idempotence and fail-closed -----------------------

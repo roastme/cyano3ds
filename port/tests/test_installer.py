@@ -9,6 +9,7 @@ functions from init.sh against a temporary SD-card directory, and exercises
 partmgr / ctr-part -r / install-menu on a synthetic FAT32 + ext4 card.
 """
 import hashlib
+import os
 import shutil
 import struct
 import tempfile
@@ -142,6 +143,38 @@ with tempfile.TemporaryDirectory() as td:
         check(r.returncode == 0 and r.stdout.strip() == want,
               f"install-menu {' '.join(args)} timed out with {r.stdout.strip()!r}, "
               f"want {want!r}")
+
+    # Non-positive / non-numeric option values must be usage errors: atoi()
+    # used to eat the next option (e.g. --ask-wipe --timeout 30 -> 0 MiB).
+    for args in (
+        ["--ask-wipe", "--timeout", "1"],
+        ["--ask-recreate", "--timeout", "1"],
+        ["--ask-install", "--timeout", "1"],
+        ["--ask-wipe", "0", "--timeout", "1"],
+        ["--ask-recreate", "-512", "--timeout", "1"],
+        ["--ask-install", "abc"],
+        ["--ask-wipe"],
+        ["--ask-recreate"],
+        ["--ask-install"],
+        ["--timeout", "0", "--ask-mode"],
+        ["--timeout", "abc", "--ask-mode"],
+        ["--timeout"],
+        ["--default", "0", "256"],
+        ["--default", "abc", "256"],
+        ["--ask-mode", "--bogus"],
+    ):
+        r = run([str(menu), "--timeout", "1"] + args if "--timeout" not in args
+                else [str(menu)] + args)
+        check(r.returncode == 2 and "usage:" in r.stderr,
+              f"install-menu {' '.join(args)} was not rejected: "
+              f"rc={r.returncode} out={r.stdout!r} err={r.stderr[:120]!r}")
+
+    # BLKRRPART failure on a block device must be fatal in both C helpers.
+    for name in ("partmgr.c", "ctr-part.c"):
+        src = read(INSTALLER / name)
+        check("warning: BLKRRPART failed" not in src and
+              "reread_parttable(" in src,
+              f"{name} still treats BLKRRPART failure as a warning")
 
     if have_disk_tools:
         def sha256(path):
@@ -281,6 +314,38 @@ with tempfile.TemporaryDirectory() as td:
               "ctr-part -r shrinking ext4 did not set the requested size")
         fat_check("recreate192")
 
+        def bpb_fields(path, p1_start):
+            with open(path, "rb") as f:
+                f.seek(p1_start * SECTOR)
+                b = f.read(SECTOR)
+            return dict(bps=struct.unpack_from("<H", b, 0x0b)[0],
+                        spc=b[0x0d],
+                        reserved=struct.unpack_from("<H", b, 0x0e)[0],
+                        nfats=b[0x10],
+                        fatsz=struct.unpack_from("<I", b, 0x24)[0],
+                        tot=struct.unpack_from("<I", b, 0x20)[0])
+
+        def negative(label, cmd, expect):
+            before = sha256(disk)
+            r = run(cmd)
+            check(r.returncode != 0,
+                  f"{label}: refused run unexpectedly succeeded: {r.stdout} {r.stderr}")
+            check(expect in r.stderr or expect in r.stdout,
+                  f"{label}: refusal did not explain '{expect}': {r.stdout} {r.stderr}")
+            check(sha256(disk) == before, f"{label}: refused run modified the card")
+
+        # Known-good FAT32 + 192 MiB ext4 layout for partmgr delete tests.
+        layout = td / "layout.img"
+        shutil.copyfile(disk, layout)
+        bpb = bpb_fields(layout, P1)
+        fat_off = P1 * SECTOR + bpb["reserved"] * bpb["bps"]
+        data_start = bpb["reserved"] + bpb["nfats"] * bpb["fatsz"]
+        p1_new_sectors = (DISK_SECTORS - 256 * 2048) - P1
+        new_clusters = ((p1_new_sectors * SECTOR // bpb["bps"]) - data_start) // bpb["spc"]
+        small_fatsz = 4096
+        small_data = bpb["reserved"] + bpb["nfats"] * small_fatsz
+        small_tot = small_data + (small_fatsz * bpb["bps"] // 4 - 102) * bpb["spc"]
+
         # delete needs --yes; afterwards FAT32 fills the card again and the
         # regular fresh-install path still works.
         before = sha256(disk)
@@ -297,9 +362,295 @@ with tempfile.TemporaryDirectory() as td:
         check(struct.unpack_from("<I", mbr, 458)[0] == FULL_P1,
               "partmgr delete did not restore the FAT32 partition size")
         fat_check("delete")
+        fresh = td / "fresh.img"
+        shutil.copyfile(disk, fresh)
         r = run([str(ctr), "-e", "256", "-m", "64", str(disk)])
         check(r.returncode == 0,
               "fresh ctr-part after delete failed: " + r.stdout + r.stderr)
         fat_check("fresh_after_delete")
+
+        # Negative paths for the fresh shrink: an allocated cluster beyond the
+        # new FAT end, and too little free space in the shrunk FAT.  Both must
+        # refuse with a byte-identical card.
+        shutil.copyfile(fresh, disk)
+        with open(disk, "r+b") as f:
+            f.seek(fat_off + (new_clusters + 10 + 2) * 4)
+            f.write(struct.pack("<I", 0x0fffffff))
+        negative("max_used in cut-off region",
+                 [str(ctr), "-e", "256", "-m", "64", str(disk)],
+                 "highest allocated cluster")
+
+        shutil.copyfile(fresh, disk)
+        with open(disk, "r+b") as f:
+            f.seek(fat_off + 2 * 4)
+            f.write(struct.pack("<I", 0x0fffffff) * (new_clusters - 101))
+        negative("free_new low",
+                 [str(ctr), "-e", "256", "-m", "64", str(disk)],
+                 "would be free")
+
+        # A FAT table too small to address the restored volume: ctr-part -r
+        # must refuse to recreate, again without writing a single byte.
+        shutil.copyfile(fresh, disk)
+        with open(disk, "r+b") as f:
+            f.seek(P1 * SECTOR + 0x20)
+            f.write(struct.pack("<I", small_tot))
+            f.seek(P1 * SECTOR + 0x24)
+            f.write(struct.pack("<I", small_fatsz))
+        negative("FAT table too small (recreate)",
+                 [str(ctr), "-r", "-e", "192", "-m", "64", str(disk)],
+                 "FAT32 table is too small")
+
+        # partmgr delete restore range checks: all must refuse and leave the
+        # card byte-identical.
+        shutil.copyfile(layout, disk)
+        with open(disk, "r+b") as f:
+            f.seek(474)
+            f.write(struct.pack("<I", 0xffffffff))
+        negative("partmgr delete ext4 past end of card",
+                 [str(pm), "delete", "--yes", str(disk)],
+                 "card geometry is out of range")
+
+        shutil.copyfile(layout, disk)
+        with open(disk, "r+b") as f:
+            f.seek(P1 * SECTOR + 0x20)
+            f.write(struct.pack("<I", FULL_P1 + 65536))
+        negative("partmgr delete FAT past restored end",
+                 [str(pm), "delete", "--yes", str(disk)],
+                 "allocated data past the restored end")
+
+        shutil.copyfile(layout, disk)
+        with open(disk, "r+b") as f:
+            f.seek(498)
+            f.write(b"\x83")
+        negative("partmgr delete unexpected MBR layout",
+                 [str(pm), "delete", "--yes", str(disk)],
+                 "expected FAT32 + ext4 only")
+
+        shutil.copyfile(layout, disk)
+        with open(disk, "r+b") as f:
+            f.seek(P1 * SECTOR + 0x20)
+            f.write(struct.pack("<I", small_tot))
+            f.seek(P1 * SECTOR + 0x24)
+            f.write(struct.pack("<I", small_fatsz))
+        negative("partmgr delete FAT table too small",
+                 [str(pm), "delete", "--yes", str(disk)],
+                 "FAT32 table is too small")
+
+    # -----------------------------------------------------------------------
+    # Shell harness for init.sh's partition-manager helpers: exercises mount
+    # cleanup, repartition ordering, forced partprobe and MBR-vs-/sys checks
+    # without needing a block device or root.
+    # -----------------------------------------------------------------------
+    start = init.index("SUMS=/mnt/sd/installer/SHA256SUMS")
+    end = init.index("# The kernel starts this script as PID 1")
+    pm_block = init[start:end]
+    for old, new in (
+        ("/bin/partmgr", "$PM_BIN"),
+        ("/bin/ctr-part", "$CTR_BIN"),
+        ("/bin/install-menu", "$MENU_BIN"),
+        ("/bin/install-progress", "$PROG_BIN"),
+        ("/sys/class/block", "$SYS_BLOCK"),
+        ("/proc/mounts", "$PROCMOUNTS"),
+        ("/mnt/sd", "$SD"),
+        ("/mnt/", "$MNT/"),
+        ('[ ! -b "$PART2" ]', '! is_block "$PART2"'),
+        ('[ -b "$PART2" ]', 'is_block "$PART2"'),
+    ):
+        pm_block = pm_block.replace(old, new)
+
+    pmroot = td / "pm"
+    pmsd = pmroot / "sd"
+    pmmnt = pmroot / "mnt"
+    pmsys = pmroot / "sys"
+    for d in (pmsd / "installer", pmsd / "android", pmmnt / "system/bin",
+              pmsys / "vda2"):
+        d.mkdir(parents=True)
+    (pmmnt / "system/bin/app_process").write_bytes(b"x")
+    (pmmnt / "system/bin/app_process").chmod(0o755)
+    (pmsd / "android/system.img").write_bytes(b"system")
+    (pmsd / "installer/SHA256SUMS").write_text("")
+    for size in (192, 256, 320):
+        (pmsd / f"installer/ext4-{size}.img.gz").write_bytes(b"gz")
+    (pmsd / "installer/production-initramfs.cpio.gz").write_bytes(b"init")
+
+    def write_stub(name, body):
+        p = td / name
+        p.write_text("#!/bin/sh\n" + body)
+        p.chmod(0o755)
+        return p
+
+    prog_bin = write_stub("stub-progress",
+                          'case "$1" in\n'
+                          '  watch) sleep 60 ;;\n'
+                          '  *) echo 0 ;;\n'
+                          'esac\n')
+    pm_bin = write_stub("stub-partmgr",
+                        'case "$1" in\n'
+                        '  info)\n'
+                        '    echo "MBR 1: FAT32 LBA 2048, 511.0 MiB (type 0c)"\n'
+                        '    [ "${PM_NO_EXT4:-}" = 1 ] || {\n'
+                        '      echo "MBR 2: ext4 LBA ${MBR_START}, ${MBR_MIB}.0 MiB (type 83)"\n'
+                        '      echo "EXT4-GEOM LBA ${MBR_START} SECTORS ${MBR_SECTORS}"\n'
+                        '    }\n'
+                        '    ;;\n'
+                        '  delete) echo "PM-DELETE: $*" >> "$CALLLOG" ;;\n'
+                        'esac\n')
+    ctr_bin = write_stub("stub-ctr-part",
+                         'echo "CTR-PART: $*" >> "$CALLLOG"\n'
+                         'if grep -Eq " $PART2 " "$PROCMOUNTS"; then\n'
+                         '  echo "CTR_UNMOUNTED=no" >> "$CALLLOG"\n'
+                         'else\n'
+                         '  echo "CTR_UNMOUNTED=yes" >> "$CALLLOG"\n'
+                         'fi\n'
+                         'exit "${CTR_RC:-0}"\n')
+    menu_bin = write_stub("stub-menu",
+                          'case "$1" in\n'
+                          '  --default) echo "${MENU_SIZE:-256}" ;;\n'
+                          '  *) echo "${MENU_ANS:-cancel}" ;;\n'
+                          'esac\n')
+
+    def pm_harness(commands, name="pm.sh", extra_env=None, mounts=""):
+        path = td / name
+        path.write_text("#!/bin/sh\n"
+                        'die() { echo "DIE: $*" >&2; exit 99; }\n'
+                        'say() { echo "say: $*"; }\n'
+                        'step() { say "step: $*"; }\n'
+                        'is_block() { return "${IS_BLOCK_RC:-0}"; }\n'
+                        'mknod() { :; }\n'
+                        'sync() { :; }\n'
+                        'unmount_sd() { sync; umount "$SD"; LOG=""; }\n'
+                        'mount() {\n'
+                        '  echo "MOUNT: $*" >> "$CALLLOG"\n'
+                        '  [ "${MOUNT_RC:-0}" = 0 ] || return "${MOUNT_RC}"\n'
+                        '  _mnt=""\n'
+                        '  for _a in "$@"; do _prev=$_mnt; _mnt=$_a; done\n'
+                        '  echo "$_prev $_mnt rw 0 0" >> "$PROCMOUNTS"\n'
+                        '  return 0\n'
+                        '}\n'
+                        'umount() {\n'
+                        '  echo "UMOUNT: $*" >> "$CALLLOG"\n'
+                        '  [ "${UMOUNT_RC:-0}" = 0 ] || return "${UMOUNT_RC}"\n'
+                        '  grep -v " $1 " "$PROCMOUNTS" > "$PROCMOUNTS.tmp" || :\n'
+                        '  mv "$PROCMOUNTS.tmp" "$PROCMOUNTS"\n'
+                        '  return 0\n'
+                        '}\n'
+                        'partprobe() { echo "PARTPROBE: $*" >> "$CALLLOG"; return 0; }\n'
+                        'blockdev() { echo "${BLOCKDEV_SIZE:-}"; }\n'
+                        + pm_block + "\n" + commands)
+        env = dict(os.environ)
+        env.update(
+            SD=str(pmsd), MNT=str(pmmnt), SYS_BLOCK=str(pmsys),
+            PROCMOUNTS=str(pmroot / "mounts"), CALLLOG=str(pmroot / "calls.log"),
+            PM_BIN=str(pm_bin), CTR_BIN=str(ctr_bin),
+            MENU_BIN=str(menu_bin), PROG_BIN=str(prog_bin),
+            SDDEV="/dev/vda1", WHOLE="/dev/vda", PART2="/dev/vda2",
+            MBR_START="524288", MBR_SECTORS="524288", MBR_MIB="256",
+            EXT4_SIZES="192 256 320", EXT4_DEFAULT="256",
+        )
+        if extra_env:
+            env.update(extra_env)
+        (pmroot / "mounts").write_text(mounts or "/dev/vda1 " + str(pmsd) + " rw 0 0\n")
+        (pmroot / "calls.log").write_text("")
+        return run(shell + [str(path)], env=env)
+
+    # refresh_system unmounts /mnt/ext4, /mnt/system and /mnt/data on success
+    # and on both early and late error paths.
+    r = pm_harness(
+        'refresh_system; echo RC=$?\n'
+        'echo "MOUNTS=$(cat "$PROCMOUNTS")"\n',
+        "refresh-ok.sh",
+        {"SYS_START": "524288", "SYS_SIZE": "524288"},
+    )
+    check(r.returncode == 0 and "RC=0" in r.stdout,
+          "PM harness refresh_system failed: " + r.stdout + r.stderr)
+    calllog = (pmroot / "calls.log").read_text()
+    check(("UMOUNT: " + str(pmmnt / "ext4")) in calllog and
+          ("UMOUNT: " + str(pmmnt / "system")) in calllog and
+          ("UMOUNT: " + str(pmmnt / "data")) in calllog and
+          (str(pmmnt / "ext4") not in (pmroot / "mounts").read_text()),
+          "refresh_system left mounts behind: " + calllog)
+
+    (pmsd / "android/system.img").unlink()
+    r = pm_harness('refresh_system; echo RC=$?\n', "refresh-err.sh")
+    check(r.returncode == 99 and "system.img is missing" in r.stderr and
+          (str(pmmnt / "ext4") not in (pmroot / "mounts").read_text()),
+          "refresh_system error path left a mount behind: "
+          + r.stdout + r.stderr + (pmroot / "calls.log").read_text())
+    (pmsd / "android/system.img").write_bytes(b"system")
+
+    (pmmnt / "system/bin/app_process").unlink()
+    r = pm_harness('refresh_system; echo RC=$?\n', "refresh-late-err.sh")
+    check(r.returncode == 99 and "app_process is missing" in r.stderr and
+          (str(pmmnt / "ext4") not in (pmroot / "mounts").read_text()),
+          "refresh_system late error path left a mount behind: " + r.stderr)
+    (pmmnt / "system/bin/app_process").write_bytes(b"x")
+    (pmmnt / "system/bin/app_process").chmod(0o755)
+
+    # repartition actions must unmount /mnt/ext4 before calling ctr-part or
+    # partmgr delete, and refuse if a mount cannot be cleared.
+    ext4_mount = "/dev/vda2 " + str(pmmnt / "ext4") + " rw 0 0\n"
+    r = pm_harness('( pm_action_recreate ) || :\n',
+                   "recreate-order.sh",
+                   {"MENU_ANS": "recreate", "CTR_RC": "1",
+                    "SYS_START": "524288", "SYS_SIZE": "524288"},
+                   mounts="/dev/vda1 " + str(pmsd) + " rw 0 0\n" + ext4_mount)
+    calllog = (pmroot / "calls.log").read_text()
+    check("CTR_UNMOUNTED=yes" in calllog and
+          calllog.index("UMOUNT: " + str(pmmnt / "ext4")) <
+          calllog.index("CTR-PART:"),
+          "pm_action_recreate repartitioned with ext4 mounted: " + calllog)
+
+    r = pm_harness('( pm_action_delete ) || :\n',
+                   "delete-order.sh",
+                   {"MENU_ANS": "delete"},
+                   mounts="/dev/vda1 " + str(pmsd) + " rw 0 0\n" + ext4_mount)
+    calllog = (pmroot / "calls.log").read_text()
+    check("PM-DELETE:" in calllog and
+          calllog.index("UMOUNT: " + str(pmmnt / "ext4")) <
+          calllog.index("PM-DELETE:"),
+          "pm_action_delete deleted while ext4 was mounted: " + calllog)
+
+    r = pm_harness('assert_unmounted_for_repartition\n', "mounted-refuse.sh",
+                   {"UMOUNT_RC": "1"},
+                   mounts="/dev/vda1 " + str(pmsd) + " rw 0 0\n" + ext4_mount)
+    check(r.returncode == 99 and "still mounted" in r.stderr and
+          "CTR-PART:" not in (pmroot / "calls.log").read_text(),
+          "assert_unmounted_for_repartition ignored a busy mount: "
+          + f"rc={r.returncode} out={r.stdout!r} err={r.stderr!r} "
+          + f"mounts={(pmroot / 'mounts').read_text()!r} "
+          + f"calls={(pmroot / 'calls.log').read_text()!r}")
+
+    # wait_for_part2 forces partprobe and refuses stale /sys geometry.
+    (pmsys / "vda2/start").write_text("2048\n")
+    (pmsys / "vda2/size").write_text("1048576\n")
+    r = pm_harness('wait_for_part2; echo RC=$?\n', "stale-node.sh")
+    check(r.returncode == 0 and "RC=1" in r.stdout and
+          "PARTPROBE: /dev/vda" in (pmroot / "calls.log").read_text(),
+          "wait_for_part2 accepted a stale partition node: "
+          + r.stdout + r.stderr)
+    (pmsys / "vda2/start").write_text("524288\n")
+    (pmsys / "vda2/size").write_text("524288\n")
+    r = pm_harness('wait_for_part2; echo RC=$?\n', "fresh-node.sh")
+    check(r.returncode == 0 and "RC=0" in r.stdout,
+          "wait_for_part2 rejected MBR-matching geometry: "
+          + r.stdout + r.stderr)
+
+    # pm_prep_image takes MBR start/sectors, cross-checks /sys and refuses
+    # a stale partition size before selecting an image.
+    (pmsys / "vda2/size").write_text("393216\n")
+    r = pm_harness('pm_prep_image; echo RC=$?\n', "prep-stale.sh")
+    check(r.returncode == 99 and "does not match the MBR ext4 geometry" in r.stderr,
+          "pm_prep_image trusted a stale /sys size: " + r.stderr)
+    (pmsys / "vda2/size").write_text("524288\n")
+    r = pm_harness('pm_prep_image; echo "RC=$? MIB=$EXT4_MIB START=$EXT4_START SECTORS=$EXT4_SECTORS IMG=$IMG"\n',
+                   "prep-ok.sh")
+    check(r.returncode == 0 and
+          "RC=0 MIB=256 START=524288 SECTORS=524288" in r.stdout and
+          "ext4-256.img.gz" in r.stdout,
+          "pm_prep_image did not use MBR geometry: " + r.stdout + r.stderr)
+    r = pm_harness('pm_prep_image; echo RC=$?\n', "prep-none.sh",
+                   {"PM_NO_EXT4": "1"})
+    check(r.returncode == 99 and "no ext4 partition" in r.stderr,
+          "pm_prep_image accepted a card with no ext4 in the MBR: " + r.stderr)
 
 done()

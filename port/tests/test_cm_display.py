@@ -115,6 +115,49 @@ for flavor, rev in (("cm7", "ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT"),
         if flavor == "cm6":
             check(read(pwm) == p, "fix-cm-display.py cm6 PWM is not idempotent")
 
+# A CM6 tree patched by the pre-reverse-landscape revision has only
+# mUpsideDownRotation / case 9.  The current patcher must add the missing
+# mSeascapeRotation / case 8 fragments instead of skipping the file.
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    write(root, WMS_REL, WMS_FIXTURE)
+    pwm = write(root, PWM_CM6_REL, PWM_CM6_FIXTURE)
+    old = pwm.read_text()
+    old = old.replace("    int mPortraitRotation = -1;\n",
+                      "    int mPortraitRotation = -1;\n"
+                      "    int mUpsideDownRotation = -1; // [3ds] 180 deg from portrait\n")
+    old = old.replace("                mLandscapeRotation = Surface.ROTATION_0;\n",
+                      "                mLandscapeRotation = Surface.ROTATION_0;\n"
+                      "                mUpsideDownRotation = Surface.ROTATION_270;\n")
+    old = old.replace("                mLandscapeRotation = Surface.ROTATION_90;\n",
+                      "                mLandscapeRotation = Surface.ROTATION_90;\n"
+                      "                mUpsideDownRotation = Surface.ROTATION_180;\n")
+    old = old.replace("                    return mPortraitRotation;\n",
+                      "                    return mPortraitRotation;\n"
+                      "                case 9: // [3ds] SCREEN_ORIENTATION_REVERSE_PORTRAIT\n"
+                      "                    return mUpsideDownRotation;\n")
+    pwm.write_text(old)
+    scan_cmd = ["python3", str(SCRIPTS / "scan-cm-source.py"), str(root), "cm6"]
+    r = subprocess.run(scan_cmd, capture_output=True, text=True)
+    check(r.returncode != 0 and "mSeascapeRotation" in r.stdout,
+          "scan-cm-source.py cm6 did not flag an incomplete display patch")
+    r = run_patcher(root, "cm6")
+    check(r.returncode == 0, f"fix-cm-display.py cm6 upgrade failed: {r.stderr}")
+    p = read(pwm)
+    check("int mSeascapeRotation = -1;" in p
+          and "mSeascapeRotation = Surface.ROTATION_180;" in p
+          and "mSeascapeRotation = Surface.ROTATION_270;" in p
+          and "case 8: // [3ds] SCREEN_ORIENTATION_REVERSE_LANDSCAPE" in p
+          and "return mSeascapeRotation;" in p
+          and p.count("mUpsideDownRotation") == old.count("mUpsideDownRotation"),
+          "fix-cm-display.py cm6 did not incrementally add reverse landscape")
+    r2 = run_patcher(root, "cm6")
+    check(r2.returncode == 0 and read(pwm) == p,
+          "fix-cm-display.py cm6 upgrade is not idempotent")
+    r = subprocess.run(scan_cmd, capture_output=True, text=True)
+    check("mSeascapeRotation" not in r.stdout,
+          "scan-cm-source.py cm6 still flags a completed display patch")
+
 # Default rotmap property: short enough for Android's 31-char name limit,
 # present in the shipped system.prop files for both CM flavors.
 SONIC = "com.gameloft.android.GAND.GloftSOUN.EN"

@@ -272,6 +272,14 @@ if smoke.is_file():
                    "boot-smoke.lua", "verify-smoke.py", "check_shot.py"):
         check(f"port/ci/{helper}" in text,
               f"boot-smoke.yml does not use port/ci/{helper}")
+    resolve_sec = text[text.index("  resolve:"):text.index("\n  boot:")]
+    pick_sec = resolve_sec[resolve_sec.index("        id: pick"):]
+    pick_env, pick_run = pick_sec.split("        run: |\n", 1)
+    check("${{ inputs." not in pick_run and "${{" not in pick_run
+          and all(k in pick_env for k in ("CANARY_RUN_ID: ${{ inputs.canary_run_id }}",
+                                          "FLAVOR: ${{ inputs.flavor }}",
+                                          "MAX_FRAMES: ${{ inputs.max_frames }}")),
+          "boot-smoke.yml resolve step must pass inputs via env:, not interpolate into run:")
     check("--sd \"$SD_IMG\"" in text and "--sd-commit" not in text,
           "boot-smoke.yml must boot a FAT32 --sd image (not --sd-folder/--sd-commit)")
     check("dosfstools" in text and "mtools" in text,

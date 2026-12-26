@@ -164,6 +164,32 @@ if check_shot.is_file() and verify_smoke.is_file():
         check((shots / 'top-console.txt').is_file(),
               "verify-smoke.py did not write top-console.txt")
 
+        # A missing emulator log (earlier step failed) must not crash the
+        # verifier; it must still write the summary and fail cleanly.
+        emulog.unlink()
+        summary.unlink()
+        r = run(cmd)
+        check(r.returncode == 1 and summary.is_file()
+              and 'FAIL emulator reported boot marker' in read(summary),
+              "verify-smoke.py crashed or skipped summary when emulog was missing")
+        emulog.write_text('[boot-smoke] done\nBOOT-SMOKE PASS\n')
+
+        # A truncated PNG must be reported cleanly (not struct.error), and
+        # failed OCR must never let the SD check pass without a decoded console.
+        truncated = root / 'truncated.png'
+        truncated.write_bytes(lit.read_bytes()[:24])
+        r = run([sys.executable, str(check_shot), str(truncated)])
+        check(r.returncode == 2 and 'struct.error' not in r.stderr
+              and 'truncated' in r.stderr,
+              f"check_shot.py mishandled a truncated PNG: {r.stderr.strip()}")
+        (shots / 'final.png').write_bytes(truncated.read_bytes())
+        r = run(cmd)
+        summary_text = read(summary) if summary.is_file() else ''
+        check(r.returncode == 1
+              and 'FAIL top-screen OCR succeeded' in summary_text
+              and 'FAIL guest SD card enumerated' in summary_text,
+              "verify-smoke.py passed SD check on an undecoded top screen")
+
         # FAT32 SD image helper (build + guest log extraction), when tools exist.
         if all(shutil.which(t) for t in ('mkfs.vfat', 'mcopy', 'mdir', 'truncate')):
             fixture = root / 'sd-card'

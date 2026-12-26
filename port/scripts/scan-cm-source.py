@@ -80,6 +80,11 @@ ORIENT = "[3ds] per-package orientation override"
 DISPLAY_WMS = _check("frameworks/base/services/java/com/android/server/"
                      "WindowManagerService.java",
                      all_of=(ORIENT, "persist.cyano3ds.rotmap"))
+# A CM6 PhoneWindowManager patched by the pre-reverse-landscape revision has
+# mUpsideDownRotation but no mSeascapeRotation / case 8 (rotmap stays -1).
+DISPLAY_PWM_CM6 = ("mSeascapeRotation",
+                   "case 8: // [3ds] SCREEN_ORIENTATION_REVERSE_LANDSCAPE",
+                   "return mSeascapeRotation;")
 BRIGHTNESS_PMS = _check("frameworks/base/services/java/com/android/server/"
                         "PowerManagerService.java",
                         all_of=("[3ds] user brightness change",
@@ -218,6 +223,16 @@ def main() -> int:
             missing.append("missing: %s: one of: %s"
                            % (rel, " | ".join(m.replace("\n", "\\n")
                                                for m in any_of)))
+    if args.flavor == "cm6":
+        pwm = cm_dir / PWM_CM6
+        if pwm.is_file():
+            text = pwm.read_text(errors="replace")
+            if "mUpsideDownRotation" in text:
+                for marker in DISPLAY_PWM_CM6:
+                    if marker not in text:
+                        missing.append(
+                            "missing: %s: %s (incomplete display patch; "
+                            "run fix-cm-display.py cm6)" % (PWM_CM6, marker))
     for rel, forbidden in FORBIDDEN[args.flavor]:
         path = cm_dir / rel
         if path.is_file() and forbidden in path.read_text(errors="replace"):

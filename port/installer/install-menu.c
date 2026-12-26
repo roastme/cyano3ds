@@ -60,6 +60,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -498,6 +499,36 @@ static int ask_confirm(int kind, int mib, int timeout)
 	}
 }
 
+/* Strict positive integer for option values: atoi("--timeout") or atoi("0")
+ * would silently consume the wrong argv and hide a typo in a prompt command. */
+static int parse_pos_int(const char *s)
+{
+	char *end;
+	long v;
+
+	if (!s || *s < '0' || *s > '9')
+		return -1;
+	errno = 0;
+	v = strtol(s, &end, 10);
+	if (errno || *end || v < 1 || v > INT_MAX)
+		return -1;
+	return (int)v;
+}
+
+static int usage(void)
+{
+	fprintf(stderr, "usage: install-menu [--default MIB] "
+		"[--timeout SEC] MIB...\n"
+		"       install-menu --ask-verify [--timeout SEC]\n"
+		"       install-menu --ask-install MIB [--update] "
+		"[--timeout SEC]\n"
+		"       install-menu --ask-mode|--partmgr|--ask-refresh|"
+		"--ask-delete [--timeout SEC]\n"
+		"       install-menu --ask-wipe|--ask-recreate MIB "
+		"[--timeout SEC]\n");
+	return 2;
+}
+
 int main(int argc, char **argv)
 {
 	int size[MAXSIZES], n = 0, sel = 0, def = 0, def_ok = 0;
@@ -510,9 +541,12 @@ int main(int argc, char **argv)
 	for (a = 1; a < argc; a++) {
 		if (!strcmp(argv[a], "--ask-verify")) {
 			mode = 1;
-		} else if (!strcmp(argv[a], "--ask-install") && a + 1 < argc) {
+		} else if (!strcmp(argv[a], "--ask-install")) {
+			if (a + 1 >= argc ||
+			    (ask_install_mib = parse_pos_int(argv[a + 1])) < 0)
+				return usage();
 			mode = 2;
-			ask_install_mib = atoi(argv[++a]);
+			a++;
 		} else if (!strcmp(argv[a], "--ask-mode")) {
 			mode = 3;
 		} else if (!strcmp(argv[a], "--partmgr")) {
@@ -521,45 +555,44 @@ int main(int argc, char **argv)
 			mode = 5;
 			confirm_kind = C_REFRESH;
 		} else if (!strcmp(argv[a], "--ask-wipe")) {
+			if (a + 1 >= argc ||
+			    (confirm_mib = parse_pos_int(argv[a + 1])) < 0)
+				return usage();
 			mode = 5;
 			confirm_kind = C_WIPE;
-			if (a + 1 < argc)
-				confirm_mib = atoi(argv[++a]);
+			a++;
 		} else if (!strcmp(argv[a], "--ask-recreate")) {
+			if (a + 1 >= argc ||
+			    (confirm_mib = parse_pos_int(argv[a + 1])) < 0)
+				return usage();
 			mode = 5;
 			confirm_kind = C_RECREATE;
-			if (a + 1 < argc)
-				confirm_mib = atoi(argv[++a]);
+			a++;
 		} else if (!strcmp(argv[a], "--ask-delete")) {
 			mode = 5;
 			confirm_kind = C_DELETE;
 		} else if (!strcmp(argv[a], "--update")) {
 			update = 1;
-		} else if (!strcmp(argv[a], "--default") && a + 1 < argc) {
-			def = atoi(argv[++a]);
-		} else if (!strcmp(argv[a], "--timeout") && a + 1 < argc) {
-			timeout = atoi(argv[++a]);
+		} else if (!strcmp(argv[a], "--default")) {
+			if (a + 1 >= argc ||
+			    (def = parse_pos_int(argv[a + 1])) < 0)
+				return usage();
+			a++;
+		} else if (!strcmp(argv[a], "--timeout")) {
+			if (a + 1 >= argc ||
+			    (timeout = parse_pos_int(argv[a + 1])) < 0)
+				return usage();
+			a++;
 		} else {
-			int v = atoi(argv[a]);
+			int v = parse_pos_int(argv[a]);
 
-			if (v > 0 && n < MAXSIZES)
-				size[n++] = v;
+			if (v < 0 || n >= MAXSIZES)
+				return usage();
+			size[n++] = v;
 		}
 	}
-	if (!n && !mode) {
-		fprintf(stderr, "usage: install-menu [--default MIB] "
-			"[--timeout SEC] MIB...\n"
-			"       install-menu --ask-verify [--timeout SEC]\n"
-			"       install-menu --ask-install MIB [--update] "
-			"[--timeout SEC]\n"
-			"       install-menu --ask-mode|--partmgr|--ask-refresh|"
-			"--ask-delete [--timeout SEC]\n"
-			"       install-menu --ask-wipe|--ask-recreate MIB "
-			"[--timeout SEC]\n");
-		return 2;
-	}
-	if (timeout < 1)
-		timeout = 1;
+	if (!n && !mode)
+		return usage();
 
 	tty = open("/dev/tty0", O_WRONLY | O_NOCTTY | O_NONBLOCK);
 	if (tty < 0)

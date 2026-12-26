@@ -66,6 +66,13 @@
  * FAKEVOLD_ASEC_DIR, FAKEVOLD_SDCARD_DIR and FAKEVOLD_NEWFS; with any of
  * them set the bind/obscure dance is skipped (a plain directory is used).
  */
+
+/* ASEC images can be up to 32 GiB, so off_t must be 64-bit even on
+ * toolchains that do not predefine this feature-test macro. */
+#ifndef _FILE_OFFSET_BITS
+#define _FILE_OFFSET_BITS 64
+#endif
+
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>

@@ -159,7 +159,7 @@ synced tree) rather than editing an image.
 
 Because `ctr.mk` inherits `core.mk` rather than `generic.mk` (and adds only a
 short product list on top of CM's `common.mk`), several apps compiled from the
-manifest were never installed into `/system/app`.  ADWLauncher's
+manifest were never installed into `/system/app`.  Launcher2's
 `res/xml/default_workspace.xml` binds `com.android.protips/.ProtipWidget`
 as the home-screen appwidget and includes a `<search>` bar, so their absence
 showed a "Problem loading widget" toast on first boot.  `ctr.mk` now installs

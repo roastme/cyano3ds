@@ -5,9 +5,10 @@
 # Camera, Calendar and Email apps and a few small ones,
 # not generic.mk's full application set.
 #
-# ADWLauncher's res/xml/default_workspace.xml binds
-# com.android.protips/.ProtipWidget as its home-screen appwidget and a
-# <search> bar, so Protips and QuickSearchBox must be in PRODUCT_PACKAGES:
+# Launcher2's res/xml/default_workspace.xml (the launcher installed by this
+# product) binds com.android.protips/.ProtipWidget as its home-screen
+# appwidget and a <search> bar, so Protips and QuickSearchBox must be in
+# PRODUCT_PACKAGES:
 # core.mk never installs them even though the manifest compiles both.  The
 # other restored stock apps (SoundRecorder, CertInstaller) are small and only
 # omitted because this product is trimmed.

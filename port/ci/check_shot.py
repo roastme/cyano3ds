@@ -29,11 +29,17 @@ def decode_png(path):
     offset, idat = 8, bytearray()
     width = height = depth = color_type = None
     while offset < len(data):
+        if offset + 12 > len(data):
+            raise ValueError(f'truncated PNG chunk header at offset {offset}: {path}')
         size = struct.unpack('>I', data[offset:offset + 4])[0]
         kind = data[offset + 4:offset + 8]
+        if offset + 8 + size + 4 > len(data):
+            raise ValueError(f'truncated PNG chunk {kind!r} at offset {offset}: {path}')
         payload = data[offset + 8:offset + 8 + size]
         offset += size + 12
         if kind == b'IHDR':
+            if len(payload) < 10:
+                raise ValueError(f'truncated PNG IHDR: {path}')
             width, height, depth, color_type = struct.unpack('>IIBB', payload[:10])
         elif kind == b'IDAT':
             idat += payload
@@ -118,7 +124,7 @@ def main(argv):
         return 2
     try:
         stats = bottom_stats(args[0])
-    except (OSError, ValueError, zlib.error) as e:
+    except (OSError, ValueError, struct.error, zlib.error) as e:
         print(f'check-shot: {e}', file=sys.stderr)
         return 2
     print(json.dumps(stats, sort_keys=True))

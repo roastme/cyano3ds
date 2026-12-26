@@ -51,6 +51,7 @@ SDDEV=""
 PART2=""
 WHOLE=""
 PM_MODE=0
+SYS_BLOCK=${SYS_BLOCK:-/sys/class/block}
 
 # Default ext4 size and the sizes this installer directory ships an image for.
 # Both are substituted by build-installer.sh from EXT4_MIB / EXT4_SIZES, the
@@ -171,31 +172,95 @@ mnt_sd_mounted()
 	grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null
 }
 
-# Wait for the kernel to publish $PART2 after an MBR rewrite.
+# Unmount every filesystem the installer may have mounted on $PART2 or on the
+# loop images.  Leaving /mnt/ext4 mounted makes a later BLKRRPART fail with
+# EBUSY (or, worse, lets an image write hit a live ext4 filesystem).
+unmount_ext4()
+{
+	sync
+	umount /mnt/ext4 2>/dev/null
+	umount /mnt/system 2>/dev/null
+	umount /mnt/data 2>/dev/null
+	if grep -Eq " /mnt/(ext4|system|data) |(^| )$PART2 " /proc/mounts 2>/dev/null; then
+		return 1
+	fi
+	return 0
+}
+
+# die() from any point inside refresh_system must leave no mount behind.
+refresh_die()
+{
+	unmount_ext4
+	die "$*"
+}
+
+# Refuse to repartition while any card partition or installer mount is active.
+assert_unmounted_for_repartition()
+{
+	unmount_ext4
+	unmount_sd
+	if grep -Eq " /mnt/(sd|ext4|system|data) |(^| )$PART2 |(^| )$SDDEV " /proc/mounts 2>/dev/null; then
+		die "a card partition is still mounted; refusing to repartition"
+	fi
+	return 0
+}
+
+# Machine-readable ext4 start/sector count straight from the MBR, not /sys:
+# /sys may still describe a deleted or resized partition.
+mbr_ext4_geom()
+{
+	INFO=$(/bin/partmgr info "$WHOLE" 2>/dev/null) || return 1
+	echo "$INFO" | grep -q '^MBR .* ext4 ' || return 1
+	LINE=$(echo "$INFO" | sed -n 's/^EXT4-GEOM LBA \([0-9][0-9]*\) SECTORS \([0-9][0-9]*\)$/\1 \2/p')
+	[ -n "$LINE" ] || return 1
+	set -- $LINE
+	[ "$#" -eq 2 ] || return 1
+	MBR_START=$1
+	MBR_SECTORS=$2
+	[ "$MBR_SECTORS" -gt 0 ] 2>/dev/null || return 1
+	return 0
+}
+
+# Cross-check the kernel's partition geometry against the MBR before writing.
+sys_geom_matches()
+{
+	[ -b "$PART2" ] || return 1
+	if [ -r "$SYS_BLOCK/${PART2##*/}/start" ] && \
+	   [ -r "$SYS_BLOCK/${PART2##*/}/size" ]; then
+		[ "$(cat "$SYS_BLOCK/${PART2##*/}/start" 2>/dev/null)" = "$1" ] || return 1
+		[ "$(cat "$SYS_BLOCK/${PART2##*/}/size" 2>/dev/null)" = "$2" ] || return 1
+	else
+		[ "$(blockdev --getsz "$PART2" 2>/dev/null)" = "$2" ] || return 1
+	fi
+	return 0
+}
+
+check_part2_geom()
+{
+	mbr_ext4_geom || return 1
+	sys_geom_matches "$MBR_START" "$MBR_SECTORS"
+}
+
+# Wait for the kernel to publish $PART2 with geometry matching the MBR after
+# an MBR rewrite.  A stale $PART2 node from an earlier layout is not enough.
 wait_for_part2()
 {
 	i=0
-	while [ ! -b "$PART2" ] && [ "$i" -lt 10 ]; do
+	while [ "$i" -lt 10 ]; do
+		partprobe "$WHOLE" 2>/dev/null
+		if [ ! -b "$PART2" ]; then
+			# The kernel may know the partition but devtmpfs has no node yet.
+			DEV=$(cat "$SYS_BLOCK/${PART2##*/}/dev" 2>/dev/null)
+			if [ -n "$DEV" ]; then
+				set -- $DEV
+				mknod "$PART2" b "$1" "$2" 2>/dev/null
+			fi
+		fi
+		check_part2_geom && return 0
 		sleep 1
 		i=$((i + 1))
 	done
-	if [ ! -b "$PART2" ]; then
-		partprobe "$WHOLE" 2>/dev/null
-		i=0
-		while [ ! -b "$PART2" ] && [ "$i" -lt 10 ]; do
-			sleep 1
-			i=$((i + 1))
-		done
-	fi
-	if [ ! -b "$PART2" ]; then
-		# The kernel may know the partition but devtmpfs has no node yet.
-		DEV=$(cat "/sys/class/block/${PART2##*/}/dev" 2>/dev/null)
-		if [ -n "$DEV" ]; then
-			set -- $DEV
-			mknod "$PART2" b "$1" "$2" 2>/dev/null
-		fi
-	fi
-	[ -b "$PART2" ]
+	return 1
 }
 
 # Size and shipped image for the current ext4 partition (refresh / wipe).
@@ -203,13 +268,18 @@ pm_prep_image()
 {
 	# After `delete`, the kernel may still have a stale $PART2 node: trust
 	# the MBR, not /sys, when deciding whether an ext4 partition exists.
-	/bin/partmgr info "$WHOLE" | grep -q '^MBR .* ext4 ' || \
+	mbr_ext4_geom || \
 		die "no ext4 partition on $WHOLE; run the installer or recreate ext4 first"
-	SECTORS=$(cat "/sys/class/block/${PART2##*/}/size" 2>/dev/null)
-	[ -n "$SECTORS" ] || SECTORS=$(blockdev --getsz "$PART2" 2>/dev/null)
-	[ -n "$SECTORS" ] || die "cannot read the size of $PART2"
-	EXT4_MIB=$((SECTORS / 2048))
-	EXT4_SECTORS=$((EXT4_MIB * 2048))
+	EXT4_START=$MBR_START
+	EXT4_SECTORS=$MBR_SECTORS
+	case "$EXT4_SECTORS" in ''|*[!0-9]*|0)
+		die "invalid ext4 sector count in the MBR of $WHOLE" ;;
+	esac
+	[ $((EXT4_SECTORS % 2048)) -eq 0 ] || \
+		die "ext4 start/size in the MBR is not MiB-aligned; refusing"
+	EXT4_MIB=$((EXT4_SECTORS / 2048))
+	sys_geom_matches "$EXT4_START" "$EXT4_SECTORS" || \
+		die "$PART2 does not match the MBR ext4 geometry (LBA $EXT4_START, $EXT4_SECTORS sectors); reboot before writing"
 	IMG_BYTES=$((EXT4_MIB * 1048576))
 	if [ -f "/mnt/sd/installer/ext4-$EXT4_MIB.img.gz" ]; then
 		IMG="/mnt/sd/installer/ext4-$EXT4_MIB.img.gz"
@@ -259,6 +329,7 @@ write_ext4_image()
 {
 	[ -n "$IMG" ] || \
 		die "installer/ has no ext4-${EXT4_MIB}.img.gz for the existing ${EXT4_MIB} MiB partition; use the installer directory that created it"
+	unmount_ext4 || die "$PART2 is still mounted; refusing to write the ext4 image"
 	FULL=""
 	[ -e /mnt/sd/CYANO3DS/install-full-write ] && FULL="-f"
 	if [ -n "$FULL" ]; then
@@ -343,13 +414,14 @@ write_ext4_image()
 # /data.  This is the shared "refresh /system keeping /data" update path.
 refresh_system()
 {
+	unmount_ext4
 	if ! mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
-		die "cannot mount the ext4 filesystem on $PART2 (corrupt image or write error); run the installer again"
+		refresh_die "cannot mount the ext4 filesystem on $PART2 (corrupt image or write error); run the installer again"
 	fi
 	say "ext4 mounted on /mnt/ext4"
-	[ -f /mnt/sd/android/system.img ] || die "/mnt/sd/android/system.img is missing"
+	[ -f /mnt/sd/android/system.img ] || refresh_die "/mnt/sd/android/system.img is missing"
 	mount -o loop,ro -t ext4 /mnt/sd/android/system.img /mnt/system \
-		|| die "cannot mount android/system.img"
+		|| refresh_die "cannot mount android/system.img"
 	SYS_TOTAL=$(/bin/install-progress size /mnt/system 2>/dev/null)
 	step "copying /system into the ext4 partition ($(( ${SYS_TOTAL:-0} / 1048576 )) MiB)"
 	rm -rf /mnt/ext4/system
@@ -360,11 +432,11 @@ refresh_system()
 	cp -a /mnt/system/. /mnt/ext4/system/ 2>/tmp/cp.log
 	RC=$?
 	kill "$WPID" 2>/dev/null
-	[ "$RC" -eq 0 ] || { cat /tmp/cp.log; die "copying /system failed (rc=$RC)"; }
+	[ "$RC" -eq 0 ] || { cat /tmp/cp.log; refresh_die "copying /system failed (rc=$RC)"; }
 	umount /mnt/system 2>/dev/null
 	sync
 	[ -x /mnt/ext4/system/bin/app_process ] \
-		|| die "/system/bin/app_process is missing after the copy"
+		|| refresh_die "/system/bin/app_process is missing after the copy"
 
 	step "/data"
 	if [ ! -d /mnt/ext4/data ]; then
@@ -375,12 +447,10 @@ refresh_system()
 		if [ -f /mnt/sd/android/data.img ]; then
 			mount -o loop,ro -t ext4 /mnt/sd/android/data.img /mnt/data \
 				2>/dev/null \
-				|| die "cannot mount android/data.img to seed /data; run the installer again"
+				|| refresh_die "cannot mount android/data.img to seed /data; run the installer again"
 			say "seeding /data from android/data.img"
 			cp -a /mnt/data/. /mnt/ext4/data/ 2>/tmp/cp-data.log \
-				|| { cat /tmp/cp-data.log; \
-				     umount /mnt/data 2>/dev/null; \
-				     die "seeding /data from android/data.img failed; run the installer again"; }
+				|| { cat /tmp/cp-data.log; refresh_die "seeding /data from android/data.img failed; run the installer again"; }
 			umount /mnt/data 2>/dev/null
 		else
 			say "no android/data.img; starting with an empty /data"
@@ -390,6 +460,8 @@ refresh_system()
 	else
 		say "existing /data kept"
 	fi
+	# Always leave $PART2 unmounted so the next repartition cannot hit EBUSY.
+	unmount_ext4 || die "cannot unmount the ext4 filesystem from /mnt/ext4"
 }
 
 install_prod_initramfs()
@@ -430,6 +502,7 @@ pm_action_wipe()
 	ANS=$(/bin/install-menu --ask-wipe "$EXT4_MIB" --timeout 30)
 	[ "$ANS" = wipe ] || { say "cancelled; the card was not changed"; return 0; }
 	verify_write_inputs
+	unmount_ext4 || die "$PART2 is still mounted; refusing to wipe ext4"
 	write_ext4_image
 	refresh_system
 	install_prod_initramfs
@@ -454,7 +527,7 @@ pm_action_recreate()
 	IMG_BYTES=$((SIZE * 1048576))
 	verify_write_inputs
 
-	unmount_sd
+	assert_unmounted_for_repartition
 	/bin/ctr-part -r -e "$SIZE" -m 512 "$WHOLE"
 	RC=$?
 	mount_sd
@@ -473,7 +546,7 @@ pm_action_delete()
 {
 	ANS=$(/bin/install-menu --ask-delete --timeout 30)
 	[ "$ANS" = delete ] || { say "cancelled; the card was not changed"; return 0; }
-	unmount_sd
+	assert_unmounted_for_repartition
 	/bin/partmgr delete --yes "$WHOLE"
 	RC=$?
 	mount_sd
@@ -496,6 +569,7 @@ run_partmgr()
 	say "partition manager mode; FAT: $SDDEV, ext4: $PART2"
 
 	while :; do
+		unmount_ext4
 		mnt_sd_mounted || mount_sd || die "cannot mount $SDDEV"
 		LOG=/mnt/sd/CYANO3DS/partmgr.log
 		say "--- card status ---"
@@ -518,6 +592,7 @@ run_partmgr()
 		*)
 			say "powering off"
 			sync
+			unmount_ext4
 			unmount_sd
 			sync
 			poweroff -f 2>/dev/null
@@ -659,10 +734,12 @@ if [ ! -b "$PART2" ]; then
 	fi
 	EXT4_MIB=$SIZE
 else
-	SECTORS=$(cat "/sys/class/block/${PART2##*/}/size" 2>/dev/null)
-	[ -n "$SECTORS" ] || SECTORS=$(blockdev --getsz "$PART2" 2>/dev/null)
-	[ -n "$SECTORS" ] || die "cannot read the size of $PART2"
-	EXT4_MIB=$((SECTORS / 2048))
+	mbr_ext4_geom || die "no ext4 partition in the MBR of $WHOLE"
+	EXT4_START=$MBR_START
+	EXT4_SECTORS=$MBR_SECTORS
+	sys_geom_matches "$EXT4_START" "$EXT4_SECTORS" || \
+		die "$PART2 does not match the MBR ext4 geometry (LBA $EXT4_START, $EXT4_SECTORS sectors); reboot before running the installer"
+	EXT4_MIB=$((EXT4_SECTORS / 2048))
 	say "existing ext4 partition $PART2: ${EXT4_MIB} MiB; keeping its /data"
 	[ -f "/mnt/sd/installer/ext4-$EXT4_MIB.img.gz" ] && \
 		IMG="/mnt/sd/installer/ext4-$EXT4_MIB.img.gz"
@@ -753,7 +830,7 @@ if [ -b "$PART2" ]; then
 	step "ext4 partition $PART2 already exists; keeping it"
 else
 	step "partitioning $WHOLE: FAT32 first, then a ${EXT4_MIB} MiB ext4 partition"
-	unmount_sd
+	assert_unmounted_for_repartition
 	/bin/ctr-part -e "$EXT4_MIB" -m 512 "$WHOLE"
 	RC=$?
 	if [ "$RC" -ne 0 ]; then
@@ -762,21 +839,21 @@ else
 		die "ctr-part failed (rc=$RC); the card was not changed"
 	fi
 
-	# Let the kernel re-read the MBR.  ctr-part already tried BLKRRPART; with
-	# the FAT partition unmounted it normally succeeds.
-	wait_for_part2 || true
+	# Let the kernel re-read the MBR and verify the new partition's geometry
+	# against what ctr-part wrote before any ext4 image is written.
+	wait_for_part2 || \
+		die "partition table updated but $PART2 does not match the MBR; reboot and run the installer again"
 
 	mount_sd
 	LOG=/mnt/sd/CYANO3DS/install.log
 	[ -d /mnt/sd/installer ] || die "FAT partition vanished after partitioning"
-	[ -b "$PART2" ] || die "partition table written but $PART2 is not present; reboot and run the installer again"
 fi
 
 [ -b "$PART2" ] || die "$PART2 is not a block device"
 
 SECTORS=""
-if [ -r "/sys/class/block/${PART2##*/}/size" ]; then
-	SECTORS=$(cat "/sys/class/block/${PART2##*/}/size" 2>/dev/null)
+if [ -r "$SYS_BLOCK/${PART2##*/}/size" ]; then
+	SECTORS=$(cat "$SYS_BLOCK/${PART2##*/}/size" 2>/dev/null)
 fi
 if [ -z "$SECTORS" ]; then
 	SECTORS=$(blockdev --getsz "$PART2" 2>/dev/null)
@@ -830,7 +907,7 @@ for i in 3 2 1; do
 done
 say "powering off"
 sync
-umount /mnt/ext4 2>/dev/null
+unmount_ext4
 unmount_sd
 sync
 poweroff -f 2>/dev/null

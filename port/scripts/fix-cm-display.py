@@ -126,43 +126,43 @@ def patch_wms(cm_dir, cm6):
     print(f"    {WMS}: per-package orientation override applied")
 
 
+def _insert_once(s, anchor, addition, path, label):
+    """Insert ``addition`` after ``anchor`` unless already present."""
+    if addition in s:
+        return s, False
+    if s.count(anchor) != 1:
+        raise SystemExit(f"error: {path}: {label} not found")
+    return s.replace(anchor, anchor + addition, 1), True
+
+
 def patch_pwm_cm6(cm_dir):
-    """Froyo's policy has no 180-degree portrait rotation at all."""
+    """Froyo's policy has no 180-degree portrait/landscape rotation at all.
+
+    Apply the reverse-portrait and reverse-landscape fragments incrementally so
+    a tree patched by an older revision (mUpsideDownRotation only) gains the
+    missing mSeascapeRotation / case 8 instead of being skipped as "patched".
+    """
     p = cm_dir / PWM_CM6
     s = p.read_text()
-    if "mUpsideDownRotation" in s or "mSeascapeRotation" in s:
-        print(f"    {PWM_CM6}: reverse portrait/landscape rotation already present")
-        return
+
+    up_field = "    int mUpsideDownRotation = -1; // [3ds] 180 deg from portrait\n"
+    sea_field = "    int mSeascapeRotation = -1; // [3ds] 180 deg from landscape\n"
+    up_270 = "                mUpsideDownRotation = Surface.ROTATION_270;\n"
+    sea_180 = "                mSeascapeRotation = Surface.ROTATION_180;\n"
+    up_180 = "                mUpsideDownRotation = Surface.ROTATION_180;\n"
+    sea_270 = "                mSeascapeRotation = Surface.ROTATION_270;\n"
+    up_case = ("                case 9: // [3ds] SCREEN_ORIENTATION_REVERSE_PORTRAIT\n"
+               "                    return mUpsideDownRotation;\n")
+    sea_case = ("                case 8: // [3ds] SCREEN_ORIENTATION_REVERSE_LANDSCAPE\n"
+                "                    return mSeascapeRotation;\n")
+
     old_field = "    int mPortraitRotation = -1;\n"
-    new_field = (old_field +
-                 "    int mUpsideDownRotation = -1; // [3ds] 180 deg from portrait\n"
-                 "    int mSeascapeRotation = -1; // [3ds] 180 deg from landscape\n")
-    if old_field not in s or s.count(old_field) != 1:
-        raise SystemExit(f"error: {p}: mPortraitRotation field not found")
-    s = s.replace(old_field, new_field, 1)
-
-    old_init = ("            if (d.getWidth() > d.getHeight()) {\n"
-                "                mPortraitRotation = Surface.ROTATION_90;\n"
-                "                mLandscapeRotation = Surface.ROTATION_0;\n"
-                "            } else {\n"
-                "                mPortraitRotation = Surface.ROTATION_0;\n"
-                "                mLandscapeRotation = Surface.ROTATION_90;\n"
-                "            }\n")
-    new_init = ("            if (d.getWidth() > d.getHeight()) {\n"
-                "                mPortraitRotation = Surface.ROTATION_90;\n"
-                "                mLandscapeRotation = Surface.ROTATION_0;\n"
-                "                mUpsideDownRotation = Surface.ROTATION_270;\n"
-                "                mSeascapeRotation = Surface.ROTATION_180;\n"
-                "            } else {\n"
-                "                mPortraitRotation = Surface.ROTATION_0;\n"
-                "                mLandscapeRotation = Surface.ROTATION_90;\n"
-                "                mUpsideDownRotation = Surface.ROTATION_180;\n"
-                "                mSeascapeRotation = Surface.ROTATION_270;\n"
-                "            }\n")
-    if old_init not in s or s.count(old_init) != 1:
-        raise SystemExit(f"error: {p}: rotation init not found")
-    s = s.replace(old_init, new_init, 1)
-
+    a0 = ("            if (d.getWidth() > d.getHeight()) {\n"
+          "                mPortraitRotation = Surface.ROTATION_90;\n"
+          "                mLandscapeRotation = Surface.ROTATION_0;\n")
+    a90 = ("            } else {\n"
+           "                mPortraitRotation = Surface.ROTATION_0;\n"
+           "                mLandscapeRotation = Surface.ROTATION_90;\n")
     old_case = ("                case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:\n"
                 "                    //always return portrait if orientation set to portrait\n"
                 "                    return mPortraitRotation;\n")
@@ -170,16 +170,34 @@ def patch_pwm_cm6(cm_dir):
         # Tolerate a variant without the upstream comment.
         old_case = ("                case ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:\n"
                     "                    return mPortraitRotation;\n")
-    new_case = (old_case +
-                "                case 9: // [3ds] SCREEN_ORIENTATION_REVERSE_PORTRAIT\n"
-                "                    return mUpsideDownRotation;\n"
-                "                case 8: // [3ds] SCREEN_ORIENTATION_REVERSE_LANDSCAPE\n"
-                "                    return mSeascapeRotation;\n")
-    if old_case not in s or s.count(old_case) != 1:
-        raise SystemExit(f"error: {p}: portrait rotation case not found")
-    s = s.replace(old_case, new_case, 1)
-    p.write_text(s)
-    print(f"    {PWM_CM6}: reverse portrait/landscape rotation applied")
+
+    edits = []
+    s, done = _insert_once(s, old_field, up_field, p, "mPortraitRotation field")
+    edits.append(done)
+    s, done = _insert_once(s, up_field if up_field in s else old_field,
+                           sea_field, p, "mUpsideDownRotation field")
+    edits.append(done)
+    s, done = _insert_once(s, a0, up_270, p, "rotation init (wide display)")
+    edits.append(done)
+    s, done = _insert_once(s, a90, up_180, p, "rotation init (tall display)")
+    edits.append(done)
+    s, done = _insert_once(s, a0 + up_270 if up_270 in s else a0,
+                           sea_180, p, "rotation init (wide display)")
+    edits.append(done)
+    s, done = _insert_once(s, a90 + up_180 if up_180 in s else a90,
+                           sea_270, p, "rotation init (tall display)")
+    edits.append(done)
+    s, done = _insert_once(s, old_case, up_case, p, "portrait rotation case")
+    edits.append(done)
+    s, done = _insert_once(s, old_case + up_case if up_case in s else old_case,
+                           sea_case, p, "reverse portrait rotation case")
+    edits.append(done)
+
+    if any(edits):
+        p.write_text(s)
+        print(f"    {PWM_CM6}: reverse portrait/landscape rotation applied")
+    else:
+        print(f"    {PWM_CM6}: reverse portrait/landscape rotation already present")
 
 
 def main():

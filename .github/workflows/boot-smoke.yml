@@ -72,12 +72,18 @@ jobs:
     steps:
       - name: Resolve the Canary zips run
         id: pick
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
+          CANARY_RUN_ID: ${{ inputs.canary_run_id }}
+          FLAVOR: ${{ inputs.flavor }}
+          MAX_FRAMES: ${{ inputs.max_frames }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = workflow_run ]; then
-            run_id="${{ github.event.workflow_run.id }}"
-          elif [ -n "${{ inputs.canary_run_id }}" ]; then
-            run_id="${{ inputs.canary_run_id }}"
+          if [ "$EVENT_NAME" = workflow_run ]; then
+            run_id="$WORKFLOW_RUN_ID"
+          elif [ -n "$CANARY_RUN_ID" ]; then
+            run_id="$CANARY_RUN_ID"
           else
             run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow 'Canary zips' \
               --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
@@ -94,16 +100,16 @@ jobs:
             || { echo "::error::run $run_id did not succeed" >&2; exit 1; }
           sha="$(printf '%s' "$info" | jq -r .head_sha)"
           flavors='["cm7","cm6"]'
-          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
-            case "${{ inputs.flavor }}" in
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            case "$FLAVOR" in
               cm7) flavors='["cm7"]' ;;
               cm6) flavors='["cm6"]' ;;
               both) flavors='["cm7","cm6"]' ;;
-              *) echo "::error::unknown flavor" >&2; exit 1 ;;
+              *) echo "::error::unknown flavor: '$FLAVOR'" >&2; exit 1 ;;
             esac
           fi
-          frames="${{ inputs.max_frames }}"
-          if [ "${{ github.event_name }}" != workflow_dispatch ] || [ -z "$frames" ]; then
+          frames="$MAX_FRAMES"
+          if [ "$EVENT_NAME" != workflow_dispatch ] || [ -z "$frames" ]; then
             frames=12000
           fi
           case "$frames" in

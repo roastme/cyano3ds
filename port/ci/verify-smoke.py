@@ -9,7 +9,9 @@ logs "system ready!") is recorded in the summary when available.
 """
 import argparse
 from pathlib import Path
+import struct
 import sys
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_shot import bottom_stats
@@ -34,7 +36,8 @@ def main():
     card = Path(args.card)
     logs = card / 'CYANO3DS'
     shots = Path(args.shots)
-    emulog = Path(args.emulog).read_text(errors='replace')
+    emulog_path = Path(args.emulog)
+    emulog = emulog_path.read_text(errors='replace') if emulog_path.is_file() else ''
     checks = []
 
     def check(label, ok, detail=''):
@@ -57,7 +60,8 @@ def main():
     # (issue #6) even though the SD card is mounted and writable.
     external_scan = 'MediaScannerService: start scanning volume external' in android_log
 
-    check('emulator reported boot marker', 'BOOT-SMOKE PASS' in emulog)
+    check('emulator reported boot marker', 'BOOT-SMOKE PASS' in emulog,
+          f'no emulator log at {emulog_path}' if not emulog_path.is_file() else '')
     check('guest init.log written', bool(init_log), f'{len(init_log)} bytes')
     check(f'guest is {android_version}', android_version in init_log,
           'matching Android version string in init.log')
@@ -81,30 +85,36 @@ def main():
     if final is None and pngs:
         final = pngs[-1]
     console = ''
+    ocr_ok = False
     if final is not None:
         try:
             stats = bottom_stats(final)
             check('bottom screen shows launcher', stats['launcher'],
                   f"{final.name}: {stats['bottom_nonblack_pct']}% non-black, "
                   f"{stats['bottom_colors']} colors")
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, struct.error, zlib.error) as e:
             check('bottom screen shows launcher', False, str(e))
         try:
             console = top_text(final)
             (shots / 'top-console.txt').write_text(console + ('\n' if console else ''))
-        except (OSError, ValueError) as e:
+            ocr_ok = True
+        except (OSError, ValueError, struct.error, zlib.error, KeyError) as e:
             console = f'top-screen OCR failed: {e}'
     else:
         check('bottom screen shows launcher', False, 'no screenshot')
 
+    check('top-screen OCR succeeded', ocr_ok,
+          '' if ocr_ok else console or 'no decoded top-screen console')
+
     # The top-screen console is the only log when the guest never mounted the
     # SD card; surface its refusal banner explicitly instead of only reporting
-    # empty init.log / kmsg.log.
+    # empty init.log / kmsg.log.  Never pass this check on an undecoded console.
     refused = ('SD device: none' in console or 'boot refused' in console or
                'powering off in 20 s' in console)
-    check('guest SD card enumerated', not refused,
+    check('guest SD card enumerated', ocr_ok and not refused,
           'top-screen console reports no SD device' if refused else
-          ('see top-console.txt' if console else 'top screen blank'))
+          ('top-screen OCR failed' if not ocr_ok else
+           ('see top-console.txt' if console else 'top screen blank')))
 
     ok = all(passed for _, passed, _ in checks)
     lines = [
@@ -119,7 +129,9 @@ def main():
     lines += [f'{"PASS" if passed else "FAIL"} {label}: {detail}' for label, passed, detail in checks]
     lines += ['', f'top-screen console (VGA8x8 OCR from {final.name if final else "none"}):']
     lines += [line for line in console.splitlines()[-30:] if line.strip()] or ['(blank)']
-    Path(args.summary).write_text('\n'.join(lines) + '\n')
+    summary = Path(args.summary)
+    summary.parent.mkdir(parents=True, exist_ok=True)
+    summary.write_text('\n'.join(lines) + '\n')
     return 0 if ok else 1
 
 

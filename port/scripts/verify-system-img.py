@@ -336,9 +336,9 @@ def main(argv):
                     "(theme_manager gid is not the numeric 1300)"
                 )
 
-        # --- CM6 stock apps required by ADW's default workspace -----------
+        # --- CM6 stock apps required by Launcher2's default workspace -----
         # core.mk does not install Protips, whose ProtipWidget is the
-        # <appwidget> in ADWLauncher's res/xml/default_workspace.xml; without
+        # <appwidget> in Launcher2's res/xml/default_workspace.xml; without
         # it the launcher shows "Problem loading widget".  QuickSearchBox
         # backs the <search> bar, and the other two are small stock apps
         # restored in ctr.mk's PRODUCT_PACKAGES.

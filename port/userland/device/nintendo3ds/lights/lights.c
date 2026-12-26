@@ -56,6 +56,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef PROP_VALUE_MAX
+/* bionic's <sys/system_properties.h> defines this as 92; host test stubs
+ * may omit it. */
+#define PROP_VALUE_MAX 92
+#endif
+
 #ifndef CTR_BACKLIGHT_DIR
 #define CTR_BACKLIGHT_DIR "/sys/class/backlight"
 #endif
@@ -150,10 +156,16 @@ static void read_boot_levels(void)
 
 static int user_brightness_change(void)
 {
-	char value[8] = "";
+	char value[PROP_VALUE_MAX];
+	int len;
 
-	return __system_property_get(CYANO3DS_BRIGHTNESS_USER_PROP, value) > 0 &&
-	       !strcmp(value, "1");
+	/* bionic's __system_property_get copies len+1 bytes, with property
+	 * values capped at PROP_VALUE_MAX-1 chars; value[] must be that large. */
+	memset(value, 0, sizeof(value));
+	len = __system_property_get(CYANO3DS_BRIGHTNESS_USER_PROP, value);
+	if (len < 0 || len >= (int)sizeof(value))
+		return 0;
+	return len == 1 && !strcmp(value, "1");
 }
 
 static int set_light_backlight(struct light_device_t *dev,

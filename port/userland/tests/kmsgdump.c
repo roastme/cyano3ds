@@ -124,9 +124,6 @@ static long long line_seqno(const char *s, size_t n)
 	comma = memchr(s, ',', n);
 	if (!comma)
 		return -1;
-	comma = memchr(comma + 1, ',', n - (size_t)(comma + 1 - s));
-	if (!comma)
-		return -1;
 	strtoll(comma + 1, &end, 10);
 	if (end == comma + 1 || *end != ',')
 		return -1;
@@ -238,10 +235,13 @@ int main(int argc, char **argv)
 				const char *line = (const char *)buf + off;
 				const char *nl = memchr(line, '\n', n - off);
 				size_t llen = nl ? (size_t)(nl - line + 1) : (size_t)(n - off);
-				long long seq = append && last_seq >= 0
-					? line_seqno(line, llen) : -1;
+				long long seq = line_seqno(line, llen);
 
-				if (seq >= 0 && seq <= last_seq) {
+				/* Always track the sequence number, so a fresh
+				 * boot persists it for a later supervisor restart;
+				 * only dedup when resuming an existing log. */
+				if (append && last_seq >= 0 && seq >= 0 &&
+				    seq <= last_seq) {
 					off += (ssize_t)llen;
 					continue;
 				}
