@@ -118,7 +118,9 @@ CHECKS_CM6 = [
            all_of=('open("/dev/oomadj"',)),
     _check("frameworks/base/services/java/com/android/server/am/"
            "ActivityManagerService.java",
-           all_of=("MAX_HIDDEN_APPS = 3; // [3ds]",)),
+           all_of=("MAX_HIDDEN_APPS = 3; // [3ds]",
+                   "[3ds] publish sys.boot_completed",
+                   'SystemProperties.set("sys.boot_completed", "1")')),
     SMP,
     INSTALLD,
     _check("frameworks/base/services/java/com/android/server/"

@@ -143,6 +143,9 @@ python3 "$REPO/port/scripts/fix-cm-init-dev-mount.py" "$CM6_DIR"
 # init.rc: 3DS deltas in the source rootdir/init.rc, so the built
 # ramdisk is already correct and packaging copies it unchanged.
 python3 "$REPO/port/scripts/fix-cm-init-rc.py" "$CM6_DIR" cm6
+# boot completion: Froyo's AMS does not set sys.boot_completed; the shared
+# init.rc media_mounted oneshot relies on it to trigger the external scan.
+python3 "$REPO/port/scripts/fix-cm6-boot-completed.py" "$CM6_DIR"
 # camera: build CameraHardwareN3ds into libcameraservice in-tree
 # (RGB565 preview patch on stock Froyo CameraService.cpp).
 python3 "$REPO/port/scripts/fix-cm6-camera.py" "$CM6_DIR"

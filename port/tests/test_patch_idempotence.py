@@ -196,6 +196,37 @@ with tempfile.TemporaryDirectory() as td:
     check(s.count("MAX_HIDDEN_APPS = 3;") == 1 and "MAX_HIDDEN_APPS = 15;" not in s,
           "fix-cm6-lowmem.py did not replace MAX_HIDDEN_APPS exactly once")
 
+# --- fix-cm6-boot-completed.py ----------------------------------------------
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    ams = write(root, "frameworks/base/services/java/com/android/server/am/ActivityManagerService.java",
+                "import android.os.SystemProperties;\n"
+                "class ActivityManagerService {\n"
+                "    void finishBooting() {\n"
+                "        synchronized (this) {\n"
+                "            if (mFactoryTest != SystemServer.FACTORY_TEST_LOW_LEVEL) {\n"
+                "                // Tell anyone interested that we are done booting!\n"
+                "                broadcastIntentLocked(null, null,\n"
+                "                        new Intent(Intent.ACTION_BOOT_COMPLETED, null),\n"
+                "                        null, null, 0, null, null,\n"
+                "                        android.Manifest.permission.RECEIVE_BOOT_COMPLETED,\n"
+                "                        false, false, MY_PID, Process.SYSTEM_UID);\n"
+                "            }\n"
+                "        }\n"
+                "    }\n"
+                "}\n")
+    run_twice("fix-cm6-boot-completed.py", root)
+    s = read(ams)
+    check(s.count('SystemProperties.set("sys.boot_completed", "1");') == 1,
+          "fix-cm6-boot-completed.py did not set sys.boot_completed exactly once")
+    check(s.index('SystemProperties.set("sys.boot_completed", "1");') <
+          s.index("new Intent(Intent.ACTION_BOOT_COMPLETED, null)"),
+          "sys.boot_completed must be set before ACTION_BOOT_COMPLETED")
+    check("[3ds] publish sys.boot_completed" in s and
+          "[3ds] publish sys.boot_completed" in read(SCRIPTS / "scan-cm-source.py") and
+          "fix-cm6-boot-completed.py" in read(SCRIPTS / "apply-cm6-device.sh"),
+          "fix-cm6-boot-completed.py is not wired into apply/scan markers")
+
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
     proc = write(root, "frameworks/base/core/jni/android_util_Process.cpp",
