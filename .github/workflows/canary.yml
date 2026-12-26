@@ -61,7 +61,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      SRC: ${{ runner.temp }}/p3ds-src
+      # Job-level env cannot use the runner context; keep it outside the
+      # checkout like kernel.yml does.
+      SRC: ${{ github.workspace }}/../p3ds-src
       NWM_FW_B64: ${{ secrets.NWM_FW_B64 }}
       NWM_FW_B64_1: ${{ secrets.NWM_FW_B64_1 }}
       NWM_FW_B64_2: ${{ secrets.NWM_FW_B64_2 }}
