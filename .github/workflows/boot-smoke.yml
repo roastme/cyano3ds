@@ -1,0 +1,209 @@
+# Headless Cyano3DS boot smoke test in 3Beans.
+#
+# Boots CI-built canary cards (CM7 and CM6) in a pinned 3Beans headless build,
+# with a synthetic boot-ROM/NAND rig (no Nintendo boot ROM blobs in CI), and
+# asserts real Android boot evidence: the card's CYANO3DS/BOOT-OK.txt marker,
+# sysmon "BOOT-OK" in init.log, "PowerManagerService: system ready!" in
+# android-log.txt, and a rendered bottom screen in the captured screenshot.
+#
+# Artifacts only (logs, screenshots, summary); no releases, no tags, no pushes.
+#
+# Triggers:
+#   - workflow_run on "Canary zips" completion (successful runs only): boots
+#     both CM7 and CM6 from that run's canary-zips-* artifact.
+#   - workflow_dispatch (usable on a pushed patch branch): optionally takes a
+#     specific Canary zips run ID, a flavor, and a frame cap.
+#
+# 3Beans is cloned at THREE_BEANS_COMMIT from port/pins.sh and built with
+# `make headless`, so this workflow never depends on local paths.
+
+name: Boot smoke (3Beans)
+
+on:
+  workflow_run:
+    workflows: ["Canary zips"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      canary_run_id:
+        description: 'Canary zips run ID to boot (blank = latest successful Canary zips run)'
+        required: false
+        type: string
+      flavor:
+        description: 'Flavor to boot'
+        required: true
+        default: both
+        type: choice
+        options:
+          - both
+          - cm7
+          - cm6
+      max_frames:
+        description: 'Emulated frame cap per flavor (bounded also by --timeout)'
+        required: false
+        default: '12000'
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: boot-smoke-${{ github.event.workflow_run.id || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  # Outside the checkout: 3Beans sources and staged cards are build by-products.
+  RIG_DIR: ${{ github.workspace }}/../boot-smoke-rig
+
+jobs:
+  resolve:
+    # A failed/cancelled canary has no usable zip artifact.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run_id: ${{ steps.pick.outputs.run_id }}
+      sha: ${{ steps.pick.outputs.sha }}
+      flavors: ${{ steps.pick.outputs.flavors }}
+      max_frames: ${{ steps.pick.outputs.max_frames }}
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Resolve the Canary zips run
+        id: pick
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = workflow_run ]; then
+            run_id="${{ github.event.workflow_run.id }}"
+          elif [ -n "${{ inputs.canary_run_id }}" ]; then
+            run_id="${{ inputs.canary_run_id }}"
+          else
+            run_id="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow 'Canary zips' \
+              --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          fi
+          case "$run_id" in
+            ''|*[!0-9]*) echo "::error::invalid Canary zips run id: '$run_id'" >&2; exit 1 ;;
+          esac
+          info="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" \
+            --jq '{name:.name, conclusion:.conclusion, head_sha:.head_sha}')"
+          echo "selected run $run_id: $info"
+          [ "$(printf '%s' "$info" | jq -r .name)" = "Canary zips" ] \
+            || { echo "::error::run $run_id is not a 'Canary zips' run" >&2; exit 1; }
+          [ "$(printf '%s' "$info" | jq -r .conclusion)" = "success" ] \
+            || { echo "::error::run $run_id did not succeed" >&2; exit 1; }
+          sha="$(printf '%s' "$info" | jq -r .head_sha)"
+          flavors='["cm7","cm6"]'
+          if [ "${{ github.event_name }}" = workflow_dispatch ]; then
+            case "${{ inputs.flavor }}" in
+              cm7) flavors='["cm7"]' ;;
+              cm6) flavors='["cm6"]' ;;
+              both) flavors='["cm7","cm6"]' ;;
+              *) echo "::error::unknown flavor" >&2; exit 1 ;;
+            esac
+          fi
+          frames="${{ inputs.max_frames }}"
+          if [ "${{ github.event_name }}" != workflow_dispatch ] || [ -z "$frames" ]; then
+            frames=12000
+          fi
+          case "$frames" in
+            ''|*[!0-9]*) echo "::error::max_frames must be digits" >&2; exit 1 ;;
+          esac
+          [ "$frames" -ge 100 ] && [ "$frames" -le 30000 ] \
+            || { echo "::error::max_frames must be 100..30000" >&2; exit 1; }
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "flavors=$flavors" >> "$GITHUB_OUTPUT"
+          echo "max_frames=$frames" >> "$GITHUB_OUTPUT"
+
+  boot:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        flavor: ${{ fromJSON(needs.resolve.outputs.flavors) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            build-essential pkg-config libepoxy-dev libgl-dev python3 unzip cpio
+
+      - name: Build pinned 3Beans headless + synthetic boot-ROM rig
+        run: bash port/ci/boot-smoke-rig.sh "$RIG_DIR"
+
+      - name: Download canary zips from run ${{ needs.resolve.outputs.run_id }}
+        uses: actions/download-artifact@v4
+        with:
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.resolve.outputs.run_id }}
+          pattern: canary-zips-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/canary
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Stage the ${{ matrix.flavor }} card from the canary zip
+        run: |
+          bash port/ci/make-smoke-card.sh \
+            --zip-dir "$RUNNER_TEMP/canary" \
+            --flavor "${{ matrix.flavor }}" \
+            --out "$RUNNER_TEMP/card-${{ matrix.flavor }}"
+
+      - name: Choose 3Beans system type
+        run: |
+          case "${{ matrix.flavor }}" in
+            cm7) echo "SYSTEM_TYPE=2" >> "$GITHUB_ENV" ;;  # New 3DS / KTR DTB
+            cm6) echo "SYSTEM_TYPE=1" >> "$GITHUB_ENV" ;;  # Old 3DS / CTR DTB
+          esac
+
+      - name: Boot ${{ matrix.flavor }} headless
+        env:
+          CARD_DIR: ${{ runner.temp }}/card-${{ matrix.flavor }}
+          SHOT_DIR: ${{ runner.temp }}/evidence/${{ matrix.flavor }}
+          CHECK_SHOT: ${{ github.workspace }}/port/ci/check_shot.py
+          MAX_FRAMES: ${{ needs.resolve.outputs.max_frames }}
+          SHOT_EVERY: '150'
+          POST_VISUAL_FRAMES: '2400'
+        run: |
+          set -eo pipefail
+          mkdir -p "$SHOT_DIR" "$RUNNER_TEMP/cfg-${{ matrix.flavor }}"
+          "$RIG_DIR/3Beans/3beans-headless" \
+            --config-dir "$RUNNER_TEMP/cfg-${{ matrix.flavor }}" \
+            --sd-folder "$CARD_DIR" \
+            --firm "$CARD_DIR/Cyano3DS.firm" \
+            --boot9 "$RIG_DIR/rig/boot9.bin" \
+            --boot11 "$RIG_DIR/rig/boot11.bin" \
+            --nand "$RIG_DIR/rig/nand.bin" \
+            --system-type "$SYSTEM_TYPE" \
+            --no-limit --sd-commit \
+            --script "$GITHUB_WORKSPACE/port/ci/boot-smoke.lua" \
+            --timeout 2400 2>&1 | tee "$SHOT_DIR/3beans-console.log"
+
+      - name: Assert boot marker and screenshot (${{ matrix.flavor }})
+        if: always()
+        env:
+          CARD_DIR: ${{ runner.temp }}/card-${{ matrix.flavor }}
+          SHOT_DIR: ${{ runner.temp }}/evidence/${{ matrix.flavor }}
+        run: |
+          python3 port/ci/verify-smoke.py \
+            --card "$CARD_DIR" \
+            --shots "$SHOT_DIR" \
+            --emulog "$SHOT_DIR/3beans-console.log" \
+            --flavor "${{ matrix.flavor }}" \
+            --summary "$SHOT_DIR/boot-smoke-summary.txt"
+
+      - name: Upload boot evidence (${{ matrix.flavor }})
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-smoke-${{ matrix.flavor }}-${{ needs.resolve.outputs.run_id }}-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/evidence/${{ matrix.flavor }}
+            ${{ runner.temp }}/card-${{ matrix.flavor }}/CYANO3DS/*.txt
+            ${{ runner.temp }}/card-${{ matrix.flavor }}/CYANO3DS/*.log
+          retention-days: 14
+          if-no-files-found: warn
