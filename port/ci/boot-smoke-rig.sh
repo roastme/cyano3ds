@@ -13,10 +13,15 @@
 # all of boot11, and the zero-filled NAND backing are synthetic filler.
 #
 # Outputs:
-#   <work-dir>/3Beans/3beans-headless   headless emulator binary
+#   <work-dir>/3Beans/3beans-headless   headless emulator binary (LOG_LEVEL=3)
 #   <work-dir>/rig/boot9.bin            64 KiB synthetic ARM9 boot ROM
 #   <work-dir>/rig/boot11.bin           64 KiB synthetic ARM11 boot ROM
 #   <work-dir>/rig/nand.bin             128 KiB synthetic NAND
+#
+# 3Beans' Makefile hardcodes -DLOG_LEVEL=0, which compiles out LOG_CRIT/WARN/INFO
+# (defines.h enables them at LOG_LEVEL 1/2/3).  Override ARGS/CARGS (keeping the
+# Makefile's base flags) with -DLOG_LEVEL=3 so virtual-SD, SDMMC and PXI
+# diagnostics reach 3beans-console.log in CI.
 
 set -euo pipefail
 
@@ -50,9 +55,15 @@ git -C "$SRC" checkout --quiet --detach "$THREE_BEANS_COMMIT" \
 [ "$(git -C "$SRC" rev-parse HEAD)" = "$THREE_BEANS_COMMIT" ] \
 	|| die "3Beans checkout is not at $THREE_BEANS_COMMIT"
 
-say "build 3Beans headless (make headless + make test)"
-make -C "$SRC" headless "-j$(nproc)" || die "make headless failed"
-make -C "$SRC" test || die "3Beans self-tests failed"
+say "build 3Beans headless (make headless + make test; LOG_LEVEL=3)"
+# Makefile ARGS/CARGS defaults are -O3 -flto -std=c++11 -DLOG_LEVEL=0
+# (+ -no-pie on Linux). Keep those flags and only raise the log level.
+LOG_MAKE_VARS=(ARGS='-O3 -flto -std=c++11 -no-pie -DLOG_LEVEL=3'
+               CARGS='-O3 -flto -DLOG_LEVEL=3')
+make -C "$SRC" headless "${LOG_MAKE_VARS[@]}" "-j$(nproc)" \
+	|| die "make headless failed"
+make -C "$SRC" test "${LOG_MAKE_VARS[@]}" \
+	|| die "3Beans self-tests failed"
 [ -x "$SRC/3beans-headless" ] || die "3beans-headless was not produced"
 
 say "create synthetic boot ROMs and NAND (no Nintendo blobs)"
@@ -63,9 +74,15 @@ from pathlib import Path
 
 rig = Path(sys.argv[1])
 spin = 0xEAFFFFFE  # ARM branch-to-self filler (3Beans scripting test convention)
-boot9 = bytearray(struct.pack('<I', spin) * (0x10000 // 4))
+# Zero-fill boot9: spin filler in unused high-vector slots wedges ARM9 if an
+# unexpected exception lands there, leaving the SD/PXI bridge silent.  Only the
+# reset (0x00) and reserved (0x14) vectors spin; unused slots fall through to
+# the dispatcher stubs.  This matches the locally proven zero-filled dispatcher.
+boot9 = bytearray(0x10000)
 boot11 = bytearray(struct.pack('<I', spin) * (0x10000 // 4))
 assert len(boot9) == len(boot11) == 65536
+struct.pack_into('<I', boot9, 0x00, spin)
+struct.pack_into('<I', boot9, 0x14, spin)
 
 # ARM9 high vectors (0xFFFF0000..0xFFFF001C) forward exceptions into the RAM
 # vector table at 0x08000000: undef=0x18, svc=0x10, pabt=0x20, dabt=0x28,

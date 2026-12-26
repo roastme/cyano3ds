@@ -2,17 +2,20 @@
 """3Beans boot-smoke helper checks: pinned emulator, synthetic rig, screenshot
 booth marker and the verifier's pass/fail assertions (stdlib only)."""
 import json
+import shutil
 import struct
 import zlib
 
 from t3ds import *
 
 CI = PORT / "ci"
+sys.path.insert(0, str(CI))
+import ocr_top
 check_shot = CI / "check_shot.py"
 verify_smoke = CI / "verify-smoke.py"
 
-for rel in ("boot-smoke-rig.sh", "make-smoke-card.sh", "boot-smoke.lua",
-            "check_shot.py", "verify-smoke.py"):
+for rel in ("boot-smoke-rig.sh", "make-smoke-card.sh", "make-smoke-sd.sh",
+            "boot-smoke.lua", "check_shot.py", "ocr_top.py", "verify-smoke.py"):
     check((CI / rel).is_file(), f"port/ci/{rel} is missing")
 
 # No local workstation paths or private boot ROM blobs in public helpers.
@@ -23,7 +26,7 @@ for f in sorted(CI.iterdir()) if CI.is_dir() else []:
     for bad in ("/media/", "/mnt/", "../3Beans", "boot9.bin.bak"):
         check(bad not in text, f"port/ci/{f.name} references local path {bad}")
 
-for f in ("boot-smoke-rig.sh", "make-smoke-card.sh"):
+for f in ("boot-smoke-rig.sh", "make-smoke-card.sh", "make-smoke-sd.sh"):
     r = run(["bash", "-n", str(CI / f)])
     check(r.returncode == 0, f"port/ci/{f}: bash -n failed: {r.stderr.strip()}")
 
@@ -39,20 +42,36 @@ check("0xE51FF004" in rig and "0x08000000" in rig,
       "boot-smoke-rig.sh boot9 must dispatch high vectors to 0x08000000")
 check("make -C \"$SRC\" headless" in rig and "make -C \"$SRC\" test" in rig,
       "boot-smoke-rig.sh must build and self-test 3Beans headless")
+check("-DLOG_LEVEL=3" in rig,
+      "boot-smoke-rig.sh must build 3Beans with LOG_LEVEL=3 for SD/PXI diagnostics")
+sd_helper = read(CI / "make-smoke-sd.sh")
+check("--extract" in sd_helper and "mkfs.vfat" in sd_helper,
+      "make-smoke-sd.sh must build a FAT32 image and extract guest logs")
 
 
-def make_png(path, bottom_rgb, multi=False):
-    """Write a 400x480 RGBA PNG with a black top screen and given bottom color.
+def make_png(path, bottom_rgb, multi=False, top_lines=()):
+    """Write a 400x480 RGBA PNG with given bottom color and optional top text.
 
     With ``multi``, vary the bottom-screen color across x to mimic a launcher.
+    ``top_lines`` entries are rendered with Linux's VGA8x8 font (font8x8.h).
     """
     w, h = 400, 480
     stride = w * 4
+    font = ocr_top.load_font() if top_lines else None
     raw = bytearray()
     for y in range(h):
         raw.append(0)
         if y < h // 2:
-            raw += bytes((0, 0, 0, 255)) * w
+            row = bytearray(bytes((0, 0, 0, 255)) * w)
+            ty, gy = divmod(y, 8)
+            if ty < len(top_lines):
+                for gx, ch in enumerate(top_lines[ty][:50]):
+                    bits = font[ord(ch)][gy] if 32 <= ord(ch) < 127 else 0
+                    for c in range(8):
+                        if bits & (0x80 >> c):
+                            off = (gx * 8 + c) * 4
+                            row[off:off + 3] = bytes((255, 255, 255))
+            raw += row
         elif multi:
             row = bytearray()
             for x in range(w):
@@ -126,5 +145,44 @@ if check_shot.is_file() and verify_smoke.is_file():
         r = run(cmd)
         check(r.returncode == 1 and 'FAIL external media scan ran' in read(summary),
               "verify-smoke.py accepted a boot with no external media scan")
+
+        # Top-screen console OCR: a refusal banner must be decoded and reported
+        # even when the SD card logs are empty.
+        refusal = root / 'refusal.png'
+        banner = ('candidate block devices:', 'SD device: none',
+                  'ext4 partition: none (FAT-only boot)', 'powering off in 20 s')
+        make_png(refusal, (0, 0, 0), top_lines=banner)
+        decoded = ocr_top.top_text(refusal)
+        check(all(line in decoded for line in banner),
+              f"ocr_top.py failed to decode top-screen refusal console: {decoded!r}")
+        (shots / 'final.png').write_bytes(refusal.read_bytes())
+        (shots / 'launcher.png').unlink()
+        r = run(cmd)
+        check(r.returncode == 1 and 'FAIL guest SD card enumerated' in read(summary)
+              and 'SD device: none' in read(summary),
+              "verify-smoke.py did not surface the top-screen SD refusal banner")
+        check((shots / 'top-console.txt').is_file(),
+              "verify-smoke.py did not write top-console.txt")
+
+        # FAT32 SD image helper (build + guest log extraction), when tools exist.
+        if all(shutil.which(t) for t in ('mkfs.vfat', 'mcopy', 'mdir', 'truncate')):
+            fixture = root / 'sd-card'
+            (fixture / 'CYANO3DS').mkdir(parents=True)
+            (fixture / 'CYANO3DS' / 'allow-fat-boot').write_bytes(b'')
+            (fixture / 'Cyano3DS.firm').write_bytes(b'FIRM')
+            img = root / 'sd.img'
+            helper = CI / 'make-smoke-sd.sh'
+            r = run(['bash', str(helper), '--card', str(fixture),
+                     '--img', str(img), '--mib', '16'])
+            check(r.returncode == 0, f"make-smoke-sd.sh failed to build image: {r.stderr.strip()}")
+            guest_log = root / 'guest.log'
+            guest_log.write_text('guest wrote this\n')
+            r = run(['mcopy', '-i', str(img), str(guest_log), '::CYANO3DS/init.log'])
+            check(r.returncode == 0, f"mcopy into SD image failed: {r.stderr.strip()}")
+            out = root / 'extracted'
+            r = run(['bash', str(helper), '--img', str(img), '--extract', str(out)])
+            check(r.returncode == 0 and
+                  (out / 'CYANO3DS' / 'init.log').read_text() == 'guest wrote this\n',
+                  "make-smoke-sd.sh --extract did not recover guest logs")
 
 done()

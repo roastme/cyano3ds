@@ -7,7 +7,7 @@ means the framework has not flipped a frame yet; non-black content is the visual
 boot marker (boot animation / launcher).
 
 Stdlib only, so it can be called from Lua during emulation and from the host
-verifier afterwards.  Exit 0 when the bottom screen has meaningful content
+verifiers afterwards.  Exit 0 when the bottom screen has meaningful content
 (`--launcher` requires a fuller launcher/boot-animation frame), 1 otherwise;
 prints one JSON summary line to stdout.
 """
@@ -21,7 +21,8 @@ HEIGHT = 480
 BPP = 4
 
 
-def bottom_stats(path):
+def decode_png(path):
+    """Decode a 3Beans 400x480 RGBA PNG into a list of unfiltered scanlines."""
     data = open(path, 'rb').read()
     if data[:8] != b'\x89PNG\r\n\x1a\n':
         raise ValueError(f'not a PNG: {path}')
@@ -47,12 +48,9 @@ def bottom_stats(path):
     if len(raw) < expected:
         raise ValueError(f'truncated PNG pixel data: {len(raw)} < {expected}')
 
+    rows = []
     prev = bytearray(stride)
     pos = 0
-    nonblack = 0
-    colors = set()
-    samples = 0
-    top_y = height // 2
     for y in range(height):
         filt = raw[pos]
         pos += 1
@@ -79,14 +77,25 @@ def bottom_stats(path):
                 cur[x] = (cur[x] + pr) & 255
         elif filt != 0:
             raise ValueError(f'unsupported PNG filter {filt}')
-        if y >= top_y:
-            for x in range(0, width, 4):
-                px = tuple(cur[x * BPP:x * BPP + 3])
-                colors.add(px)
-                if any(px):
-                    nonblack += 1
-                samples += 1
+        rows.append(cur)
         prev = cur
+    return rows
+
+
+def bottom_stats(path):
+    rows = decode_png(path)
+    nonblack = 0
+    colors = set()
+    samples = 0
+    top_y = HEIGHT // 2
+    for y in range(top_y, HEIGHT):
+        cur = rows[y]
+        for x in range(0, WIDTH, 4):
+            px = tuple(cur[x * BPP:x * BPP + 3])
+            colors.add(px)
+            if any(px):
+                nonblack += 1
+            samples += 1
 
     pct = 100.0 * nonblack / samples if samples else 0.0
     # Touch-calibration targets early in boot paint a few small shapes (3 colors,

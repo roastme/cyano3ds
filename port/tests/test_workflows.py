@@ -250,8 +250,8 @@ check(not (WORKFLOWS / "cm9.yml").exists(),
 smoke = WORKFLOWS / "boot-smoke.yml"
 check(smoke.is_file(), ".github/workflows/boot-smoke.yml is missing")
 CI_DIR = PORT / "ci"
-for rel in ("boot-smoke-rig.sh", "make-smoke-card.sh", "boot-smoke.lua",
-            "check_shot.py", "verify-smoke.py"):
+for rel in ("boot-smoke-rig.sh", "make-smoke-card.sh", "make-smoke-sd.sh",
+            "boot-smoke.lua", "check_shot.py", "ocr_top.py", "verify-smoke.py"):
     check((CI_DIR / rel).is_file(), f"port/ci/{rel} is missing")
 if smoke.is_file():
     text = read(smoke)
@@ -268,10 +268,14 @@ if smoke.is_file():
           "boot-smoke.yml: workflow_run must watch 'Canary zips'")
     check("run-id:" in text and "canary-zips-*" in text,
           "boot-smoke.yml: must download the canary artifact by run id")
-    for helper in ("boot-smoke-rig.sh", "make-smoke-card.sh", "boot-smoke.lua",
-                   "verify-smoke.py", "check_shot.py"):
+    for helper in ("boot-smoke-rig.sh", "make-smoke-card.sh", "make-smoke-sd.sh",
+                   "boot-smoke.lua", "verify-smoke.py", "check_shot.py"):
         check(f"port/ci/{helper}" in text,
               f"boot-smoke.yml does not use port/ci/{helper}")
+    check("--sd \"$SD_IMG\"" in text and "--sd-commit" not in text,
+          "boot-smoke.yml must boot a FAT32 --sd image (not --sd-folder/--sd-commit)")
+    check("dosfstools" in text and "mtools" in text,
+          "boot-smoke.yml must install dosfstools and mtools")
     check("actions/upload-artifact@v4" in text and "retention-days: 14" in text,
           "boot-smoke.yml: evidence upload or retention missing")
     for bad in ("/mnt/", "/media/", "../3Beans", "boot9.bin.bak"):

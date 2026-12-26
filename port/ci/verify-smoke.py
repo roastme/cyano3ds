@@ -13,6 +13,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from check_shot import bottom_stats
+from ocr_top import top_text
 
 FLAVORS = {
     'cm7': ('Android 2.3', 'CyanogenMod 7'),
@@ -79,6 +80,7 @@ def main():
             break
     if final is None and pngs:
         final = pngs[-1]
+    console = ''
     if final is not None:
         try:
             stats = bottom_stats(final)
@@ -87,8 +89,22 @@ def main():
                   f"{stats['bottom_colors']} colors")
         except (OSError, ValueError) as e:
             check('bottom screen shows launcher', False, str(e))
+        try:
+            console = top_text(final)
+            (shots / 'top-console.txt').write_text(console + ('\n' if console else ''))
+        except (OSError, ValueError) as e:
+            console = f'top-screen OCR failed: {e}'
     else:
         check('bottom screen shows launcher', False, 'no screenshot')
+
+    # The top-screen console is the only log when the guest never mounted the
+    # SD card; surface its refusal banner explicitly instead of only reporting
+    # empty init.log / kmsg.log.
+    refused = ('SD device: none' in console or 'boot refused' in console or
+               'powering off in 20 s' in console)
+    check('guest SD card enumerated', not refused,
+          'top-screen console reports no SD device' if refused else
+          ('see top-console.txt' if console else 'top screen blank'))
 
     ok = all(passed for _, passed, _ in checks)
     lines = [
@@ -101,6 +117,8 @@ def main():
         '',
     ]
     lines += [f'{"PASS" if passed else "FAIL"} {label}: {detail}' for label, passed, detail in checks]
+    lines += ['', f'top-screen console (VGA8x8 OCR from {final.name if final else "none"}):']
+    lines += [line for line in console.splitlines()[-30:] if line.strip()] or ['(blank)']
     Path(args.summary).write_text('\n'.join(lines) + '\n')
     return 0 if ok else 1
 

@@ -1,8 +1,8 @@
 -- boot-smoke.lua - drive 3Beans headless until Cyano3DS shows a boot marker.
 --
--- Run via 3beans-headless --script port/ci/boot-smoke.lua --sd-folder CARD
+-- Run via 3beans-headless --script port/ci/boot-smoke.lua --sd SD_IMG
 --   --firm CARD/Cyano3DS.firm --boot9 ... --boot11 ... --nand ...
---   --system-type 2|1 --no-limit --sd-commit --timeout SECONDS
+--   --system-type 2|1 --no-limit --timeout SECONDS
 --
 -- Environment:
 --   CARD_DIR            staged card directory (host view, for BOOT-OK.txt probe)
@@ -14,9 +14,10 @@
 --   CHECK_SHOT          path to port/ci/check_shot.py
 --   PYTHON              python3 interpreter (default: python3)
 --
--- The Lua script deliberately does not raise on a missing marker: 3Beans then
--- commits the virtual SD overlay to CARD_DIR so port/ci/verify-smoke.py can
--- publish the guest's init.log / kmsg.log / android-log.txt as evidence.
+-- The Lua script deliberately does not raise on a missing marker.  With a
+-- plain FAT32 --sd image the guest writes CYANO3DS/BOOT-OK.txt and its logs
+-- into the image, so the workflow extracts them with make-smoke-sd.sh
+-- --extract before port/ci/verify-smoke.py runs.
 
 local card = assert(os.getenv('CARD_DIR'), 'CARD_DIR required')
 local shots = assert(os.getenv('SHOT_DIR'), 'SHOT_DIR required')

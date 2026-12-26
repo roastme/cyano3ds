@@ -1,10 +1,10 @@
 # Headless Cyano3DS boot smoke test in 3Beans.
 #
 # Boots CI-built canary cards (CM7 and CM6) in a pinned 3Beans headless build,
-# with a synthetic boot-ROM/NAND rig (no Nintendo boot ROM blobs in CI), and
-# asserts real Android boot evidence: the card's CYANO3DS/BOOT-OK.txt marker,
-# sysmon "BOOT-OK" in init.log, "PowerManagerService: system ready!" in
-# android-log.txt, and a rendered bottom screen in the captured screenshot.
+# with a synthetic boot-ROM/NAND rig and a generated FAT32 SD image (no Nintendo
+# boot ROM blobs in CI), and asserts real Android boot evidence: guest logs,
+# PowerManagerService boot completion, a rendered bottom screen, and a top-screen
+# console decoded from VGA8x8 framebuffer glyphs for failure diagnosis.
 #
 # Artifacts only (logs, screenshots, summary); no releases, no tags, no pushes.
 #
@@ -131,7 +131,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            build-essential pkg-config libepoxy-dev libgl-dev python3 unzip cpio
+            build-essential pkg-config libepoxy-dev libgl-dev python3 unzip cpio \
+            dosfstools mtools
 
       - name: Build pinned 3Beans headless + synthetic boot-ROM rig
         run: bash port/ci/boot-smoke-rig.sh "$RIG_DIR"
@@ -153,6 +154,12 @@ jobs:
             --flavor "${{ matrix.flavor }}" \
             --out "$RUNNER_TEMP/card-${{ matrix.flavor }}"
 
+      - name: Build FAT32 SD image for ${{ matrix.flavor }}
+        run: |
+          bash port/ci/make-smoke-sd.sh \
+            --card "$RUNNER_TEMP/card-${{ matrix.flavor }}" \
+            --img "$RUNNER_TEMP/sd-${{ matrix.flavor }}.img"
+
       - name: Choose 3Beans system type
         run: |
           case "${{ matrix.flavor }}" in
@@ -163,6 +170,7 @@ jobs:
       - name: Boot ${{ matrix.flavor }} headless
         env:
           CARD_DIR: ${{ runner.temp }}/card-${{ matrix.flavor }}
+          SD_IMG: ${{ runner.temp }}/sd-${{ matrix.flavor }}.img
           SHOT_DIR: ${{ runner.temp }}/evidence/${{ matrix.flavor }}
           CHECK_SHOT: ${{ github.workspace }}/port/ci/check_shot.py
           MAX_FRAMES: ${{ needs.resolve.outputs.max_frames }}
@@ -173,15 +181,22 @@ jobs:
           mkdir -p "$SHOT_DIR" "$RUNNER_TEMP/cfg-${{ matrix.flavor }}"
           "$RIG_DIR/3Beans/3beans-headless" \
             --config-dir "$RUNNER_TEMP/cfg-${{ matrix.flavor }}" \
-            --sd-folder "$CARD_DIR" \
+            --sd "$SD_IMG" \
             --firm "$CARD_DIR/Cyano3DS.firm" \
             --boot9 "$RIG_DIR/rig/boot9.bin" \
             --boot11 "$RIG_DIR/rig/boot11.bin" \
             --nand "$RIG_DIR/rig/nand.bin" \
             --system-type "$SYSTEM_TYPE" \
-            --no-limit --sd-commit \
+            --no-limit \
             --script "$GITHUB_WORKSPACE/port/ci/boot-smoke.lua" \
             --timeout 2400 2>&1 | tee "$SHOT_DIR/3beans-console.log"
+
+      - name: Extract guest logs from ${{ matrix.flavor }} SD image
+        if: always()
+        run: |
+          bash port/ci/make-smoke-sd.sh \
+            --img "$RUNNER_TEMP/sd-${{ matrix.flavor }}.img" \
+            --extract "$RUNNER_TEMP/card-${{ matrix.flavor }}"
 
       - name: Assert boot marker and screenshot (${{ matrix.flavor }})
         if: always()
