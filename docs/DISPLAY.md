@@ -373,9 +373,18 @@ The lights HAL (`port/userland/device/nintendo3ds/lights/`) forwards
 and `/sys/class/backlight/ctr-top/brightness`, so the Settings brightness
 slider dims the top console and the bottom Android screen together (the init
 opens both class files to system_server).  The other light ids are no-ops
-(the 3DS has no keyboard/button/notification LEDs).  The card flags above are
-still applied before Android starts, then Android's stored brightness sets
-both panels.
+(the 3DS has no keyboard/button/notification LEDs).
+
+The card flags and `Settings.System cyano3ds_brightness{,_top}` are applied
+before Android starts and written to `/data/.cyano3ds-boot-brightness`
+(`-1` = no override).  CM7's PowerManagerService applies its own
+`screen_brightness` a few seconds into boot; the HAL honours the per-panel
+boot levels on a lit screen instead of raising a panel the user deliberately
+dimmed (e.g. top = 1 stays 1 while the bottom follows CM7).  Screen off
+(brightness 0) still blanks both panels and wake restores the chosen levels.
+As soon as the user changes brightness through the Settings slider or
+brightness widget, PowerManagerService sets `sys.cyano3ds.brightness_user=1`,
+the HAL disarms the boot handoff, and both panels follow CM7 together again.
 
 The lights HAL is a device-product module, built by the full build like the
 sensors HAL (`PRODUCT_PACKAGES += lights.nintendo3ds` in

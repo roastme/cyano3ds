@@ -151,6 +151,8 @@ python3 "$REPO/port/scripts/fix-cm6-camera.py" "$CM6_DIR"
 python3 "$REPO/port/scripts/fix-cm-sleep.py" "$CM6_DIR" cm6
 # per-package display orientation override (Sonic Unleashed 180-degree flip)
 python3 "$REPO/port/scripts/fix-cm-display.py" "$CM6_DIR" cm6
+# Disarm the lights HAL's boot brightness override on user brightness changes.
+python3 "$REPO/port/scripts/fix-cm-brightness.py" "$CM6_DIR" cm6
 
 say "12/12 verify [3ds] source markers"
 # Fail here, before any compile, if a patcher did not apply.

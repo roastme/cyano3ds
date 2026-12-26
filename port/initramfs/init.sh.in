@@ -103,6 +103,15 @@ valid_brightness() {
 	[ "$1" -le 255 ]
 }
 
+# Validated CYANO3DS/<flag> value for the early card-flag reader and the
+# Settings.System brightness handoff below.
+bl_value() {
+	v=$(cat "$LOGDIR/$1" 2>/dev/null)
+	case "$v" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$v" -le 255 ] || return 1
+	echo "$v"
+}
+
 mount -t proc none /proc 2>/dev/null
 mount -t sysfs none /sys 2>/dev/null
 
@@ -448,12 +457,6 @@ if [ -d /sys/class/backlight ]; then
 		b=/sys/class/backlight/$1/brightness
 		[ -w "$b" ] || return 0
 		echo "$2" > "$b" && say "backlight: $1 -> $2"
-	}
-	bl_value() {
-		v=$(cat "$LOGDIR/$1" 2>/dev/null)
-		case "$v" in ''|*[!0-9]*) return 1 ;; esac
-		[ "$v" -le 255 ] || return 1
-		echo "$v"
 	}
 	if v=$(bl_value brightness); then
 		set_bl ctr-bottom "$v"
@@ -1049,9 +1052,18 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# The keys below are fixed literals, so the SQL interpolation is safe;
 		# card file contents are still validated before reaching any SQL.
 		SETTINGS_DB=/data/data/com.android.providers.settings/databases/settings.db
+		# SettingsProvider holds settings.db open while Android boots, and
+		# sqlite3's default busy timeout is 0: a transient lock makes the
+		# first-boot screen-timeout migration fail, leaving CM7/CM6's 60000 ms
+		# default active (the console blanks itself during boot).  `.timeout`
+		# waits for the lock without printing an extra row (unlike PRAGMA
+		# busy_timeout=..., which would corrupt `settings_get` output).
+		db_sql() {
+			{ printf '.timeout 5000\n'; printf '%s\n' "$2"; } | /system/xbin/sqlite3 "$1"
+		}
 		settings_get() {
 			[ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ] &&
-				/system/xbin/sqlite3 "$SETTINGS_DB" \
+				db_sql "$SETTINGS_DB" \
 					"SELECT value FROM system WHERE name='$1' LIMIT 1;" 2>/dev/null
 		}
 		UI_SCREEN_TIMEOUT=$(settings_get cyano3ds_screen_timeout)
@@ -1181,16 +1193,35 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# Settings.System brightness keys.  The early card-flag backlight
 		# block above already applied CYANO3DS/brightness* (and still wins);
 		# only fill in from Settings.System when the card file is absent.
+		# Hand the resolved per-panel levels to the lights HAL before Android
+		# starts: PowerManagerService applies its own screen_brightness a few
+		# seconds into boot, and without this it raises a panel the user set
+		# low (e.g. 1) back to 102.  -1 means "no override, follow CM7".
+		BRIGHT_STATE_FILE="${BRIGHT_STATE_FILE:-/data/.cyano3ds-boot-brightness}"
 		if [ -d /sys/class/backlight ]; then
-			if [ ! -f "$LOGDIR/brightness" ] && valid_brightness "$UI_BRIGHTNESS"; then
+			BOOT_BL_BOTTOM=-1
+			BOOT_BL_TOP=-1
+			if v=$(bl_value brightness); then
+				BOOT_BL_BOTTOM=$v
+			fi
+			if v=$(bl_value brightness_top); then
+				BOOT_BL_TOP=$v
+			fi
+			if [ "$BOOT_BL_BOTTOM" -lt 0 ] && valid_brightness "$UI_BRIGHTNESS"; then
+				BOOT_BL_BOTTOM=$UI_BRIGHTNESS
 				set_bl ctr-bottom "$UI_BRIGHTNESS"
-				set_bl ctr-top "$UI_BRIGHTNESS"
+				[ "$BOOT_BL_TOP" -ge 0 ] || set_bl ctr-top "$UI_BRIGHTNESS"
 				say "backlight: Settings.System cyano3ds_brightness=$UI_BRIGHTNESS -> ctr-bottom + ctr-top"
 			fi
-			if [ ! -f "$LOGDIR/brightness_top" ] && valid_brightness "$UI_BRIGHTNESS_TOP"; then
+			if [ "$BOOT_BL_TOP" -lt 0 ] && valid_brightness "$UI_BRIGHTNESS_TOP"; then
+				BOOT_BL_TOP=$UI_BRIGHTNESS_TOP
 				set_bl ctr-top "$UI_BRIGHTNESS_TOP"
 				say "backlight: Settings.System cyano3ds_brightness_top=$UI_BRIGHTNESS_TOP -> ctr-top"
 			fi
+			[ "$BOOT_BL_TOP" -ge 0 ] || BOOT_BL_TOP=$BOOT_BL_BOTTOM
+			printf '%s\n%s\n' "$BOOT_BL_BOTTOM" "$BOOT_BL_TOP" > "$BRIGHT_STATE_FILE" 2>/dev/null \
+				&& say "backlight: boot levels for lights HAL: bottom=$BOOT_BL_BOTTOM top=$BOOT_BL_TOP (-1 = CM7)" \
+				|| say "backlight: WARNING: cannot write $BRIGHT_STATE_FILE"
 		fi
 		# Settings.System cyano3ds_diag enables the later userspace probes;
 		# the early hardware inventory above stays card-only.
@@ -1239,7 +1270,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		fi
 		if [ -n "$SCREEN_TIMEOUT" ]; then
 			if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
-				if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				if db_sql "$SETTINGS_DB" \
 					"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '$SCREEN_TIMEOUT');" \
 					2>>"${LOGF:-/dev/null}"; then
 					say "screen_off_timeout=$SCREEN_TIMEOUT in settings.db ($SCREEN_TIMEOUT_SRC)"
@@ -1254,11 +1285,11 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 			fi
 		elif [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
 			if [ ! -f "$TIMEOUT_MARK" ]; then
-				cur_to=$(/system/xbin/sqlite3 "$SETTINGS_DB" \
+				cur_to=$(db_sql "$SETTINGS_DB" \
 					"SELECT value FROM system WHERE name='screen_off_timeout' LIMIT 1;" 2>/dev/null)
 				case "$cur_to" in
 					''|60000|-1)
-						if /system/xbin/sqlite3 "$SETTINGS_DB" \
+						if db_sql "$SETTINGS_DB" \
 							"INSERT OR REPLACE INTO system (name, value) VALUES ('screen_off_timeout', '-1');" \
 							2>>"${LOGF:-/dev/null}"; then
 							say "screen_off_timeout=-1 in settings.db (one-time default: never auto-sleep/lock)"
@@ -1288,7 +1319,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# after bootCompleted.
 		ROT_MARK=/data/.cyano3ds_autorotate_off
 		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ] && [ ! -f "$ROT_MARK" ]; then
-			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+			if db_sql "$SETTINGS_DB" \
 				"INSERT OR REPLACE INTO system (name, value) VALUES ('accelerometer_rotation', '0');" \
 				2>>"${LOGF:-/dev/null}"; then
 				say "accelerometer_rotation=0 in settings.db (auto-rotate disabled by default, one-time)"
@@ -1326,7 +1357,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		fi
 		[ -z "$ANIM_SRC" ] && ANIM_SRC="built-in default"
 		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
-			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+			if db_sql "$SETTINGS_DB" \
 				"INSERT OR REPLACE INTO system (name, value) VALUES ('window_animation_scale', '$ANIM_SCALE'); INSERT OR REPLACE INTO system (name, value) VALUES ('transition_animation_scale', '$ANIM_SCALE'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_on', '0'); INSERT OR REPLACE INTO system (name, value) VALUES ('electron_beam_animation_off', '0');" \
 				2>>"${LOGF:-/dev/null}"; then
 				say "window/transition animation scale=$ANIM_SCALE in settings.db ($ANIM_SRC)"
@@ -1353,7 +1384,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# Settings > Applications switch still turns it off.  Same
 		# first-boot caveat: the row is written once settings.db exists.
 		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
-			if /system/xbin/sqlite3 "$SETTINGS_DB" \
+			if db_sql "$SETTINGS_DB" \
 				"INSERT OR REPLACE INTO secure (name, value) VALUES ('install_non_market_apps', '1');" \
 				2>>"${LOGF:-/dev/null}"; then
 				say "install_non_market_apps=1 in settings.db"
@@ -2379,7 +2410,7 @@ GBCXML
 				i=0
 				while [ $i -lt 60 ]; do
 					if [ -f "$SDB" ] && [ -x /system/xbin/sqlite3 ] && \
-					   /system/xbin/sqlite3 "$SDB" \
+					   db_sql "$SDB" \
 						"SELECT 1 FROM system LIMIT 1;" >/dev/null 2>&1; then
 						break
 					fi
@@ -2408,7 +2439,7 @@ GBCXML
 					# Only a Settings.System choice is sticky; a card file is not.
 					[ "$SCREEN_TIMEOUT_SRC" = "Settings.System cyano3ds_screen_timeout" ] && SET_AWAKE_MARK=1
 				elif [ "$TIMEOUT_MARKED" = 0 ]; then
-					CUR_TO=$(/system/xbin/sqlite3 "$SDB" \
+					CUR_TO=$(db_sql "$SDB" \
 						"SELECT value FROM system WHERE name='screen_off_timeout' LIMIT 1;" 2>/dev/null)
 					case "$CUR_TO" in
 						''|60000|-1)
@@ -2439,8 +2470,12 @@ GBCXML
 				fi
 				# Right after bootCompleted system_server is still writing
 				# settings.db, so a single batched write can lose the race
-				# (SQLITE_BUSY).  Retry up to 30 times with 2 s spacing and
+				# (SQLITE_BUSY).  db_sql's .timeout makes each attempt wait
+				# for SettingsProvider's lock instead of failing at once; if
+				# that still loses, retry up to 30 times with 2 s spacing and
 				# keep the last sqlite3 error for the log on final failure.
+				# A failed migration leaves CM7/CM6's 60000 ms default in
+				# settings.db, which times out the screen during boot.
 				SQL_OK=0
 				SQL_TRIES=0
 				SQL_ERR=""
@@ -2449,7 +2484,7 @@ GBCXML
 				while [ $i -lt 30 ]; do
 					i=$((i + 1))
 					SQL_TRIES=$i
-					if /system/xbin/sqlite3 "$SDB" "$SQL" 2>"$SQL_ERR_FILE"; then
+					if db_sql "$SDB" "$SQL" 2>"$SQL_ERR_FILE"; then
 						SQL_OK=1
 						break
 					fi
@@ -2796,7 +2831,7 @@ GBCXML
 			inputtest /dev/fb1 120 > "$LOGDIR/inputtest.log" 2>&1
 			say "input test done -> $LOGDIR/inputtest.log"
 			if is_true "$UI_INPUTTEST" && [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
-				if /system/xbin/sqlite3 "$SETTINGS_DB" \
+				if db_sql "$SETTINGS_DB" \
 					"UPDATE system SET value='0' WHERE name='cyano3ds_inputtest';" \
 					2>>"${LOGF:-/dev/null}"; then
 					say "input test: Settings.System cyano3ds_inputtest cleared to 0"
@@ -2845,7 +2880,7 @@ GBCXML
 			if grep -q "applied cal " "$LOGDIR/tscal.log" 2>/dev/null; then
 				rm -f "$LOGDIR/calibrate" 2>/dev/null
 				if is_true "$UI_CALIBRATE" && [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
-					if /system/xbin/sqlite3 "$SETTINGS_DB" \
+					if db_sql "$SETTINGS_DB" \
 						"UPDATE system SET value='0' WHERE name='cyano3ds_calibrate';" \
 						2>>"${LOGF:-/dev/null}"; then
 						say "tscal: Settings.System cyano3ds_calibrate cleared to 0"

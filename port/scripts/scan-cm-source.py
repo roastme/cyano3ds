@@ -80,6 +80,10 @@ ORIENT = "[3ds] per-package orientation override"
 DISPLAY_WMS = _check("frameworks/base/services/java/com/android/server/"
                      "WindowManagerService.java",
                      all_of=(ORIENT, "persist.cyano3ds.rotmap"))
+BRIGHTNESS_PMS = _check("frameworks/base/services/java/com/android/server/"
+                        "PowerManagerService.java",
+                        all_of=("[3ds] user brightness change",
+                                "sys.cyano3ds.brightness_user"))
 PANIC_SYSCTLS = ("write /proc/sys/kernel/panic_on_oops 0",
                  "write /proc/sys/kernel/panic 0")
 
@@ -127,7 +131,7 @@ CHECKS_CM6 = [
     _check("frameworks/base/camera/libcameraservice/Android.mk",
            all_of=("[3ds] N3DS camera HAL", "CameraHardwareN3ds.cpp",
                    "-DN3DS_FROYO", "libjpeg")),
-] + SLEEP_CM6 + [DISPLAY_WMS]
+] + SLEEP_CM6 + [DISPLAY_WMS, BRIGHTNESS_PMS]
 
 CHECKS_CM7 = [
     SU,
@@ -164,7 +168,7 @@ CHECKS_CM7 = [
            all_of=("[3ds] Cyano3DS settings", "com.android.settings.Cyano3DS")),
     _check("packages/apps/Settings/AndroidManifest.xml",
            all_of=("[3ds] Cyano3DS settings", 'android:name="Cyano3DS"')),
-] + SLEEP_CM7 + [DISPLAY_WMS]
+] + SLEEP_CM7 + [DISPLAY_WMS, BRIGHTNESS_PMS]
 
 # CM9 is parked: mechanical cleanup only - the init source patches.
 CHECKS_CM9 = [

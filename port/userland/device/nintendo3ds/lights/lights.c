@@ -26,9 +26,18 @@
  * now treats that as a real blank: it switches the MCU backlight rails off
  * (both panels) and stops the PWM only afterwards, and brightness > 0 re-enables
  * the PWM/duty before the rails go back on (PMIC open-circuit protection).
- * No special HAL path is needed: writing the same level to both files is all
- * the HAL does, and a screen Android turned off stays off across a refused
- * suspend because the kernel tracks the desired display state.
+ * Boot handoff: the initramfs records the user's per-panel brightness choice
+ * (CYANO3DS/brightness* card flags or Settings.System cyano3ds_brightness*)
+ * in a state file before Android starts.  CM7's PowerManagerService applies
+ * its own screen_brightness a few seconds into boot, which would otherwise
+ * raise a panel the user deliberately dimmed (e.g. 1) back to 102.  While the
+ * boot override is armed, the HAL honours those per-panel levels on a lit
+ * screen; brightness 0 (screen off) always blanks both panels and leaves the
+ * override armed so wake restores the chosen levels.  As soon as the user
+ * changes brightness through PowerManager.setBacklightBrightness (Settings
+ * slider, brightness widget, `service call power 17`), PowerManagerService
+ * sets sys.cyano3ds.brightness_user=1, the HAL disarms the override, and both
+ * panels follow CM7 normally again.
  */
 
 #define LOG_TAG "Lights3DS"
@@ -36,6 +45,7 @@
 #include <cutils/log.h>
 #include <hardware/hardware.h>
 #include <hardware/lights.h>
+#include <sys/system_properties.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -46,19 +56,34 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifndef CTR_BACKLIGHT_DIR
+#define CTR_BACKLIGHT_DIR "/sys/class/backlight"
+#endif
+#ifndef CYANO3DS_BOOT_BRIGHTNESS_FILE
+#define CYANO3DS_BOOT_BRIGHTNESS_FILE "/data/.cyano3ds-boot-brightness"
+#endif
+#ifndef CYANO3DS_BRIGHTNESS_USER_PROP
+#define CYANO3DS_BRIGHTNESS_USER_PROP "sys.cyano3ds.brightness_user"
+#endif
+#define STR(x) #x
+#define XSTR(x) STR(x)
+
 /*
  * Both LCD panels.  The top screen is the kernel console, but it is still a
  * panel of the same console: the Settings brightness slider must drive it
  * together with the bottom screen instead of leaving it at Luma's boot value.
  */
 static const char *const LCD_FILES[] = {
-	"/sys/class/backlight/ctr-bottom/brightness",
-	"/sys/class/backlight/ctr-top/brightness",
+	XSTR(CTR_BACKLIGHT_DIR) "/ctr-bottom/brightness",
+	XSTR(CTR_BACKLIGHT_DIR) "/ctr-top/brightness",
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_last_brightness = -1;
+static int g_last_levels[2] = { -1, -1 };
 static int g_warned[2];
+static int g_boot_levels[2] = { -1, -1 };
+static int g_boot_override = 1;
+static int g_boot_read;
 
 /* lights.h's recommended way to turn an ARGB colour into one brightness. */
 static int rgb_to_brightness(struct light_state_t const *state)
@@ -75,7 +100,7 @@ static int write_int(const char *path, int value, int *warned)
 	char buffer[16];
 	int fd, bytes, amt, saved;
 
-	fd = open(path, O_WRONLY);
+	fd = open(path, O_WRONLY | O_TRUNC);
 	if (fd < 0) {
 		saved = errno;
 		if (!*warned) {
@@ -96,10 +121,46 @@ static int write_int(const char *path, int value, int *warned)
 	return 0;
 }
 
+/* Read the per-panel boot levels written by the initramfs.  Called once under
+ * g_lock when the module is opened. */
+static void read_boot_levels(void)
+{
+	char buf[64];
+	int fd, n, bottom = -1, top = -1;
+
+	fd = open(CYANO3DS_BOOT_BRIGHTNESS_FILE, O_RDONLY);
+	if (fd < 0)
+		return;
+	n = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (n <= 0)
+		return;
+	buf[n] = '\0';
+	if (sscanf(buf, "%d %d", &bottom, &top) == 2 &&
+	    bottom >= -1 && bottom <= 255 && top >= -1 && top <= 255) {
+		g_boot_levels[0] = bottom;
+		g_boot_levels[1] = top;
+		if (bottom < 0 && top < 0)
+			g_boot_override = 0;
+		else
+			LOGI("boot brightness override: bottom %d, top %d (-1 = CM7)",
+			     bottom, top);
+	}
+}
+
+static int user_brightness_change(void)
+{
+	char value[8] = "";
+
+	return __system_property_get(CYANO3DS_BRIGHTNESS_USER_PROP, value) > 0 &&
+	       !strcmp(value, "1");
+}
+
 static int set_light_backlight(struct light_device_t *dev,
 			       struct light_state_t const *state)
 {
 	int brightness = rgb_to_brightness(state);
+	int levels[2];
 	int ret = 0, r;
 	size_t i;
 
@@ -109,14 +170,33 @@ static int set_light_backlight(struct light_device_t *dev,
 		brightness = 255;
 
 	pthread_mutex_lock(&g_lock);
+	if (g_boot_override && user_brightness_change()) {
+		g_boot_override = 0;
+		LOGI("boot brightness override cleared (user brightness change)");
+	}
+	levels[0] = levels[1] = brightness;
+	/* Screen off (brightness 0) must blank both panels even while the
+	 * override is armed, and wake must restore the user's chosen levels. */
+	if (g_boot_override && brightness > 0) {
+		if (g_boot_levels[0] >= 0)
+			levels[0] = g_boot_levels[0];
+		if (g_boot_levels[1] >= 0)
+			levels[1] = g_boot_levels[1];
+	}
 	for (i = 0; i < sizeof(LCD_FILES) / sizeof(LCD_FILES[0]); i++) {
-		r = write_int(LCD_FILES[i], brightness, &g_warned[i]);
+		r = write_int(LCD_FILES[i], levels[i], &g_warned[i]);
 		if (r)
 			ret = r;
 	}
-	if (!ret && brightness != g_last_brightness) {
-		LOGI("backlight %d (both panels)", brightness);
-		g_last_brightness = brightness;
+	if (!ret && (levels[0] != g_last_levels[0] ||
+		     levels[1] != g_last_levels[1])) {
+		if (levels[0] != brightness || levels[1] != brightness)
+			LOGI("backlight %d/%d (framework %d, boot override)",
+			     levels[0], levels[1], brightness);
+		else
+			LOGI("backlight %d (both panels)", brightness);
+		g_last_levels[0] = levels[0];
+		g_last_levels[1] = levels[1];
 	}
 	pthread_mutex_unlock(&g_lock);
 
@@ -142,6 +222,13 @@ static int open_lights(const struct hw_module_t *module, char const *name,
 	int (*set_light)(struct light_device_t *dev,
 			 struct light_state_t const *state);
 	struct light_device_t *dev;
+
+	pthread_mutex_lock(&g_lock);
+	if (!g_boot_read) {
+		read_boot_levels();
+		g_boot_read = 1;
+	}
+	pthread_mutex_unlock(&g_lock);
 
 	if (!strcmp(LIGHT_ID_BACKLIGHT, name))
 		set_light = set_light_backlight;

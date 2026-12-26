@@ -34,6 +34,7 @@ def extract(text, start, end):
     return text[a:b]
 
 helpers = extract(init, "valid_screen_timeout() {", "\nmount -t proc")
+db_sql_fn = extract(init, "db_sql() {", "\n\t\tsettings_get() {")
 settings_get_fn = extract(init, "settings_get() {", "\n\t\tUI_SCREEN_TIMEOUT=")
 clvl_block = extract(init, '\t\tCLVL=""', "\n\t\t# Start capturing Android's own logs")
 lid_block = extract(init, '\t\tif [ "$POWER_MODE" = "legacy" ]; then', '\n\t\tsay "lid sleep: $LID_SLEEP_SRC"')
@@ -41,13 +42,25 @@ timeout_block = extract(init, "\t\tTIMEOUT_MARK=/data/.cyano3ds_screen_awake", "
     "\t\tTIMEOUT_MARK=/data/.cyano3ds_screen_awake\n", "", 1)
 anim_block = extract(init, "\t\tANIM_SCALE=0", "\n\t\t# Automatic brightness")
 
+# Mirrors the guest /system/xbin/sqlite3 shell: SQL may come from stdin
+# (with dot commands such as `.timeout MS`) or from the optional SQL argument.
 shim = """#!/usr/bin/env python3
 import sqlite3, sys
-if sys.argv[2].startswith("FAIL"):
-    sys.exit(1)
-con = sqlite3.connect(sys.argv[1])
-for row in con.execute(sys.argv[2]):
-    print("|".join("" if v is None else str(v) for v in row))
+con = sqlite3.connect(sys.argv[1], timeout=0)
+script = sys.stdin.read()
+if len(sys.argv) > 2:
+    if sys.argv[2].startswith("FAIL"):
+        sys.exit(1)
+    script = sys.argv[2]
+for line in script.splitlines():
+    line = line.strip()
+    if line.startswith(".timeout "):
+        con.execute("PRAGMA busy_timeout=" + line.split()[1])
+        continue
+    if not line or line.startswith("."):
+        continue
+    for row in con.execute(line):
+        print("|".join("" if v is None else str(v) for v in row))
 con.commit()
 """
 
@@ -81,10 +94,11 @@ SETTINGS_DB="{sdb}"
 TIMEOUT_MARK="{mark}"
 POWER_MODE="{power_mode}"
 SQ="{shim_path}"
+BRIGHT_STATE_FILE="{td}/boot-brightness"
 set_bl() {{ echo "BL $1=$2"; }}
 say() {{ echo "$*"; }}
 """ + "\n".join(p.replace("/system/xbin/sqlite3", '"$SQ"')
-                for p in [helpers, settings_get_fn]) + f"""
+                for p in [helpers, db_sql_fn, settings_get_fn]) + f"""
 UI_SCREEN_TIMEOUT=$(settings_get cyano3ds_screen_timeout)
 UI_ANIM_SCALE=$(settings_get cyano3ds_animation_scale)
 UI_JIT=$(settings_get cyano3ds_jit)
@@ -227,6 +241,7 @@ with tempfile.TemporaryDirectory() as td:
 retry_loop = extract(init, "\t\t\t\tSQL_OK=0", '\n\t\t\t\tif [ "$SQL_OK" = 1 ]; then')
 branches = extract(init, '\t\t\t\tif [ "$SQL_OK" = 1 ]; then', '\n\t\t\t\tif [ "$POKE" = 1 ]; then')
 shim_retry = """#!/bin/sh
+cat >/dev/null
 n=$(cat "$3" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$3"
@@ -262,9 +277,10 @@ ERR_FILE="{td}/sqlite.err"
 FAIL_TIMES={fail_times}
 export FAIL_TIMES
 sleep() {{ :; }}
-""" + (retry_loop + "\n" + branches).replace("/system/xbin/sqlite3", '"$SQ"').replace(
+""" + (db_sql_fn + "\n" + retry_loop + "\n" + branches).replace("/system/xbin/sqlite3", '"$SQ"').replace(
         "SQL_ERR_FILE=/mnt/probe/firstboot-sqlite.err", 'SQL_ERR_FILE="$ERR_FILE"').replace(
-        '"$SQL" 2>"$SQL_ERR_FILE"', '"$SQL" "$TRY_FILE" "$WRITE_FILE" 2>"$SQL_ERR_FILE"').replace(
+        'db_sql "$SDB" "$SQL" 2>"$SQL_ERR_FILE"',
+        '"$SQ" "$SDB" "$SQL" "$TRY_FILE" "$WRITE_FILE" 2>"$SQL_ERR_FILE"').replace(
         "/data/.cyano3ds_stayon_reset", f'"{td}/stayon_mark"').replace(
         "/data/.cyano3ds_screen_awake", f'"{td}/awake_mark"') + '\necho "POKE_FINAL=$POKE"\n'
     p = td / "retry.sh"

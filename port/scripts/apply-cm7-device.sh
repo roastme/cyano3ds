@@ -121,6 +121,8 @@ python3 "$REPO/port/scripts/fix-cm-sleep.py" "$CM7_DIR" cm7
 # Settings screen for the Settings.System cyano3ds_* keys read by the boot
 # init (display, timeout, animation, JIT, log level, diag, sleep, actions).
 python3 "$REPO/port/scripts/fix-cm7-settings.py" "$CM7_DIR"
+# Disarm the lights HAL's boot brightness override on user brightness changes.
+python3 "$REPO/port/scripts/fix-cm-brightness.py" "$CM7_DIR" cm7
 # per-package display orientation override (Sonic Unleashed 180-degree flip)
 python3 "$REPO/port/scripts/fix-cm-display.py" "$CM7_DIR" cm7
 
