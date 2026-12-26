@@ -281,9 +281,14 @@ for flavor in ("cm6", "cm7"):
               % flavor)
         check('mCyano3dsPowerShutdownStarted' in pwm_text
               and 'new Thread(new Runnable()' in pwm_text
-              and 'Runtime.getRuntime().exec("/bin/pre-shutdown")' in pwm_text,
+              and 'java.lang.Process p = Runtime.getRuntime().exec("/bin/pre-shutdown")'
+              in pwm_text,
               "%s: legacy power key does not launch pre-shutdown once in a "
               "background thread" % flavor)
+        check(pwm_text.count("Process p =")
+              == pwm_text.count("java.lang.Process p ="),
+              "%s: PhoneWindowManager's android.os.Process import shadows "
+              "java.lang.Process" % flavor)
         intercept_decl = pwm_text.index(
             "public int interceptKeyBeforeQueueing" if flavor == "cm7"
             else "public int interceptKeyTq")

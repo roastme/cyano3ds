@@ -366,7 +366,7 @@ POWER_KEY_HELPERS = (
     "        new Thread(new Runnable() {\n"
     "            public void run() {\n"
     "                try {\n"
-    "                    Process p = Runtime.getRuntime().exec(\"/bin/pre-shutdown\");\n"
+    "                    java.lang.Process p = Runtime.getRuntime().exec(\"/bin/pre-shutdown\");\n"
     "                    int rc = p.waitFor();\n"
     "                    if (rc != 0) {\n"
     "                        Log.w(TAG, \"[3ds] legacy power shutdown exited \" + rc);\n"
