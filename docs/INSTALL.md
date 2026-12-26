@@ -23,7 +23,8 @@ where the kernel messages appear.
 ## In this guide
 
 1. Assemble the card contents and copy them to the SD card (sections 1–2).
-2. Run the ext4 installer once — required since 0.3.0 (section 2).
+2. Run the ext4 installer once — required since 0.3.0 (section 2); optional
+   partition-manager mode for card maintenance (section 2, below).
 3. Boot Android and what to expect on first boot (sections 3–4).
 4. Logs, installing apps, where `/data` lives, sleep and diagnostics
    (sections 5–8).
@@ -165,6 +166,72 @@ writes the reason to `CYANO3DS/install.log`.
 If it stops after writing the partition table but before creating
 `/dev/vda2`, reboot and run it again: the second run skips the partitioning
 step.
+
+### Partition manager mode
+
+The same installer FIRM has a partition-manager mode for inspecting and
+maintaining the card. Boot `Cyano3DS-Install.firm` and press **B** at the first
+prompt:
+
+```
+Cyano3DS installer
+Boot which mode?
+A = install / update
+B = partition manager
+no key: install in 30s
+```
+
+A or no key keeps the normal install/update flow above. To enter the partition
+manager directly (scripted or repeated use), put an empty file
+`CYANO3DS/partition-manager` on the card.
+
+The manager works before Android starts, with the FAT32 partition unmounted and
+raw block access to the whole card. Each loop first prints a status report to
+the top screen and to `CYANO3DS/partmgr.log`:
+
+- card size (total sectors);
+- MBR entries with type, start LBA, size and type name (`FAT32`, `ext4`,
+  `other`);
+- FAT32 volume size and free space (free clusters and highest allocated
+  cluster, scanned from the FAT);
+- ext4 size, used/free space and volume label;
+- a **read-only** ext4 check result (`ext4 check: clean`, or the problems
+  found).
+
+It checks the ext4 superblock and group descriptors without writing anything:
+magic, feature flags supported by the 5.11 kernel, clean/error flags, block and
+inode counts, group descriptor pointers and free-count agreement. This is the
+on-device first pass of `e2fsck -fn`, not a full fsck: bitmaps, inode tables,
+directory trees and the journal are not traversed. To fully check or **repair**
+a filesystem (`e2fsck -fn` / `e2fsck -fy` on the PC), put the card in a card
+reader (or dump partition 2 to an image) and run e2fsck there.
+
+The action menu (UP/DOWN choose, **A** runs the highlighted action, **B** or a
+60 s timeout exits and powers off) offers:
+
+| Action | What it does |
+| --- | --- |
+| Verify card checksums | Checks every file listed in `installer/SHA256SUMS` against the card; a mismatch stops before any write (slow on the ARM11: hashes all shipped ext4 images and `android/system.img`). |
+| Refresh /system | Checks ext4 read-only, then runs the normal update path: refreshes `/system` from `android/system.img` and keeps `/data`. Requires its own A confirmation. |
+| Check ext4 (read-only) | Prints the detailed ext4 check verdict; writes nothing. |
+| Wipe / reformat ext4 | Erases `/system` **and `/data`**, writes the matching empty ext4 image, refreshes `/system` and seeds `/data`. Requires its own A confirmation. |
+| Recreate ext4 at size | Picks a shipped size (192, 256, 320, 384, 512, 768 or 1024 MiB), then deletes the ext4 entry and recreates it at that size with `ctr-part -r` (FAT stays first, no file is moved), writes the matching ext4 image, refreshes `/system` and seeds `/data`. Requires its own A confirmation. |
+| Delete ext4 partition | Removes the ext4 MBR entry and restores the FAT32 volume and MBR entry 1 to the end of the card, so the card is FAT-only again; `/data` becomes unreachable. Requires its own A confirmation. |
+| Power off | Syncs, unmounts and powers off. |
+
+Every destructive action asks for a second, explicit **A** confirmation showing
+what will be lost, and **B** or a 30 s timeout cancels with the card unchanged.
+Before any image write or `/system` refresh the release files are re-checked
+against `installer/SHA256SUMS`, and `ctr-part -r` refuses (changing nothing) if
+a FAT file would be cut off, fewer than 512 MiB would remain free on FAT, or
+the FAT table cannot address the restored volume.
+
+**Limits (v1).** Data-preserving ext4 grow/shrink is not supported: FAT32 must
+stay first and ext4 last, so changing the ext4 boundary without erasing `/data`
+would require moving FAT file data or a backup/restore pass. Wipe, recreate and
+delete all lose `/data` — back up anything you want to keep first. Recreate
+only offers sizes for which `installer/` ships an `ext4-<size>.img.gz`; use the
+installer directory from the same release as the card.
 
 **Installing APKs.**  The image is built from source with a patched
 `installd` whose dexopt child keeps root (applied by

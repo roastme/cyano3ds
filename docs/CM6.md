@@ -155,6 +155,34 @@ packs them unchanged and `verify-system-img.py` fails the package step if
 any is missing. Rebuild from source (`apply-cm6-device.sh` on a freshly
 synced tree) rather than editing an image.
 
+## Stock apps and the boot animation
+
+Because `ctr.mk` inherits `core.mk` rather than `generic.mk` (and adds only a
+short product list on top of CM's `common.mk`), several apps compiled from the
+manifest were never installed into `/system/app`.  ADWLauncher's
+`res/xml/default_workspace.xml` binds `com.android.protips/.ProtipWidget`
+as the home-screen appwidget and includes a `<search>` bar, so their absence
+showed a "Problem loading widget" toast on first boot.  `ctr.mk` now installs
+`Protips`, `QuickSearchBox`, `SoundRecorder` and `CertInstaller` in
+`PRODUCT_PACKAGES`; `build-cm6-source.sh` and `verify-system-img.py` fail
+closed if any of the four APKs is missing from the built image.
+
+Other stock apps are deliberately left out: Google/proprietary apps (no
+`CYANOGEN_WITH_GOOGLE`, no blobs in the manifest), `RomManager.apk` (no
+proprietary blobs), `Gallery3D` (GL-heavy on software GLES — the lighter 2D
+`Gallery` is kept even though ADW's default shortcut names Cooliris), and
+hardware-less telephony/voice/Bluetooth/FM apps (`Mms`, `Stk`, `Bluetooth`,
+`FM`, `VoiceDialer`, `Torch`, `TSCalibration`).
+
+`mkinitramfs.sh` previously appended `debug.sf.nobootanimation=1` to
+`/default.prop` for every flavor.  CM6's `/system/bin/bootanimation` reads
+that property and exits, so the boot logo never appeared; CM7's binary checks
+`persist.sys.nobootanimation` instead, which is why CM7 still showed an
+animation.  For `ANDROID_FLAVOR=cm6` the property is now removed rather than
+set.  With no `bootanimation.zip` in the image, the CM6 binary falls back to
+its built-in `images/android-logo-mask.png` and `-shine.png` assets, so the
+stock Android boot animation plays without needing a custom zip.
+
 ## Fixed in-tree: the landscape keyboard
 
 Froyo treats an implicit soft-keyboard request in fullscreen landscape as
@@ -195,8 +223,6 @@ screen-off sleep is the default suspend mode (see docs/INSTALL.md).
 
 ## Known issues
 
-- The home screen shows a "Problem loading widget" toast: a stock widget's
-  package is not in the trimmed tree.
 - logcat reports `KeyCharacterMap: Can't open keycharmap file`; the
   `qwerty.kcm` install name does not match what Froyo's
   `BUILD_KEY_CHAR_MAP` expects.

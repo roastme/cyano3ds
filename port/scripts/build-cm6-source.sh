@@ -100,7 +100,11 @@ for f in \
 	etc/cyano3ds-installd-dexopt-root \
 	etc/cyano3ds-source-build \
 	usr/keylayout/qwerty.kl \
-	xbin/su ; do
+	xbin/su \
+	app/Protips.apk \
+	app/QuickSearchBox.apk \
+	app/SoundRecorder.apk \
+	app/CertInstaller.apk ; do
 	[ -e "$SYSDIR/$f" ] || missing="$missing $f"
 done
 for f in lib/egl/egl.cfg \

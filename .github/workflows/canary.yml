@@ -1,0 +1,191 @@
+# Full canary zip pipeline: kernel/loader + CM7 + CM6 in parallel, then the
+# release job assembles the two SD-card zips (both initramfs, both installers,
+# staged cards, stamped READMEs, all checks, zips and SHA256SUMS).
+#
+# This is the sole push/nightly entry point; kernel.yml, cm7.yml and cm6.yml
+# are workflow_call + manual dispatch only (no push/schedule), so a push never
+# starts duplicate standalone builds.  Triggers here: push to main/patch
+# touching port/** or workflows, nightly at 04:00 UTC, and manual dispatch
+# (`gh workflow run canary.yml --ref main`).
+#
+# Firmware decision: firmware/ath6k/AR6002/nwm is ignored/untracked; real
+# release zips embed Nintendo NWM blobs carved from the console.  If optional
+# NWM_FW_B64[_1.._8] secrets are present (base64 parts of one gzipped tar,
+# split to stay under GitHub's 48 KB secret limit), port/scripts/decode-nwm-secrets.sh
+# decodes them and the build is Wi-Fi capable ("-wifi" zip tag).  Otherwise
+# ALLOW_NO_WIFI_FW=1 builds a documented Wi-Fi-less canary ("-nowifi" zip tag;
+# README and RELEASE-INFO.txt state that Wi-Fi will not work).
+#
+# Publishing decision: Actions artifacts only (14-day retention).  This
+# workflow never pushes a tag, updates a rolling pre-release, or creates a
+# dated release; publishing requires explicit user authorization.
+#
+# The called workflows keep their own concurrency groups (cm7-<ref>,
+# cm6-<ref>, kernel); with no standalone push/schedule triggers, only a manual
+# dispatch of a called workflow can overlap a canary run (and cm7/cm6 cancel
+# in progress on that ref).
+
+name: Canary zips
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 4 * * *"   # 04:00 UTC nightly (sole scheduled workflow)
+  push:
+    branches:
+      - main
+      - patch
+    paths:
+      - 'port/**'
+      - '.github/workflows/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canary-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  kernel:
+    uses: ./.github/workflows/kernel.yml
+
+  cm7:
+    uses: ./.github/workflows/cm7.yml
+
+  cm6:
+    uses: ./.github/workflows/cm6.yml
+
+  release:
+    needs: [kernel, cm7, cm6]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      SRC: ${{ runner.temp }}/p3ds-src
+      NWM_FW_B64: ${{ secrets.NWM_FW_B64 }}
+      NWM_FW_B64_1: ${{ secrets.NWM_FW_B64_1 }}
+      NWM_FW_B64_2: ${{ secrets.NWM_FW_B64_2 }}
+      NWM_FW_B64_3: ${{ secrets.NWM_FW_B64_3 }}
+      NWM_FW_B64_4: ${{ secrets.NWM_FW_B64_4 }}
+      NWM_FW_B64_5: ${{ secrets.NWM_FW_B64_5 }}
+      NWM_FW_B64_6: ${{ secrets.NWM_FW_B64_6 }}
+      NWM_FW_B64_7: ${{ secrets.NWM_FW_B64_7 }}
+      NWM_FW_B64_8: ${{ secrets.NWM_FW_B64_8 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          df -h /
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          sudo docker image prune -af || true
+          df -h /
+          avail=$(df --output=avail -BG /home/runner | tail -1 | tr -dc 0-9)
+          echo "free on /home/runner: ${avail}G"
+          test "$avail" -ge 25
+
+      - name: Install release build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            bison flex bc device-tree-compiler libssl-dev \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi \
+            libgcc-13-dev-armel-cross \
+            gcc-arm-none-eabi binutils-arm-none-eabi libnewlib-arm-none-eabi \
+            python3-venv qemu-user-static zip unzip file \
+            cpio e2fsprogs fakeroot
+          bash port/scripts/check-deps.sh loader initramfs sd
+
+      - name: Download CI artifacts
+        run: mkdir -p ci-artifacts/kernel ci-artifacts/cm7 ci-artifacts/cm6
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: kernel-loader-${{ github.run_number }}
+          path: ci-artifacts/kernel
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cm7-package-${{ github.sha }}-${{ github.run_number }}
+          path: ci-artifacts/cm7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cm6-package-${{ github.sha }}-${{ github.run_number }}
+          path: ci-artifacts/cm6
+
+      - name: Fetch pinned BusyBox source for the static armel binary
+        run: |
+          set -euo pipefail
+          . port/pins.sh
+          mkdir -p src tools
+          curl -fsSL -o "src/busybox-${BUSYBOX_VERSION}.tar.bz2" "$BUSYBOX_TARBALL_URL"
+          verify_sha256 "src/busybox-${BUSYBOX_VERSION}.tar.bz2" \
+            "$BUSYBOX_TARBALL_SHA256" "busybox tarball"
+
+      - name: Build pinned loader sources for the installer FIRMs
+        run: |
+          bash port/scripts/build-loader.sh "$SRC" "$RUNNER_TEMP/loader-out"
+
+      - name: Decode optional NWM Wi-Fi firmware secrets
+        run: bash port/scripts/decode-nwm-secrets.sh
+
+      - name: Determine Wi-Fi firmware mode
+        id: wifi
+        run: |
+          nwm=firmware/ath6k/AR6002/nwm
+          if [ -s "$nwm/stub_data.bin" ] && [ -s "$nwm/stub_code.bin" ] \
+             && [ -s "$nwm/main_type4.bin" ] && [ -s "$nwm/database.bin" ]; then
+            echo "mode=wifi" >> "$GITHUB_OUTPUT"
+            echo "ALLOW_NO_WIFI_FW=0" >> "$GITHUB_ENV"
+          else
+            echo "mode=nowifi" >> "$GITHUB_OUTPUT"
+            echo "ALLOW_NO_WIFI_FW=1" >> "$GITHUB_ENV"
+            echo "::warning::No NWM Wi-Fi firmware secrets: building a Wi-Fi-less canary (Wi-Fi will not work)"
+          fi
+
+      - name: Prepare release note
+        env:
+          WIFI_MODE: ${{ steps.wifi.outputs.mode }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          cat > "$RUNNER_TEMP/canary-note.txt" <<TXT
+          canary note: automated $EVENT_NAME build from commit $GITHUB_SHA.
+          Build variant: $WIFI_MODE (see the Wi-Fi firmware line above).
+          Re-run the installer once to refresh /system; /data is kept.
+          TXT
+
+      - name: Build release zips (build-release-zips.sh)
+        env:
+          WIFI_MODE: ${{ steps.wifi.outputs.mode }}
+        run: |
+          set -euo pipefail
+          VERSION="v0.3.0-canary-$(date -u +%Y%m%d)-${GITHUB_SHA::7}"
+          echo "VERSION=$VERSION MODE=$WIFI_MODE"
+          bash port/scripts/build-release-zips.sh \
+            --version "$VERSION" \
+            --kernel-dir ci-artifacts/kernel \
+            --cm7-dir ci-artifacts/cm7 \
+            --cm6-dir ci-artifacts/cm6 \
+            --src "$SRC" \
+            --out release-zips \
+            --sha "$GITHUB_SHA" \
+            --note-file "$RUNNER_TEMP/canary-note.txt"
+
+      # Actions artifacts only (14 days).  No rolling pre-release / dated release.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: canary-zips-${{ steps.wifi.outputs.mode }}-${{ github.sha }}-${{ github.run_number }}
+          path: |
+            release-zips/*.zip
+            release-zips/*.zip.sha256
+            release-zips/SHA256SUMS
+            release-zips/RELEASE-INFO.txt
+          retention-days: 14
+          if-no-files-found: error

@@ -4,6 +4,20 @@
 # trimmed core.mk product: framework, Launcher2, Settings, the Music, Gallery,
 # Camera, Calendar and Email apps and a few small ones,
 # not generic.mk's full application set.
+#
+# ADWLauncher's res/xml/default_workspace.xml binds
+# com.android.protips/.ProtipWidget as its home-screen appwidget and a
+# <search> bar, so Protips and QuickSearchBox must be in PRODUCT_PACKAGES:
+# core.mk never installs them even though the manifest compiles both.  The
+# other restored stock apps (SoundRecorder, CertInstaller) are small and only
+# omitted because this product is trimmed.
+#
+# Genuine exclusions: Google/proprietary apps (CYANOGEN_WITH_GOOGLE is off and
+# their projects are not in port/cm6-manifest/default.xml), RomManager.apk
+# (no proprietary blobs), Gallery3D (GL-heavy on software GLES; the lighter
+# 2D Gallery is kept even though ADW's default shortcut points at Cooliris),
+# and hardware-less telephony/voice/bluetooth/FM apps (Mms, Stk, Bluetooth,
+# FM, VoiceDialer, Torch, TSCalibration).  Phone.apk still comes from core.mk.
 
 $(call inherit-product, build/target/product/core.mk)
 $(call inherit-product, build/target/product/languages_small.mk)
@@ -27,6 +41,10 @@ PRODUCT_PACKAGES += \
     libGLESv2 \
     libGLES_android \
     gralloc.default \
+    Protips \
+    QuickSearchBox \
+    SoundRecorder \
+    CertInstaller \
     wpa_supplicant \
     wpa_cli \
     dhcpcd \

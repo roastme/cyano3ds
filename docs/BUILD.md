@@ -365,12 +365,14 @@ instead of as rare one-off local events:
   request: shell/python/YAML syntax plus `port/tests/run-tests.sh`
   (patch registry, source-patcher idempotence/refusal, no-binary-mutation
   and workflow-structure checks), and a stub-initramfs job.
-- **CM7.2** (`.github/workflows/cm7.yml`) and **CM6**
-  (`.github/workflows/cm6.yml`) each run on a nightly schedule (02:00 and
-  02:30 UTC), on pushes to `main`/`patch` touching `port/**` or
-  `.github/workflows/**`, and on manual dispatch
-  (`gh workflow run cm7.yml --ref main`, or Actions → *Run workflow*).
-  A newer run cancels the superseded one per flavor/ref.
+- **CM7.2** (`.github/workflows/cm7.yml`), **CM6**
+  (`.github/workflows/cm6.yml`) and **Kernel+loader**
+  (`.github/workflows/kernel.yml`) are reusable workflows
+  (`workflow_call`) with manual dispatch only
+  (`gh workflow run cm7.yml --ref main`, or Actions → *Run workflow*);
+  they have no `push` or `schedule` triggers, so a push never starts
+  duplicate standalone builds. **Canary zips** (`canary.yml`) owns the
+  push/nightly triggers and calls all three.
 - Each is split into a **`build`** job (fresh `repo sync` → `port` →
   fail-fast `scan-cm-source.py` marker check → `make`) and a **`package`**
   job (`needs: build`, fresh runner: downloads the product tree,
@@ -390,11 +392,40 @@ instead of as rare one-off local events:
   `SHA256SUMS`).
 
 CI therefore supplies the packaged Android images and boot stage that
-`mkinitramfs.sh` and `mksd.sh` consume, but **not** a complete card tree:
-the kernel, DTB, ARM9 firmware, FIRM payload and initramfs still come from
-steps 2–4 and 6 below (run locally, or in a future kernel/loader workflow).
-No CM9 workflow exists — CM9 remains parked and is only kept compiling at
-the host-test level.
+`mkinitramfs.sh` and `mksd.sh` consume, but **not** a complete card tree on
+their own: the kernel, DTB, ARM9 firmware, FIRM payload and initramfs are
+built by `kernel.yml` and assembled by `canary.yml`. No CM9 workflow exists —
+CM9 remains parked and is only kept compiling at the host-test level.
+
+### Canary zips (full pipeline)
+
+**Canary zips** (`.github/workflows/canary.yml`) is the sole push/nightly entry
+point and the full pipeline: it calls `kernel.yml`, `cm7.yml` and `cm6.yml` as
+reusable workflows in parallel, then a `release` job downloads their artifacts
+and runs `port/scripts/build-release-zips.sh` to build both initramfs images,
+both installers, stage both card trees, stamp the READMEs, run all checks,
+create the zips and write `SHA256SUMS`. It runs on path-filtered pushes to
+`main`/`patch`, nightly at 04:00 UTC, and manual dispatch
+(`gh workflow run canary.yml --ref main`).
+
+- **Wi-Fi firmware:** `firmware/ath6k/AR6002/nwm` is ignored/untracked, so a
+  hosted runner has no Nintendo NWM blobs by default. To get a Wi-Fi-capable
+  canary, store a gzip-compressed tar of the four carved blobs as base64 in
+  `NWM_FW_B64` (and, when it exceeds GitHub's 48 KB secret limit, split the
+  base64 text across `NWM_FW_B64_1` … `NWM_FW_B64_8`). The release job decodes
+  them via `port/scripts/decode-nwm-secrets.sh` and stamps the zips `-wifi`.
+  With no secrets set it builds with `ALLOW_NO_WIFI_FW=1`, stamps the zips
+  `-nowifi`, and states in both card READMEs and `RELEASE-INFO.txt` that Wi-Fi
+  will not work.
+- **Publishing:** Actions artifacts only (14-day retention). No tag, rolling
+  pre-release or dated release is created without explicit authorization.
+- **Local use:** after downloading CI artifacts, run
+  `bash port/scripts/build-release-zips.sh --version VER --artifacts DIR --src ~/p3ds/src`
+  (see `--help` for `--kernel-dir`/`--cm7-dir`/`--cm6-dir`, `--note-file`,
+  `--out` and `--force`). It stages into `<repo>/out` and verifies package
+  checksums, `verify-system-img.py`, FIRM/initramfs equality, installer
+  `SHA256SUMS`, initramfs flavor markers, `unzip -tq` and the final
+  `SHA256SUMS` before writing the two zips.
 
 ## 6. Initramfs
 

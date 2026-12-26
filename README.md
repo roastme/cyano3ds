@@ -83,9 +83,9 @@ into the root of the SD card.
 - **Wi-Fi link stability is unverified on hardware.** The WPA2 handshake
   completes, but the link can drop ~2 s later, before DHCP finishes.
 - No Bluetooth, GPS or telephony.
-- **CM6 known issues:** silent microphone, a "Problem loading widget" toast,
-  a `KeyCharacterMap` log error, and `dbus-daemon` restarting about every
-  5 s. See [docs/CM6.md](docs/CM6.md#known-issues).
+- **CM6 known issues:** silent microphone, a `KeyCharacterMap` log error,
+  and `dbus-daemon` restarting about every 5 s.
+  See [docs/CM6.md](docs/CM6.md#known-issues).
 
 The platform limits behind most of this are collected in
 [docs/SCOPE.md](docs/SCOPE.md).

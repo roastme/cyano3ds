@@ -19,10 +19,18 @@
  * it from a busybox initramfs on the 3DS, where there is no Python, parted or
  * fatresize.
  *
+ * A second mode, -r (recreate), replaces an existing FAT32 + ext4 layout with
+ * a new ext4 size without moving any file: it virtually restores the FAT32
+ * volume to the end of the card, checks that no FAT cluster is lost, then
+ * writes the new FAT32 total-sector count and MBR entries.  As in the fresh
+ * path, it refuses (changing nothing) if a file would be cut off or too little
+ * FAT free space would remain.
+ *
  * Usage:
- *   ctr-part [-n] [-e MIB] [-m MIB] <whole-disk>
+ *   ctr-part [-n] [-r] [-e MIB] [-m MIB] <whole-disk>
  *
  *   -n        dry run: print the plan, write nothing
+ *   -r        recreate the ext4 partition at a different size
  *   -e MIB    ext4 partition size in MiB (default 2048)
  *   -m MIB    free space to keep in the FAT partition (default 512)
  *
@@ -108,6 +116,40 @@ static int write_at(int fd, uint64_t off, const void *buf, size_t len)
 	return 0;
 }
 
+/* Recreating with a larger FAT exposes FAT entries past the old BPB end.
+ * Clear that range in every FAT copy so stale chains cannot reappear. */
+static int clear_fat_tail(int fd, uint64_t p1_start, uint32_t reserved,
+			  uint32_t nfats, uint32_t fatsz, uint32_t bps,
+			  uint64_t from_cl, uint64_t to_cl)
+{
+	uint8_t zeros[4096];
+	uint64_t from = (from_cl + 2) * 4, to = (to_cl + 2) * 4;
+	uint64_t fatsz_bytes = (uint64_t)fatsz * bps;
+	uint32_t copy;
+
+	if (to > fatsz_bytes)
+		return -1;
+	if (to <= from)
+		return 0;
+	memset(zeros, 0, sizeof(zeros));
+	for (copy = 0; copy < nfats; copy++) {
+		uint64_t base = p1_start * SECTOR +
+				((uint64_t)reserved + copy * fatsz) * bps;
+		uint64_t pos = from;
+
+		while (pos < to) {
+			size_t n = (size_t)(to - pos);
+
+			if (n > sizeof(zeros))
+				n = sizeof(zeros);
+			if (write_at(fd, base + pos, zeros, n) < 0)
+				return -1;
+			pos += n;
+		}
+	}
+	return 0;
+}
+
 static int is_fat_type(uint8_t t)
 {
 	return t == 0x01 || t == 0x04 || t == 0x06 ||
@@ -134,27 +176,30 @@ int main(int argc, char **argv)
 	uint64_t ext4_sectors, ext4_mib = 2048, keep_mib = 512;
 	uint64_t p2_start, p2_end, data_start, clusters, new_clusters;
 	uint64_t i, max_used = 0, free_new = 0, next_free = 0xffffffffu;
-	uint64_t min_free_clusters;
+	uint64_t min_free_clusters, restore_sectors, old_tot;
 	uint32_t bps, spc, reserved, nfats, fatsz, tot;
 	uint32_t free_old = 0;
-	int fd, opt, dry = 0, part = -1, npart = 0, bkboot, fsinfo;
+	int fd, opt, dry = 0, recreate = 0, part = -1, npart = 0;
+	int bkboot, fsinfo;
 	char s1[64], s2[64], s3[64];
 
-	while ((opt = getopt(argc, argv, "ne:m:h")) != -1) {
+	while ((opt = getopt(argc, argv, "nre:m:h")) != -1) {
 		switch (opt) {
 		case 'n': dry = 1; break;
+		case 'r': recreate = 1; break;
 		case 'e': ext4_mib = strtoul(optarg, NULL, 0); break;
 		case 'm': keep_mib = strtoul(optarg, NULL, 0); break;
 		default:
 			fprintf(stderr,
-				"usage: %s [-n] [-e ext4-MiB] [-m keep-MiB] <whole-disk>\n",
-				argv[0]);
+				"usage: %s [-n] [-r] [-e ext4-MiB] [-m keep-MiB] "
+				"<whole-disk>\n", argv[0]);
 			return 2;
 		}
 	}
 	if (optind != argc - 1) {
-		fprintf(stderr, "usage: %s [-n] [-e ext4-MiB] [-m keep-MiB] <whole-disk>\n",
-			argv[0]);
+		fprintf(stderr,
+			"usage: %s [-n] [-r] [-e ext4-MiB] [-m keep-MiB] "
+			"<whole-disk>\n", argv[0]);
 		return 2;
 	}
 	disk = argv[optind];
@@ -233,14 +278,19 @@ int main(int argc, char **argv)
 				lin = (int)i;
 		}
 		if (npart == 2 && fat >= 0 && lin >= 0 && lin == fat + 1) {
-			printf("ctr-part: %s already has a FAT32 partition and an "
-				"ext4 partition; nothing to do\n", disk);
-			return 0;
+			if (!recreate) {
+				printf("ctr-part: %s already has a FAT32 partition "
+					"and an ext4 partition; nothing to do\n", disk);
+				return 0;
+			}
+			/* Recreate: work on the FAT slot, replacing entry + 1. */
+			part = fat;
+		} else {
+			fprintf(stderr, "ctr-part: %s has %d partitions; this tool "
+				"expects a single FAT32 partition (or "
+				"already-installed FAT+ext4)\n", disk, npart);
+			return 1;
 		}
-		fprintf(stderr, "ctr-part: %s has %d partitions; this tool expects a "
-			"single FAT32 partition (or already-installed FAT+ext4)\n",
-			disk, npart);
-		return 1;
 	}
 
 	p1_start = le32(mbr + 446 + part * 16 + 8);
@@ -260,7 +310,8 @@ int main(int argc, char **argv)
 	reserved = le16(boot + 0x0e);
 	nfats = boot[0x10];
 	fatsz = le32(boot + 0x24);
-	tot = le32(boot + 0x20);
+	old_tot = le32(boot + 0x20);
+	tot = old_tot;
 
 	if (bps < 512 || bps > 4096 || (bps & (bps - 1))) {
 		fprintf(stderr, "ctr-part: unsupported sector size %u\n", bps);
@@ -279,13 +330,29 @@ int main(int argc, char **argv)
 			"(this tool only shrinks FAT32)\n", part + 1);
 		return 1;
 	}
+	if (recreate) {
+		/* Recreate starts from a FAT32 volume restored to the end of
+		 * the card; clusters past the old end are unused and free. */
+		restore_sectors = align_down(disk_sectors, 2048);
+		if (restore_sectors <= p1_start) {
+			fprintf(stderr, "ctr-part: no room to restore FAT32\n");
+			return 1;
+		}
+		restore_sectors -= p1_start;
+		tot = (uint32_t)((restore_sectors * SECTOR) / bps);
+		if ((uint64_t)tot * bps / SECTOR != restore_sectors ||
+		    tot < old_tot) {
+			fprintf(stderr, "ctr-part: FAT32 restore is out of range\n");
+			return 1;
+		}
+	}
 
 	data_start = (uint64_t)reserved + (uint64_t)nfats * fatsz;
-	if (tot <= data_start) {
+	if (old_tot <= data_start) {
 		fprintf(stderr, "ctr-part: FAT has no data area\n");
 		return 1;
 	}
-	clusters = (tot - data_start) / spc;
+	clusters = (old_tot - data_start) / spc;
 	if (clusters < 1024) {
 		fprintf(stderr, "ctr-part: FAT has only %llu clusters\n",
 			(unsigned long long)clusters);
@@ -339,7 +406,8 @@ int main(int argc, char **argv)
 	p1_new_sectors = p2_start - p1_new_start;
 	p1_new_tot = (p1_new_sectors * SECTOR) / bps;
 	if (p1_new_tot > tot) {
-		fprintf(stderr, "ctr-part: new FAT would be larger than the old one\n");
+		fprintf(stderr, "ctr-part: new FAT would be larger than the "
+			"available card space\n");
 		free(fat);
 		return 1;
 	}
@@ -371,12 +439,23 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	for (i = 2; i < new_clusters + 2; i++) {
-		uint32_t v = le32(fat + i * 4) & 0x0fffffffu;
+		/* In recreate mode the restored tail beyond the old FAT end has
+		 * no entries in `fat`: those clusters are all free. */
+		uint32_t v = (i < clusters + 2) ?
+			(le32(fat + i * 4) & 0x0fffffffu) : 0;
+
 		if (v == 0) {
 			free_new++;
 			if (next_free == 0xffffffffu)
 				next_free = i;
 		}
+	}
+	if (recreate && new_clusters > clusters &&
+	    (new_clusters + 2) * 4 > (uint64_t)fatsz * bps) {
+		fprintf(stderr, "ctr-part: the FAT32 table is too small to "
+			"address the restored volume; refusing to recreate\n");
+		free(fat);
+		return 1;
 	}
 	min_free_clusters = (keep_mib * (1024 * 1024 / SECTOR)) / spc;
 	if (free_new < min_free_clusters) {
@@ -393,13 +472,13 @@ int main(int argc, char **argv)
 	mib(s1, sizeof(s1), p1_new_sectors);
 	mib(s2, sizeof(s2), ext4_sectors);
 	mib(s3, sizeof(s3), (uint64_t)free_old * spc);
-	printf("ctr-part: %s\n", disk);
+	printf("ctr-part: %s%s\n", disk, recreate ? " (recreate)" : "");
 	printf("  card:        %.1f MiB (%llu sectors)\n",
 	       (double)disk_sectors * SECTOR / (1024.0 * 1024.0),
 	       (unsigned long long)disk_sectors);
 	printf("  FAT32:       partition %d, LBA %llu, %s (was %.1f MiB)\n",
 	       part + 1, (unsigned long long)p1_new_start, s1,
-	       (double)tot * bps / (1024.0 * 1024.0));
+	       (double)old_tot * bps / (1024.0 * 1024.0));
 	printf("  FAT clusters: %llu total, highest allocated %llu, %llu free\n",
 	       (unsigned long long)clusters, (unsigned long long)max_used,
 	       (unsigned long long)free_old);
@@ -419,8 +498,16 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
-	/* 1. Shrink the FAT volume.  The FAT tables stay where they are; only the
-	 *    volume's total sector count (and the free-space hints) change. */
+	/* 1. Shrink (or recreate) the FAT volume.  The FAT tables stay where they
+	 *    are; only the newly exposed tail (on recreate) and the volume's total
+	 *    sector count / free-space hints change. */
+	if (recreate && clear_fat_tail(fd, p1_start, reserved, nfats, fatsz, bps,
+				       clusters, new_clusters) < 0) {
+		fprintf(stderr, "ctr-part: cannot clear FAT tail: %s\n",
+			strerror(errno));
+		free(fat);
+		return 1;
+	}
 	put32(boot + 0x20, (uint32_t)p1_new_tot);
 	if (write_at(fd, p1_start * SECTOR, boot, sizeof(boot)) < 0) {
 		fprintf(stderr, "ctr-part: cannot write FAT boot sector: %s\n",

@@ -5,7 +5,7 @@
 #        defaults: $HOME/p3ds/src  <repo>/out
 #
 # Produces <out>/installer/:
-#   initramfs.cpio.gz                 the installer /init + busybox + ctr-part
+#   initramfs.cpio.gz                 the installer /init + busybox + helpers
 #   ext4-<MiB>.img.gz                 empty ext4 filesystem, one per offered size
 #   ext4.img.gz                       copy of the default (EXT4_MIB) image
 #   *.img.gz.idx                      blocked-gzip indexes (parallel inflate)
@@ -113,6 +113,8 @@ EXT4_SIZES="${NORM# }"
 	die "port/installer/install-progress.c is missing"
 [ -f "$PORT/installer/install-menu.c" ] || \
 	die "port/installer/install-menu.c is missing"
+[ -f "$PORT/installer/partmgr.c" ] || \
+	die "port/installer/partmgr.c is missing"
 command -v arm-linux-gnueabi-gcc >/dev/null || die "arm-linux-gnueabi-gcc is not on PATH"
 command -v mke2fs >/dev/null || die "mke2fs is not on PATH"
 command -v cpio >/dev/null || die "cpio is not on PATH"
@@ -155,10 +157,15 @@ chmod 0755 "$ROOT/bin/ctr-part"
 arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
 	-o "$ROOT/bin/install-progress" "$PORT/installer/install-progress.c"
 chmod 0755 "$ROOT/bin/install-progress"
-# Size chooser shown before the card is touched (see install-menu.c).
+# Console prompts: size chooser, boot mode, partition-manager menu and
+# destructive-action confirmations (see install-menu.c).
 arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
 	-o "$ROOT/bin/install-menu" "$PORT/installer/install-menu.c"
 chmod 0755 "$ROOT/bin/install-menu"
+# Partition-manager inspection and FAT32 restore helper (see partmgr.c).
+arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
+	-o "$ROOT/bin/partmgr" "$PORT/installer/partmgr.c"
+chmod 0755 "$ROOT/bin/partmgr"
 
 ( cd "$ROOT" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 ) \
 	> "$INST/initramfs.cpio.gz"
@@ -365,6 +372,25 @@ boot is still available for bring-up with a file CYANO3DS/allow-fat-boot, but
 A re-run keeps /data and refreshes /system.  The installer refuses to shrink
 if a file lives in the part that would be cut off, or if less than 512 MiB
 would remain free on FAT; free space and run it again.
+
+Partition manager: press B at the first prompt ("Boot which mode?") or put an
+empty CYANO3DS/partition-manager file on the card to enter it directly.  It
+prints the card size, MBR entries, FAT32 free space, ext4 size/usage and the
+read-only ext4 check result, then offers:
+
+  Verify card checksums       check every file in installer/SHA256SUMS
+  Refresh /system             update /system, keep /data (the normal update path)
+  Check ext4 (read-only)      superblock + group descriptors; nothing written
+  Wipe / reformat ext4        erase /system and /data, reinstall both
+  Recreate ext4 at size       choose a shipped size, delete + recreate ext4
+  Delete ext4 partition      remove ext4 and restore FAT32 to the full card
+  Power off
+
+UP/DOWN choose, A runs the highlighted action, B or a timeout exits.  Every
+destructive action asks for its own A confirmation and times out to "cancel".
+Data-preserving ext4 grow/shrink is not supported: wipe, recreate and delete
+lose /data.  The on-device check is read-only; for a full e2fsck -fn / -fy,
+copy the card or partition 2 to a PC.  Log: CYANO3DS/partmgr.log.
 
 Log: CYANO3DS/install.log on the FAT partition.
 TXT

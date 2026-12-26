@@ -31,6 +31,16 @@
 #   CYANO3DS/install-skip-verify do not check SHA256SUMS (bring-up only)
 #   CYANO3DS/install-full-write  write every byte of the image, not just
 #                                the non-zero blocks
+#   CYANO3DS/partition-manager   enter partition-manager mode directly (B at
+#                                the boot mode prompt selects it interactively)
+#
+# Partition-manager mode (B at the boot prompt, or the marker above) shares the
+# card with the install flow but never falls through to it.  It prints a card
+# status report (card size, MBR entries, FAT free, ext4 usage, read-only ext4
+# check) and offers: verify checksums, refresh /system keeping /data, check
+# ext4 read-only, wipe/reformat ext4, delete/recreate ext4 at a chosen size,
+# delete ext4, and power off.  Every destructive action requires an explicit A
+# confirmation and times out to "cancel".  Its log is CYANO3DS/partmgr.log.
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
@@ -40,6 +50,7 @@ LOG=""
 SDDEV=""
 PART2=""
 WHOLE=""
+PM_MODE=0
 
 # Default ext4 size and the sizes this installer directory ships an image for.
 # Both are substituted by build-installer.sh from EXT4_MIB / EXT4_SIZES, the
@@ -48,6 +59,7 @@ WHOLE=""
 # the CM7 one.
 EXT4_MIB=@@EXT4_MIB@@
 EXT4_SIZES="@@EXT4_SIZES@@"
+EXT4_DEFAULT=$EXT4_MIB
 EXT4_SECTORS=0
 IMG_BYTES=0
 IMG=""
@@ -77,6 +89,9 @@ die()
 {
 	say "ERROR: $*"
 	sync
+	# In partition-manager mode each action runs in a subshell, so an error
+	# returns to the menu instead of powering off the console.
+	[ "$PM_MODE" = 1 ] && exit 99
 	sleep 5
 	poweroff -f 2>/dev/null
 	while :; do sleep 3600; done
@@ -146,6 +161,370 @@ verify_rel()
 	VERIFIED="$VERIFIED $rel"
 	say "  ok $rel"
 	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Shared pieces used by the install flow and by partition-manager actions.
+# ---------------------------------------------------------------------------
+mnt_sd_mounted()
+{
+	grep -q ' /mnt/sd ' /proc/mounts 2>/dev/null
+}
+
+# Wait for the kernel to publish $PART2 after an MBR rewrite.
+wait_for_part2()
+{
+	i=0
+	while [ ! -b "$PART2" ] && [ "$i" -lt 10 ]; do
+		sleep 1
+		i=$((i + 1))
+	done
+	if [ ! -b "$PART2" ]; then
+		partprobe "$WHOLE" 2>/dev/null
+		i=0
+		while [ ! -b "$PART2" ] && [ "$i" -lt 10 ]; do
+			sleep 1
+			i=$((i + 1))
+		done
+	fi
+	if [ ! -b "$PART2" ]; then
+		# The kernel may know the partition but devtmpfs has no node yet.
+		DEV=$(cat "/sys/class/block/${PART2##*/}/dev" 2>/dev/null)
+		if [ -n "$DEV" ]; then
+			set -- $DEV
+			mknod "$PART2" b "$1" "$2" 2>/dev/null
+		fi
+	fi
+	[ -b "$PART2" ]
+}
+
+# Size and shipped image for the current ext4 partition (refresh / wipe).
+pm_prep_image()
+{
+	# After `delete`, the kernel may still have a stale $PART2 node: trust
+	# the MBR, not /sys, when deciding whether an ext4 partition exists.
+	/bin/partmgr info "$WHOLE" | grep -q '^MBR .* ext4 ' || \
+		die "no ext4 partition on $WHOLE; run the installer or recreate ext4 first"
+	SECTORS=$(cat "/sys/class/block/${PART2##*/}/size" 2>/dev/null)
+	[ -n "$SECTORS" ] || SECTORS=$(blockdev --getsz "$PART2" 2>/dev/null)
+	[ -n "$SECTORS" ] || die "cannot read the size of $PART2"
+	EXT4_MIB=$((SECTORS / 2048))
+	EXT4_SECTORS=$((EXT4_MIB * 2048))
+	IMG_BYTES=$((EXT4_MIB * 1048576))
+	if [ -f "/mnt/sd/installer/ext4-$EXT4_MIB.img.gz" ]; then
+		IMG="/mnt/sd/installer/ext4-$EXT4_MIB.img.gz"
+	elif [ "$EXT4_MIB" = "$EXT4_DEFAULT" ] && \
+	     [ -f /mnt/sd/installer/ext4.img.gz ]; then
+		IMG=/mnt/sd/installer/ext4.img.gz
+	else
+		die "installer/ has no ext4-${EXT4_MIB}.img.gz for the ${EXT4_MIB} MiB partition; use the installer directory that created it"
+	fi
+}
+
+# Checksums for the release files that an image write or /system refresh uses.
+verify_write_inputs()
+{
+	verify_rel installer/production-initramfs.cpio.gz || \
+		die "installer/production-initramfs.cpio.gz is missing"
+	verify_rel android/system.img || \
+		die "android/system.img is missing"
+	if [ -n "${IMG:-}" ]; then
+		verify_rel "installer/${IMG##*/}" || \
+			die "installer/${IMG##*/} is missing"
+		verify_rel "installer/${IMG##*/}.idx" || true
+	fi
+}
+
+# Verify every entry in installer/SHA256SUMS.
+pm_verify()
+{
+	[ -f "$SUMS" ] || die "$SUMS is missing"
+	COUNT=0
+	while read -r HASH REL; do
+		case "$HASH" in ''|'#'*) continue ;; esac
+		[ -n "$REL" ] || continue
+		COUNT=$((COUNT + 1))
+		verify_rel "$REL" || \
+			say "WARNING: $REL is listed in SHA256SUMS but missing on the card"
+	done < "$SUMS"
+	say "checksums: $COUNT checked, all present files match"
+}
+
+# Decompress straight into $PART2: one pass instead of gzip -t + gunzip.
+# install-progress seeks over the zero chunks (EXT4_BG_*_UNINIT lets ext4
+# rebuild the bitmaps itself), or writes every byte with install-full-write.
+# Parallel blocked-gzip inflate uses the .idx sidecar when the console has
+# more than one core; otherwise the single-stream pipeline runs.
+write_ext4_image()
+{
+	[ -n "$IMG" ] || \
+		die "installer/ has no ext4-${EXT4_MIB}.img.gz for the existing ${EXT4_MIB} MiB partition; use the installer directory that created it"
+	FULL=""
+	[ -e /mnt/sd/CYANO3DS/install-full-write ] && FULL="-f"
+	if [ -n "$FULL" ]; then
+		step "writing the ext4 image (${EXT4_MIB} MiB, full write)"
+	else
+		step "writing the ext4 image (${EXT4_MIB} MiB)"
+	fi
+	NCPU=1
+	if [ -r /sys/devices/system/cpu/online ]; then
+		ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null)
+		case "$ONLINE" in
+			*-*) NCPU=$(( ${ONLINE##*-} - ${ONLINE%%-*} + 1 )) ;;
+			''|*[!0-9]*) NCPU=1 ;;
+			*) NCPU=$((ONLINE + 1)) ;;
+		esac
+	fi
+	case "$NCPU" in ''|*[!0-9]*) NCPU=1 ;; esac
+	[ "$NCPU" -ge 1 ] && [ "$NCPU" -le 8 ] || NCPU=1
+
+	RC=0
+	if [ "$NCPU" -gt 1 ] && [ -f "$IMG.idx" ]; then
+		say "writing the ext4 image in parallel ($NCPU cores, blocked gzip)"
+		rm -f /tmp/chunk.*.rc /tmp/chunk.*
+		NJOBS=0
+		while read M ROFF COFF CLEN ZERO RLEN; do
+			case "$M" in ''|'#'*) continue ;; esac
+			if [ "$ZERO" = 1 ] && [ -z "$FULL" ]; then
+				continue
+			fi
+			(
+				tail -c +$((COFF + 1)) "$IMG" 2>/dev/null \
+				  | head -c "$CLEN" 2>/dev/null \
+				  | gunzip -c > "/tmp/chunk.$M" 2>/dev/null
+				# $? is only gunzip's (no pipefail in busybox sh): a
+				# failing tail/head shows up as a short chunk, so the
+				# inflated size must match the index's raw length.
+				if [ $? -ne 0 ] || \
+				   [ "$(stat -c %s "/tmp/chunk.$M" 2>/dev/null)" != "$RLEN" ]; then
+					echo 1 > "/tmp/chunk.$M.rc"
+				else
+					dd if="/tmp/chunk.$M" of="$PART2" \
+					  bs=1048576 seek=$((ROFF / 1048576)) \
+					  conv=notrunc 2>/dev/null
+					echo $? > "/tmp/chunk.$M.rc"
+				fi
+				rm -f "/tmp/chunk.$M"
+			) &
+			NJOBS=$((NJOBS + 1))
+			if [ "$NJOBS" -ge "$NCPU" ]; then
+				wait
+				NJOBS=0
+				for f in /tmp/chunk.*.rc; do
+					[ -e "$f" ] || continue
+					[ "$(cat "$f" 2>/dev/null)" = 0 ] || RC=1
+					rm -f "$f"
+				done
+			fi
+		done < "$IMG.idx"
+		[ "$NJOBS" -gt 0 ] && wait
+		for f in /tmp/chunk.*.rc; do
+			[ -e "$f" ] || continue
+			[ "$(cat "$f" 2>/dev/null)" = 0 ] || RC=1
+			rm -f "$f"
+		done
+		rm -f /tmp/chunk.*
+		if [ "$RC" -ne 0 ]; then
+			die "writing the ext4 image failed (parallel inflate); run the installer again"
+		fi
+	else
+		rm -f /tmp/ext4-img.bad
+		( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \
+			/bin/install-progress $FULL write "$PART2" ext4 "$IMG_BYTES"
+		RC=$?
+		if [ "$RC" -ne 0 ] || [ -f /tmp/ext4-img.bad ]; then
+			die "writing the ext4 image failed (rc=$RC); run the installer again"
+		fi
+	fi
+	sync
+}
+
+# Mount $PART2, copy the loop-mounted /system image into it, and create or keep
+# /data.  This is the shared "refresh /system keeping /data" update path.
+refresh_system()
+{
+	if ! mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
+		die "cannot mount the ext4 filesystem on $PART2 (corrupt image or write error); run the installer again"
+	fi
+	say "ext4 mounted on /mnt/ext4"
+	[ -f /mnt/sd/android/system.img ] || die "/mnt/sd/android/system.img is missing"
+	mount -o loop,ro -t ext4 /mnt/sd/android/system.img /mnt/system \
+		|| die "cannot mount android/system.img"
+	SYS_TOTAL=$(/bin/install-progress size /mnt/system 2>/dev/null)
+	step "copying /system into the ext4 partition ($(( ${SYS_TOTAL:-0} / 1048576 )) MiB)"
+	rm -rf /mnt/ext4/system
+	mkdir -p /mnt/ext4/system
+	# cp -a cannot report progress; watch the destination tree instead.
+	/bin/install-progress watch /mnt/ext4/system "${SYS_TOTAL:-0}" system &
+	WPID=$!
+	cp -a /mnt/system/. /mnt/ext4/system/ 2>/tmp/cp.log
+	RC=$?
+	kill "$WPID" 2>/dev/null
+	[ "$RC" -eq 0 ] || { cat /tmp/cp.log; die "copying /system failed (rc=$RC)"; }
+	umount /mnt/system 2>/dev/null
+	sync
+	[ -x /mnt/ext4/system/bin/app_process ] \
+		|| die "/system/bin/app_process is missing after the copy"
+
+	step "/data"
+	if [ ! -d /mnt/ext4/data ]; then
+		mkdir -p /mnt/ext4/data
+		# A present-but-unmountable or uncopyable seed is fatal: silently
+		# skipping it used to print "install complete" over an empty /data.
+		# A missing data.img is fine - the seed is normally empty here.
+		if [ -f /mnt/sd/android/data.img ]; then
+			mount -o loop,ro -t ext4 /mnt/sd/android/data.img /mnt/data \
+				2>/dev/null \
+				|| die "cannot mount android/data.img to seed /data; run the installer again"
+			say "seeding /data from android/data.img"
+			cp -a /mnt/data/. /mnt/ext4/data/ 2>/tmp/cp-data.log \
+				|| { cat /tmp/cp-data.log; \
+				     umount /mnt/data 2>/dev/null; \
+				     die "seeding /data from android/data.img failed; run the installer again"; }
+			umount /mnt/data 2>/dev/null
+		else
+			say "no android/data.img; starting with an empty /data"
+		fi
+		chown 1000:1000 /mnt/ext4/data 2>/dev/null
+		chmod 0771 /mnt/ext4/data 2>/dev/null
+	else
+		say "existing /data kept"
+	fi
+}
+
+install_prod_initramfs()
+{
+	step "installing linux/initramfs.cpio.gz"
+	mkdir -p /mnt/sd/linux
+	if [ -f /mnt/sd/linux/initramfs.cpio.gz ] && \
+	   [ ! -f /mnt/sd/linux/initramfs.cpio.gz.pre-ext4 ]; then
+		cp -p /mnt/sd/linux/initramfs.cpio.gz \
+		      /mnt/sd/linux/initramfs.cpio.gz.pre-ext4 2>/dev/null
+	fi
+	cp -f "$PROD_INIT" /mnt/sd/linux/initramfs.cpio.gz.tmp \
+		|| die "cannot write linux/initramfs.cpio.gz.tmp"
+	mv -f /mnt/sd/linux/initramfs.cpio.gz.tmp /mnt/sd/linux/initramfs.cpio.gz \
+		|| die "cannot replace linux/initramfs.cpio.gz"
+}
+
+# ---------------------------------------------------------------------------
+# Partition-manager actions.  Each runs in a subshell so die() returns to the
+# menu; every destructive action has already passed its A/B confirmation.
+# ---------------------------------------------------------------------------
+pm_action_refresh()
+{
+	ANS=$(/bin/install-menu --ask-refresh --timeout 30)
+	[ "$ANS" = refresh ] || { say "cancelled; the card was not changed"; return 0; }
+	/bin/partmgr check "$WHOLE" || \
+		die "ext4 check failed; refusing to refresh /system"
+	IMG=""
+	verify_write_inputs
+	refresh_system
+	install_prod_initramfs
+	say "refresh complete; /data kept"
+}
+
+pm_action_wipe()
+{
+	pm_prep_image
+	ANS=$(/bin/install-menu --ask-wipe "$EXT4_MIB" --timeout 30)
+	[ "$ANS" = wipe ] || { say "cancelled; the card was not changed"; return 0; }
+	verify_write_inputs
+	write_ext4_image
+	refresh_system
+	install_prod_initramfs
+	say "wipe complete; /system refreshed and /data reset"
+}
+
+pm_action_recreate()
+{
+	SHIPPED=""
+	for s in $EXT4_SIZES; do
+		[ -f "/mnt/sd/installer/ext4-$s.img.gz" ] && SHIPPED="$SHIPPED $s"
+	done
+	[ -n "$SHIPPED" ] || die "installer/ ships no ext4 images"
+	SIZE=$(/bin/install-menu --default "$EXT4_DEFAULT" --timeout 30 $SHIPPED)
+	[ -n "$SIZE" ] || SIZE=$EXT4_DEFAULT
+	ANS=$(/bin/install-menu --ask-recreate "$SIZE" --timeout 30)
+	[ "$ANS" = recreate ] || { say "cancelled; the card was not changed"; return 0; }
+
+	IMG="/mnt/sd/installer/ext4-$SIZE.img.gz"
+	EXT4_MIB=$SIZE
+	EXT4_SECTORS=$((SIZE * 2048))
+	IMG_BYTES=$((SIZE * 1048576))
+	verify_write_inputs
+
+	unmount_sd
+	/bin/ctr-part -r -e "$SIZE" -m 512 "$WHOLE"
+	RC=$?
+	mount_sd
+	LOG=/mnt/sd/CYANO3DS/partmgr.log
+	[ "$RC" -eq 0 ] || \
+		die "ctr-part recreate failed (rc=$RC); the card was not changed"
+	wait_for_part2 || \
+		die "partition table updated but $PART2 is not present; reboot and retry"
+	write_ext4_image
+	refresh_system
+	install_prod_initramfs
+	say "recreate complete; ext4 is ${SIZE} MiB"
+}
+
+pm_action_delete()
+{
+	ANS=$(/bin/install-menu --ask-delete --timeout 30)
+	[ "$ANS" = delete ] || { say "cancelled; the card was not changed"; return 0; }
+	unmount_sd
+	/bin/partmgr delete --yes "$WHOLE"
+	RC=$?
+	mount_sd
+	LOG=/mnt/sd/CYANO3DS/partmgr.log
+	[ "$RC" -eq 0 ] || \
+		die "deleting ext4 failed (rc=$RC); the card was not changed"
+	say "ext4 entry removed; FAT32 restored to the full card"
+	say "ext4 data is unreachable; run the installer to recreate ext4"
+}
+
+run_partmgr()
+{
+	PM_MODE=1
+	mkdir -p /mnt/sd/CYANO3DS
+	LOG=/mnt/sd/CYANO3DS/partmgr.log
+	{
+		echo
+		echo "=== Cyano3DS partition manager $(date 2>/dev/null) ==="
+	} >> "$LOG"
+	say "partition manager mode; FAT: $SDDEV, ext4: $PART2"
+
+	while :; do
+		mnt_sd_mounted || mount_sd || die "cannot mount $SDDEV"
+		LOG=/mnt/sd/CYANO3DS/partmgr.log
+		say "--- card status ---"
+		/bin/partmgr info "$WHOLE" | while IFS= read -r line; do
+			say "$line"
+		done
+		ACT=$(/bin/install-menu --partmgr --timeout 60)
+		case "$ACT" in
+		verify)
+			( pm_verify ) || say "verification failed (rc=$?); card unchanged"
+			;;
+		check)
+			( /bin/partmgr check "$WHOLE" ) || \
+				say "ext4 check reported problems (rc=$?); nothing written"
+			;;
+		refresh) ( pm_action_refresh ) || say "refresh failed (rc=$?)" ;;
+		wipe)    ( pm_action_wipe )    || say "wipe failed (rc=$?)" ;;
+		recreate) ( pm_action_recreate ) || say "recreate failed (rc=$?)" ;;
+		delete)  ( pm_action_delete )  || say "delete failed (rc=$?)" ;;
+		*)
+			say "powering off"
+			sync
+			unmount_sd
+			sync
+			poweroff -f 2>/dev/null
+			while :; do sleep 3600; done
+			;;
+		esac
+	done
 }
 
 # The kernel starts this script as PID 1; /dev, /proc and /sys may already be
@@ -223,6 +602,25 @@ case "$SDDEV" in
 		;;
 esac
 [ -b "$WHOLE" ] || die "whole-disk device $WHOLE is missing"
+
+# --------------------------------------------------------------------------
+# Boot mode.  B at this prompt (or CYANO3DS/partition-manager) enters the
+# partition manager; A or a timeout keeps the original install/update flow.
+# run_partmgr never falls through to the installer.
+# --------------------------------------------------------------------------
+PM=0
+if [ -e /mnt/sd/CYANO3DS/partition-manager ]; then
+	PM=1
+	say "CYANO3DS/partition-manager present; entering partition manager"
+else
+	ANS=$(/bin/install-menu --ask-mode --timeout 30)
+	[ "$ANS" = partmgr ] && PM=1
+fi
+if [ "$PM" = 1 ]; then
+	run_partmgr
+	poweroff -f 2>/dev/null
+	while :; do sleep 3600; done
+fi
 
 # --------------------------------------------------------------------------
 # Choose the partition size before touching the card.  A card that already has
@@ -366,27 +764,7 @@ else
 
 	# Let the kernel re-read the MBR.  ctr-part already tried BLKRRPART; with
 	# the FAT partition unmounted it normally succeeds.
-	i=0
-	while [ ! -b "$PART2" ] && [ "$i" -lt 10 ]; do
-		sleep 1
-		i=$((i + 1))
-	done
-	if [ ! -b "$PART2" ]; then
-		partprobe "$WHOLE" 2>/dev/null
-		i=0
-		while [ ! -b "$PART2" ] && [ "$i" -lt 10 ]; do
-			sleep 1
-			i=$((i + 1))
-		done
-	fi
-	if [ ! -b "$PART2" ]; then
-		# The kernel may know the partition but devtmpfs has no node yet.
-		DEV=$(cat "/sys/class/block/${PART2##*/}/dev" 2>/dev/null)
-		if [ -n "$DEV" ]; then
-			set -- $DEV
-			mknod "$PART2" b "$1" "$2" 2>/dev/null
-		fi
-	fi
+	wait_for_part2 || true
 
 	mount_sd
 	LOG=/mnt/sd/CYANO3DS/install.log
@@ -421,184 +799,21 @@ if mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
 fi
 
 if [ "$NEED_IMAGE" = 1 ]; then
-	[ -n "$IMG" ] || \
-		die "installer/ has no ext4-${EXT4_MIB}.img.gz for the existing ${EXT4_MIB} MiB partition; use the installer directory that created it"
-	# Decompress straight into the partition: one pass over the image
-	# instead of `gzip -t` followed by `gunzip` (each pass is minutes of
-	# CPU on the 3DS).  A corrupt archive is caught by the flag file and by
-	# the mount below; a re-run always rewrites the image.
-	#
-	# install-progress seeks over the zero chunks instead of writing them:
-	# the mkfs image is mostly zero, and every block group beyond the first
-	# is EXT4_BG_*_UNINIT, so ext4 rebuilds the bitmaps itself (verified with
-	# e2fsck against a garbage-filled image).  That turns the write into a
-	# few seconds; the gzip decompression still costs one pass over the whole
-	# image, which is why the partition size matters on the 268 MHz Old 3DS.
-	# A card file CYANO3DS/install-full-write forces a byte-for-byte write.
-	FULL=""
-	[ -e /mnt/sd/CYANO3DS/install-full-write ] && FULL="-f"
-	if [ -n "$FULL" ]; then
-		step "writing the ext4 image (${EXT4_MIB} MiB, full write)"
-	else
-		step "writing the ext4 image (${EXT4_MIB} MiB)"
-	fi
-	# Parallel path: the image is blocked gzip (independent members +
-	# a .idx sidecar, see blocked-gzip.py), all cores online (installer's
-	# own maxcpus-free DTB).  Inflate up to NCPU members at once, each to
-	# its partition offset; all-zero members are skipped unless a full
-	# write was requested - same UNINIT-group argument as install-progress'
-	# zero-skip above.  Only the decompression portion parallelises: the
-	# SD copy that follows remains I/O-bound.  Without an index (an older
-	# installer directory) fall back to the single-stream pipeline.
-	NCPU=1
-	if [ -r /sys/devices/system/cpu/online ]; then
-		ONLINE=$(cat /sys/devices/system/cpu/online 2>/dev/null)
-		case "$ONLINE" in
-			*-*) NCPU=$(( ${ONLINE##*-} - ${ONLINE%%-*} + 1 )) ;;
-			''|*[!0-9]*) NCPU=1 ;;
-			*) NCPU=$((ONLINE + 1)) ;;
-		esac
-	fi
-	case "$NCPU" in ''|*[!0-9]*) NCPU=1 ;; esac
-	[ "$NCPU" -ge 1 ] && [ "$NCPU" -le 8 ] || NCPU=1
-
-	RC=0
-	PARALLEL=0
-	if [ "$NCPU" -gt 1 ] && [ -f "$IMG.idx" ]; then
-		PARALLEL=1
-		say "writing the ext4 image in parallel ($NCPU cores, blocked gzip)"
-		rm -f /tmp/chunk.*.rc /tmp/chunk.*
-		NJOBS=0
-		while read M ROFF COFF CLEN ZERO RLEN; do
-			case "$M" in ''|'#'*) continue ;; esac
-			if [ "$ZERO" = 1 ] && [ -z "$FULL" ]; then
-				continue
-			fi
-			(
-				tail -c +$((COFF + 1)) "$IMG" 2>/dev/null \
-				  | head -c "$CLEN" 2>/dev/null \
-				  | gunzip -c > "/tmp/chunk.$M" 2>/dev/null
-				# $? is only gunzip's (no pipefail in busybox sh): a
-				# failing tail/head shows up as a short chunk, so the
-				# inflated size must match the index's raw length.
-				if [ $? -ne 0 ] || \
-				   [ "$(stat -c %s "/tmp/chunk.$M" 2>/dev/null)" != "$RLEN" ]; then
-					echo 1 > "/tmp/chunk.$M.rc"
-				else
-					dd if="/tmp/chunk.$M" of="$PART2" \
-					  bs=1048576 seek=$((ROFF / 1048576)) \
-					  conv=notrunc 2>/dev/null
-					echo $? > "/tmp/chunk.$M.rc"
-				fi
-				rm -f "/tmp/chunk.$M"
-			) &
-			NJOBS=$((NJOBS + 1))
-			if [ "$NJOBS" -ge "$NCPU" ]; then
-				wait
-				NJOBS=0
-				for f in /tmp/chunk.*.rc; do
-					[ -e "$f" ] || continue
-					[ "$(cat "$f" 2>/dev/null)" = 0 ] || RC=1
-					rm -f "$f"
-				done
-			fi
-		done < "$IMG.idx"
-		[ "$NJOBS" -gt 0 ] && wait
-		for f in /tmp/chunk.*.rc; do
-			[ -e "$f" ] || continue
-			[ "$(cat "$f" 2>/dev/null)" = 0 ] || RC=1
-			rm -f "$f"
-		done
-		rm -f /tmp/chunk.*
-		if [ "$RC" -ne 0 ]; then
-			die "writing the ext4 image failed (parallel inflate); run the installer again"
-		fi
-	else
-		rm -f /tmp/ext4-img.bad
-		( gunzip -c "$IMG" || : > /tmp/ext4-img.bad ) | \
-			/bin/install-progress $FULL write "$PART2" ext4 "$IMG_BYTES"
-		RC=$?
-		if [ "$RC" -ne 0 ] || [ -f /tmp/ext4-img.bad ]; then
-			die "writing the ext4 image failed (rc=$RC); run the installer again"
-		fi
-	fi
-	sync
+	write_ext4_image
 fi
 
-if ! mount -t ext4 -o noatime "$PART2" /mnt/ext4 2>/dev/null; then
-	die "cannot mount the new ext4 filesystem on $PART2 (corrupt image or write error); run the installer again"
-fi
-say "ext4 mounted on /mnt/ext4"
-
 # --------------------------------------------------------------------------
-# 3. /system: copy the loop-mounted image, not the image file, so the ext4
-#    tree can be used without a loop device at every boot.
+# 3 & 4. /system (copied from the loop-mounted image, not the image file) and
+#        /data (seeded on a fresh install, kept on a reinstall).
 # --------------------------------------------------------------------------
-[ -f /mnt/sd/android/system.img ] || die "/mnt/sd/android/system.img is missing"
-mount -o loop,ro -t ext4 /mnt/sd/android/system.img /mnt/system \
-	|| die "cannot mount android/system.img"
-SYS_TOTAL=$(/bin/install-progress size /mnt/system 2>/dev/null)
-step "copying /system into the ext4 partition ($(( ${SYS_TOTAL:-0} / 1048576 )) MiB)"
-rm -rf /mnt/ext4/system
-mkdir -p /mnt/ext4/system
-# cp -a cannot report progress; watch the destination tree instead.
-/bin/install-progress watch /mnt/ext4/system "${SYS_TOTAL:-0}" system &
-WPID=$!
-cp -a /mnt/system/. /mnt/ext4/system/ 2>/tmp/cp.log
-RC=$?
-kill "$WPID" 2>/dev/null
-[ "$RC" -eq 0 ] || { cat /tmp/cp.log; die "copying /system failed (rc=$RC)"; }
-umount /mnt/system 2>/dev/null
-sync
-[ -x /mnt/ext4/system/bin/app_process ] \
-	|| die "/system/bin/app_process is missing after the copy"
-
-# --------------------------------------------------------------------------
-# 4. /data.  On a fresh install seed it from android/data.img (usually empty);
-#    on a reinstall leave the existing data alone.
-# --------------------------------------------------------------------------
-step "/data"
-if [ ! -d /mnt/ext4/data ]; then
-	mkdir -p /mnt/ext4/data
-	# A present-but-unmountable or uncopyable seed is fatal (as the
-	# /system copy above): silently skipping it used to print "install
-	# complete" over an empty /data.  A missing data.img is fine - the
-	# seed is normally empty here.
-	if [ -f /mnt/sd/android/data.img ]; then
-		mount -o loop,ro -t ext4 /mnt/sd/android/data.img /mnt/data \
-			2>/dev/null \
-			|| die "cannot mount android/data.img to seed /data; run the installer again"
-		say "seeding /data from android/data.img"
-		cp -a /mnt/data/. /mnt/ext4/data/ 2>/tmp/cp-data.log \
-			|| { cat /tmp/cp-data.log; \
-			     umount /mnt/data 2>/dev/null; \
-			     die "seeding /data from android/data.img failed; run the installer again"; }
-		umount /mnt/data 2>/dev/null
-	else
-		say "no android/data.img; starting with an empty /data"
-	fi
-	chown 1000:1000 /mnt/ext4/data 2>/dev/null
-	chmod 0771 /mnt/ext4/data 2>/dev/null
-else
-	say "existing /data kept"
-fi
+refresh_system
 
 # --------------------------------------------------------------------------
 # 5. The normal boot stage.  The installer FIRM loads its own initramfs from
 #    installer/, so linux/initramfs.cpio.gz is normally already the production
 #    one; this also repairs the swap-it-manually case.
 # --------------------------------------------------------------------------
-step "installing linux/initramfs.cpio.gz"
-mkdir -p /mnt/sd/linux
-if [ -f /mnt/sd/linux/initramfs.cpio.gz ] && \
-   [ ! -f /mnt/sd/linux/initramfs.cpio.gz.pre-ext4 ]; then
-	cp -p /mnt/sd/linux/initramfs.cpio.gz \
-	      /mnt/sd/linux/initramfs.cpio.gz.pre-ext4 2>/dev/null
-fi
-cp -f "$PROD_INIT" /mnt/sd/linux/initramfs.cpio.gz.tmp \
-	|| die "cannot write linux/initramfs.cpio.gz.tmp"
-mv -f /mnt/sd/linux/initramfs.cpio.gz.tmp /mnt/sd/linux/initramfs.cpio.gz \
-	|| die "cannot replace linux/initramfs.cpio.gz"
+install_prod_initramfs
 
 say "install complete"
 say "  FAT:  $SDDEV (first, still visible to the 3DS)"

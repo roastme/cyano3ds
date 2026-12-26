@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""GitHub Actions structure: frequent CM6/CM7 builds, split build/package.
+"""GitHub Actions structure: reusable CM6/CM7 builds, canary owns triggers.
 
 The workflows are the standard build path, so their shape is part of the
-contract: workflow_dispatch + nightly schedule + path-filtered push on
-main/patch, per-flavor per-ref concurrency with cancel-in-progress, a build
-job (sync -> port -> fail-fast scan-cm-source.py -> compile, product tree +
+contract: cm6.yml/cm7.yml are workflow_call + workflow_dispatch only (no
+push/schedule, so a push never starts duplicate standalone builds), while
+canary.yml owns the nightly schedule + path-filtered push on main/patch and
+calls kernel.yml/cm6.yml/cm7.yml plus a release job.  Each flavor workflow
+has per-flavor per-ref concurrency with cancel-in-progress, a build job
+(sync -> port -> fail-fast scan-cm-source.py -> compile, product tree +
 logs uploaded with if: always()) and a package job (needs: build; fresh
 checkout, product tree reconstructed, verify-only build-cm*-source.sh,
 explicit read-only verify-system-img.py, verification log + SHA256SUMS).
@@ -29,7 +32,7 @@ DELETED_REFS = (
 FLAVORS = {
     "cm7": {
         "file": "cm7.yml", "rootless": "cm7-rootless.sh",
-        "build_src": "build-cm7-source.sh", "cron": "0 2 * * *",
+        "build_src": "build-cm7-source.sh",
         "product": "out/target/product/nintendo3ds",
         "android_out": "out/android/", "init_out": "out/cm7-init/",
         "system_img": "out/android/system.img",
@@ -37,7 +40,7 @@ FLAVORS = {
     },
     "cm6": {
         "file": "cm6.yml", "rootless": "cm6-rootless.sh",
-        "build_src": "build-cm6-source.sh", "cron": "30 2 * * *",
+        "build_src": "build-cm6-source.sh",
         "product": "out/target/product/ctr",
         "android_out": "out/cm6/android/", "init_out": "out/cm6-init/",
         "system_img": "out/cm6/android/system.img",
@@ -64,18 +67,19 @@ for flavor, cfg in FLAVORS.items():
             jobs = doc.get("jobs", {}) if isinstance(doc, dict) else {}
             check("build" in jobs and "package" in jobs,
                   f"{cfg['file']}: YAML jobs are not split into build/package")
+            on = doc.get("on", doc.get(True, {})) if isinstance(doc, dict) else {}
+            check(isinstance(on, dict) and
+                  set(on) == {"workflow_call", "workflow_dispatch"},
+                  f"{cfg['file']}: triggers must be workflow_call + workflow_dispatch only")
         except Exception as e:  # noqa: BLE001 - report as a test failure
             check(False, f"{cfg['file']}: invalid YAML: {e}")
 
-    # Triggers: manual, nightly, and path-filtered push on the integration
-    # branches. Host checks (ci.yml) still run on every push/PR.
+    # Triggers: reusable + manual dispatch only.  canary.yml owns the nightly
+    # schedule and path-filtered push, so a push never starts duplicate runs.
+    check("workflow_call:" in text, f"{cfg['file']}: no workflow_call trigger")
     check("workflow_dispatch:" in text, f"{cfg['file']}: no workflow_dispatch trigger")
-    check(f'cron: "{cfg["cron"]}"' in text,
-          f"{cfg['file']}: nightly schedule missing or changed")
-    check("push:" in text and "- main" in text and "- patch" in text,
-          f"{cfg['file']}: push trigger does not cover main and patch")
-    check("port/**" in text and ".github/workflows/**" in text,
-          f"{cfg['file']}: push paths do not cover port/** + .github/workflows/**")
+    check("schedule:" not in text and "push:" not in text,
+          f"{cfg['file']}: push/schedule triggers must live in canary.yml only")
 
     # Per-flavor, per-ref concurrency; a newer run cancels the stale one.
     check(f"group: {flavor}-${{{{ github.ref }}}}" in text,
@@ -195,6 +199,37 @@ if ci.is_file():
           "ci.yml initramfs job lost its minimal cm7-init fixture")
     for bad in DELETED_REFS:
         check(bad not in text, f"ci.yml still references {bad}")
+
+# canary.yml: sole push/nightly entry point; calls the reusable workflows and
+# assembles the release zips (artifacts only, no publishing).
+canary = WORKFLOWS / "canary.yml"
+check(canary.is_file(), ".github/workflows/canary.yml is missing")
+if canary.is_file():
+    text = read(canary)
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+            on = doc.get("on", doc.get(True, {})) if isinstance(doc, dict) else {}
+            check(isinstance(on, dict) and
+                  set(on) == {"workflow_dispatch", "schedule", "push"},
+                  "canary.yml: must own workflow_dispatch + schedule + push")
+        except Exception as e:  # noqa: BLE001 - report as a test failure
+            check(False, f"canary.yml: invalid YAML: {e}")
+    check("workflow_dispatch:" in text and "schedule:" in text and "push:" in text,
+          "canary.yml: lost manual/nightly/push triggers")
+    check("push:" in text and "- main" in text and "- patch" in text,
+          "canary.yml: push trigger does not cover main and patch")
+    check("port/**" in text and ".github/workflows/**" in text,
+          "canary.yml: push paths do not cover port/** + .github/workflows/**")
+    check("group: canary-${{ github.ref }}" in text,
+          "canary.yml: concurrency group must not collide with the called workflows")
+    for called in ("kernel.yml", "cm7.yml", "cm6.yml"):
+        check(f"uses: ./.github/workflows/{called}" in text,
+              f"canary.yml: does not call {called}")
+    check("build-release-zips.sh" in text and "retention-days: 14" in text,
+          "canary.yml: release job or 14-day artifact retention missing")
+    for bad in DELETED_REFS:
+        check(bad not in text, f"canary.yml still references {bad}")
 
 # CM9 is parked: no CM9 workflow may appear (host tests only).
 check(not (WORKFLOWS / "cm9.yml").exists(),

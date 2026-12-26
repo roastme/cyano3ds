@@ -1,10 +1,11 @@
 # CM6 (CyanogenMod 6 / Android 2.2 "Froyo") source build on GitHub Actions,
 # for the Old 3DS / 2DS.
 #
-# This is a normal, frequent build path (not a rare manual event): it runs on
-# a nightly schedule, on pushes to main/patch that touch port/** or the
-# workflows, and on manual workflow_dispatch.  It calls the port's own script,
-# port/scripts/cm6-rootless.sh, so CI runs exactly what a local build runs.
+# This is a reusable build path: canary.yml owns the nightly schedule and
+# path-filtered pushes to main/patch and calls this workflow via
+# workflow_call; it can also be run standalone via manual workflow_dispatch.
+# It calls the port's own script, port/scripts/cm6-rootless.sh, so CI runs
+# exactly what a local build runs.
 #
 # Differences from CM7 that matter here:
 #   * the chroot is i386 Ubuntu 12.04 (Froyo's host tools are 32-bit only), so the
@@ -35,23 +36,15 @@
 #
 # Manual trigger:  gh workflow run cm6.yml --ref main
 #
-# These workflows produce the Android side only (packaged images + the
-# cm6-init/ boot stage).  A complete card tree still needs the kernel, DTB,
-# FIRM, ARM9 firmware and initramfs from the local/other build stages.
+# This workflow produces the Android side only (packaged images + the
+# cm6-init/ boot stage).  A complete card tree is assembled by canary.yml
+# with the kernel, DTB, FIRM, ARM9 firmware and initramfs.
 
 name: CM6
 
 on:
+  workflow_call:
   workflow_dispatch:
-  schedule:
-    - cron: "30 2 * * *"   # 02:30 UTC nightly
-  push:
-    branches:
-      - main
-      - patch
-    paths:
-      - 'port/**'
-      - '.github/workflows/**'
 
 permissions:
   contents: read

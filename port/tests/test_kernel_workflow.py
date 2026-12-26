@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """GitHub Actions kernel/loader workflow contract.
 
-.github/workflows/kernel.yml is the current kernel build path: it fetches the
-pinned Linux 5.11.22 tarball, applies the linux-3ds delta + Cyano3DS overlay,
-builds the FIRM loader, kernel and DTBs, and asserts the built kernel is
-5.11.22 (never the old 5.11.0-rc1 base) before uploading the artifact.  Push
-paths must cover kernel/port script/test/workflow changes so CI catches them.
+.github/workflows/kernel.yml is a reusable + manual-dispatch kernel build: it
+fetches the pinned Linux 5.11.22 tarball, applies the linux-3ds delta +
+Cyano3DS overlay, builds the FIRM loader, kernel and DTBs, and asserts the
+built kernel is 5.11.22 (never the old 5.11.0-rc1 base) before uploading the
+artifact.  canary.yml owns the push/nightly triggers and calls kernel.yml via
+workflow_call, with push paths covering kernel/port script/test/workflow
+changes so CI catches them.
 """
 import re
 from t3ds import *
@@ -44,30 +46,25 @@ if WF.is_file():
             check(bool(timeouts) and all(0 < t <= 120 for t in timeouts),
                   f"kernel.yml: unexpected build timeout(s): {timeouts}")
 
-            # Triggers: manual dispatch + path-filtered push.  No branch
-            # restriction that would exclude this branch.
-            check(isinstance(on, dict) and "workflow_dispatch" in on,
-                  "kernel.yml: no workflow_dispatch trigger")
-            push = on.get("push", {}) if isinstance(on, dict) else {}
-            check(isinstance(push, dict), "kernel.yml: push trigger is not a mapping")
-            if "branches" in push:
-                check("ext4-installer" in push["branches"],
-                      "kernel.yml: push branches filter excludes ext4-installer")
-            paths = push.get("paths", []) if isinstance(push, dict) else []
-            REQUIRED_PATHS = (
-                "port/kernel/**",
-                "port/scripts/apply-linux3ds-delta.sh",
-                "port/scripts/apply-kernel-port.sh",
-                "port/scripts/build-kernel.sh",
-                "port/scripts/build-loader.sh",
-                "port/scripts/add-*.py",
-                "port/scripts/fix-*.py",
-                "port/pins.sh",
-                "port/tests/**",
-                ".github/workflows/kernel.yml",
-            )
-            for p in REQUIRED_PATHS:
-                check(p in paths, f"kernel.yml: push paths omit {p}")
+            # Triggers: reusable via workflow_call + manual dispatch only;
+            # canary.yml owns push/nightly so a push never starts duplicate runs.
+            check(isinstance(on, dict) and
+                  set(on) == {"workflow_call", "workflow_dispatch"},
+                  "kernel.yml: triggers must be workflow_call + workflow_dispatch only")
+            canary = WF.parent / "canary.yml"
+            check(canary.is_file(), "canary.yml is missing (owns push/nightly triggers)")
+            if canary.is_file():
+                cdoc = yaml.safe_load(read(canary))
+                con = cdoc.get("on", cdoc.get(True, {})) if isinstance(cdoc, dict) else {}
+                push = con.get("push", {}) if isinstance(con, dict) else {}
+                check(isinstance(push, dict), "canary.yml: push trigger is not a mapping")
+                check({"main", "patch"}.issubset(set(push.get("branches", []))),
+                      "canary.yml: push branches must cover main and patch")
+                paths = push.get("paths", [])
+                for p in ("port/**", ".github/workflows/**"):
+                    check(p in paths, f"canary.yml: push paths omit {p}")
+                check("uses: ./.github/workflows/kernel.yml" in read(canary),
+                      "canary.yml: does not call kernel.yml")
 
             # Step order: checkout -> check-deps -> tarball -> delta -> port ->
             # loader -> kernel -> 5.11.22 assert -> upload.
@@ -143,8 +140,11 @@ if WF.is_file():
                 check(bad not in text, f"kernel.yml still references {bad}")
 
     # Text checks that run even without PyYAML.
-    for needle in ("workflow_dispatch:", "push:", "permissions:", "contents: read",
-                   "Linux version 5.11.22", "5.11.0-rc1", "kernelrelease"):
+    for needle in ("workflow_dispatch:", "workflow_call:", "permissions:",
+                   "contents: read", "Linux version 5.11.22", "5.11.0-rc1",
+                   "kernelrelease"):
         check(needle in text, f"kernel.yml text lacks {needle!r}")
+    check("schedule:" not in text and "push:" not in text,
+          "kernel.yml: push/schedule triggers must live in canary.yml only")
 
 done()

@@ -15,7 +15,8 @@
 #   build-loader.sh          clones pinned firm_linux_loader/arm9linuxfw
 #   build-kernel.sh          zImage + both DTBs (+ *-maxcpus1.dtb rollback)
 #
-# Manual trigger (dispatch after pushing the branch):
+# Triggers: reusable via workflow_call (canary.yml owns push/nightly) and
+# manual dispatch:
 #   gh workflow run kernel.yml
 #
 # Note: this proves the SMP tree *compiles*; booting it with hardware-TLS
@@ -25,20 +26,8 @@
 name: Kernel+loader (SMP)
 
 on:
+  workflow_call:
   workflow_dispatch:
-  push:
-    paths:
-      - port/kernel/**
-      - port/scripts/apply-linux3ds-delta.sh
-      - port/scripts/apply-kernel-port.sh
-      - port/scripts/build-kernel.sh
-      - port/scripts/build-loader.sh
-      - port/scripts/add-*.py
-      - port/scripts/fix-*.py
-      - port/scripts/*smp*.py
-      - port/pins.sh
-      - port/tests/**
-      - .github/workflows/kernel.yml
 
 permissions:
   contents: read

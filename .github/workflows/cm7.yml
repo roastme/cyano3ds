@@ -1,9 +1,10 @@
 # CM7.2 (CyanogenMod 7.2, Android 2.3) source build on GitHub Actions.
 #
-# This is a normal, frequent build path (not a rare manual event): it runs on
-# a nightly schedule, on pushes to main/patch that touch port/** or the
-# workflows, and on manual workflow_dispatch.  It calls the port's own script,
-# port/scripts/cm7-rootless.sh, so CI runs exactly what a local build runs:
+# This is a reusable build path: canary.yml owns the nightly schedule and
+# path-filtered pushes to main/patch and calls this workflow via
+# workflow_call; it can also be run standalone via manual workflow_dispatch.
+# It calls the port's own script, port/scripts/cm7-rootless.sh, so CI runs
+# exactly what a local build runs:
 #
 #   tools bootstrap chroot   Ubuntu 12.04 (amd64 + i386 multilib, gcc 4.6,
 #                            OpenJDK 6) in a proot chroot, ~30-45 min the first
@@ -45,23 +46,15 @@
 #   gh workflow run cm7.yml --ref main
 # or Actions -> CM7.2 -> Run workflow.
 #
-# These workflows produce the Android side only (packaged images + the
-# cm7-init/ boot stage).  A complete card tree still needs the kernel, DTB,
-# FIRM, ARM9 firmware and initramfs from the local/other build stages.
+# This workflow produces the Android side only (packaged images + the
+# cm7-init/ boot stage).  A complete card tree is assembled by canary.yml
+# with the kernel, DTB, FIRM, ARM9 firmware and initramfs.
 
 name: CM7.2
 
 on:
+  workflow_call:
   workflow_dispatch:
-  schedule:
-    - cron: "0 2 * * *"   # 02:00 UTC nightly
-  push:
-    branches:
-      - main
-      - patch
-    paths:
-      - 'port/**'
-      - '.github/workflows/**'
 
 permissions:
   contents: read

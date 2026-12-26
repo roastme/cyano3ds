@@ -453,11 +453,19 @@ if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	fi
 	grep -n 'heapsize\|heapgrowth\|heapstart' "$ROOT/default.prop" | sed 's/^/    default.prop: /'
 	grep -n 'ro.secure\|ro.debuggable\|allow.mock\|adb.enable' "$ROOT/default.prop" | sed 's/^/    default.prop: /'
-	# No boot animation: bootanimation software-renders the logo shine on the
-	# one 268 MHz core while system_server is still starting, and keeps its
-	# textures in RAM.  SurfaceFlinger reads this before starting it.
-	grep -q '^debug\.sf\.nobootanimation=' "$ROOT/default.prop" || \
-		printf '\ndebug.sf.nobootanimation=1\n' >> "$ROOT/default.prop"
+	# CM6's /system/bin/bootanimation reads debug.sf.nobootanimation and exits
+	# immediately when it is set, suppressing the boot logo entirely.  Leave it
+	# unset so the stock Android animation plays: with no bootanimation.zip in
+	# the image, the binary falls back to its built-in
+	# images/android-logo-mask.png and -shine.png assets.
+	# CM7's bootanimation checks persist.sys.nobootanimation instead, so the
+	# old flag has no effect there; keep it for the other flavors.
+	if [ "$ANDROID_FLAVOR" = cm6 ]; then
+		sed -i '/^debug\.sf\.nobootanimation=/d' "$ROOT/default.prop"
+	else
+		grep -q '^debug\.sf\.nobootanimation=' "$ROOT/default.prop" || \
+			printf '\ndebug.sf.nobootanimation=1\n' >> "$ROOT/default.prop"
+	fi
 	: > "$ROOT/init.nintendo3ds.rc"
 	echo "    Android boot stage: /init.rc, /default.prop, /bin/android-init"
 elif [ "${ALLOW_NO_ANDROID:-0}" = 1 ]; then

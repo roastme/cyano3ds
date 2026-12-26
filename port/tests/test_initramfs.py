@@ -25,9 +25,15 @@ while i + 110 <= len(raw):
     i = (off + fsize + 3) & ~3
     if name == "TRAILER!!!":
         break
-for f in ["init", "bin/fakevold", "bin/pcmtest", "bin/selftest", "init.rc",
-          "lib/firmware/ath6k/AR6002/nwm/stub_data.bin", "lib/firmware/ath6k/AR6002/nwm/stub_code.bin",
-          "lib/firmware/ath6k/AR6002/nwm/main_type4.bin", "lib/firmware/ath6k/AR6002/nwm/database.bin"]:
+flavor = os.environ.get("ANDROID_FLAVOR", "cm7")
+required = ["init", "bin/fakevold", "bin/selftest", "init.rc",
+            "lib/firmware/ath6k/AR6002/nwm/stub_data.bin", "lib/firmware/ath6k/AR6002/nwm/stub_code.bin",
+            "lib/firmware/ath6k/AR6002/nwm/main_type4.bin", "lib/firmware/ath6k/AR6002/nwm/database.bin"]
+if flavor != "cm6":
+    # mkinitramfs.sh drops the diagnostic-only bench tools (including pcmtest)
+    # from the CM6 rootfs to save RAM on the 128 MB Old 3DS.
+    required.append("bin/pcmtest")
+for f in required:
     check(f in files, f"initramfs lacks /{f}")
 init = norm(files.get("init", (0, b""))[1].decode(errors="replace"))
 for needle in ["/bin/presuspend", "/bin/pre-shutdown", "/bin/dataflush periodic",
@@ -42,7 +48,16 @@ check("bin/powerkey" in files, "initramfs is missing /bin/powerkey")
 check("sleep_on_close" in init and "lid_enabled" in init,
       "initramfs /init does not wire switchable sleep_on_close / lid_enabled")
 check(b"service vold /bin/fakevold" in files.get("init.rc", (0, b""))[1], "initramfs init.rc still starts vold")
+prop = files.get("default.prop", (0, b""))[1].decode(errors="replace")
+if flavor == "cm6":
+    # CM6's bootanimation checks debug.sf.nobootanimation and would exit
+    # without drawing its built-in Android logo fallback.
+    check("debug.sf.nobootanimation" not in prop,
+          "CM6 initramfs default.prop disables the boot animation")
+else:
+    check("debug.sf.nobootanimation=1" in prop,
+          "initramfs default.prop lacks debug.sf.nobootanimation=1")
 for name, (mode, _) in files.items():
-    if name == "init" or name.startswith("bin/") and name in ("bin/fakevold", "bin/pcmtest", "bin/selftest"):
+    if name == "init" or name in ("bin/fakevold", "bin/pcmtest", "bin/selftest"):
         check(mode & 0o111, f"/{name} is not executable")
 done()

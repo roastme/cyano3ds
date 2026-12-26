@@ -336,6 +336,24 @@ def main(argv):
                     "(theme_manager gid is not the numeric 1300)"
                 )
 
+        # --- CM6 stock apps required by ADW's default workspace -----------
+        # core.mk does not install Protips, whose ProtipWidget is the
+        # <appwidget> in ADWLauncher's res/xml/default_workspace.xml; without
+        # it the launcher shows "Problem loading widget".  QuickSearchBox
+        # backs the <search> bar, and the other two are small stock apps
+        # restored in ctr.mk's PRODUCT_PACKAGES.
+        if flavor == "cm6":
+            for apk in (
+                "/app/Protips.apk",
+                "/app/QuickSearchBox.apk",
+                "/app/SoundRecorder.apk",
+                "/app/CertInstaller.apk",
+            ):
+                if not img.exists(apk):
+                    fail(
+                        "%s: missing (ctr.mk PRODUCT_PACKAGES not rebuilt?)" % apk
+                    )
+
         # --- HALs, feature XMLs, media profiles ----------------------------
         if flavor == "cm6":
             hw = ("/lib/hw/lights.ctr.so", "/lib/hw/sensors.ctr.so")
