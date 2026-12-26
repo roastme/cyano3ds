@@ -1,0 +1,100 @@
+#!/usr/bin/env python3
+"""Assert Cyano3DS reached a real Android boot in a 3Beans headless smoke run.
+
+Checks the committed virtual-SD card logs and the captured launcher screenshot,
+then writes a compact human-readable summary.  A boot that only loaded the
+FIRM/kernel, hit the touch-calibration screen, or stalled before system_server
+fails here.  The optional sysmon BOOT-OK.txt marker (present when the framework
+logs "system ready!") is recorded in the summary when available.
+"""
+import argparse
+from pathlib import Path
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from check_shot import bottom_stats
+
+FLAVORS = {
+    'cm7': ('Android 2.3', 'CyanogenMod 7'),
+    'cm6': ('Android 2.2', 'CyanogenMod 6'),
+}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--card', required=True, help='committed card directory')
+    ap.add_argument('--shots', required=True, help='screenshot directory')
+    ap.add_argument('--emulog', required=True, help='3Beans stdout/stderr log')
+    ap.add_argument('--flavor', required=True, choices=FLAVORS)
+    ap.add_argument('--summary', required=True, help='output summary text file')
+    args = ap.parse_args()
+
+    android_version, flavor_name = FLAVORS[args.flavor]
+    card = Path(args.card)
+    logs = card / 'CYANO3DS'
+    shots = Path(args.shots)
+    emulog = Path(args.emulog).read_text(errors='replace')
+    checks = []
+
+    def check(label, ok, detail=''):
+        checks.append((label, bool(ok), detail))
+        print(f'{"PASS" if ok else "FAIL"}: {label}' + (f' -- {detail}' if detail else ''))
+
+    init_log = (logs / 'init.log').read_text(errors='replace') if (logs / 'init.log').is_file() else ''
+    android_log = (logs / 'android-log.txt').read_text(errors='replace') if (logs / 'android-log.txt').is_file() else ''
+    kmsg_log = (logs / 'kmsg.log').read_text(errors='replace') if (logs / 'kmsg.log').is_file() else ''
+    marker = (logs / 'BOOT-OK.txt').read_text(errors='replace') if (logs / 'BOOT-OK.txt').is_file() else ''
+
+    # CM7 canary framework logs "bootCompleted"; some CM6/older builds also log
+    # "system ready!", which sysmon turns into CYANO3DS/BOOT-OK.txt.
+    boot_done = ('PowerManagerService: bootCompleted' in android_log or
+                 'PowerManagerService: system ready!' in android_log)
+
+    check('emulator reported boot marker', 'BOOT-SMOKE PASS' in emulog)
+    check('guest init.log written', bool(init_log), f'{len(init_log)} bytes')
+    check(f'guest is {android_version}', android_version in init_log,
+          'matching Android version string in init.log')
+    check('android-init alive', 'android-init is ALIVE' in init_log)
+    check('system_server started', 'sysmon: system_server pid' in init_log)
+    check('framework boot completed', boot_done,
+          f'android-log.txt {len(android_log)} bytes')
+    check('kernel log written', bool(kmsg_log), f'{len(kmsg_log)} bytes')
+    check('no kernel panic in kmsg.log', 'Kernel panic' not in kmsg_log)
+
+    pngs = sorted(shots.glob('*.png'))
+    check('screenshots captured', bool(pngs), f'{len(pngs)} PNG(s)')
+    final = None
+    for name in ('launcher.png', 'final.png'):
+        if (shots / name).is_file():
+            final = shots / name
+            break
+    if final is None and pngs:
+        final = pngs[-1]
+    if final is not None:
+        try:
+            stats = bottom_stats(final)
+            check('bottom screen shows launcher', stats['launcher'],
+                  f"{final.name}: {stats['bottom_nonblack_pct']}% non-black, "
+                  f"{stats['bottom_colors']} colors")
+        except (OSError, ValueError) as e:
+            check('bottom screen shows launcher', False, str(e))
+    else:
+        check('bottom screen shows launcher', False, 'no screenshot')
+
+    ok = all(passed for _, passed, _ in checks)
+    lines = [
+        f'Cyano3DS boot smoke: {flavor_name} ({args.flavor}) -> {"PASS" if ok else "FAIL"}',
+        f'card: {card}',
+        f'screenshots: {len(pngs)}',
+        f'init.log: {len(init_log)} bytes, android-log.txt: {len(android_log)} bytes, '
+        f'kmsg.log: {len(kmsg_log)} bytes',
+        f'BOOT-OK.txt: {marker.strip() or "(not emitted by this framework)"}',
+        '',
+    ]
+    lines += [f'{"PASS" if passed else "FAIL"} {label}: {detail}' for label, passed, detail in checks]
+    Path(args.summary).write_text('\n'.join(lines) + '\n')
+    return 0 if ok else 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

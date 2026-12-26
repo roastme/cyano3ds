@@ -42,6 +42,12 @@ FIRMTOOL_REPO_URL="https://github.com/TuxSH/firmtool.git"
 FIRMTOOL_COMMIT="fdc7085c2394d87ce5dbdfecdf51423e1e7b00a1"
 
 # ---------------------------------------------------------------------------
+# 3Beans headless emulator (boot-smoke CI: public fork branch)
+# ---------------------------------------------------------------------------
+THREE_BEANS_REPO_URL="https://github.com/roastme/3Beans.git"
+THREE_BEANS_COMMIT="5e4be67f60ccac2443fb780490bdb1005ad3c90c"
+
+# ---------------------------------------------------------------------------
 # Maven Central jars for tools/smali.jar and tools/baksmali.jar
 # ---------------------------------------------------------------------------
 MAVEN_CENTRAL_URL="https://repo1.maven.org/maven2"

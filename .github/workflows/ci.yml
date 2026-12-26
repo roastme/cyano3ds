@@ -38,13 +38,13 @@ jobs:
 
       - name: Shell syntax
         run: |
-          bash -n port/scripts/*.sh port/scripts/lib/*.sh \
+          bash -n port/scripts/*.sh port/scripts/lib/*.sh port/ci/*.sh \
             port/userland/terminal/build-ate.sh
           sh -n port/installer/init.sh port/tests/run-tests.sh \
             port/initramfs/init.sh.in port/initramfs/bin/*
 
       - name: Python syntax
-        run: python3 -m py_compile port/scripts/*.py port/initramfs/*.py port/tests/*.py
+        run: python3 -m py_compile port/scripts/*.py port/ci/*.py port/initramfs/*.py port/tests/*.py
 
       - name: Workflow YAML syntax
         run: |

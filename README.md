@@ -210,6 +210,11 @@ uploading `android/{system.img,data.img}`, the `cm*-init/` boot stage,
 needs the kernel/loader/firmware and initramfs steps above. See
 [docs/BUILD.md](docs/BUILD.md#ci-builds-github-actions).
 
+A separate **Boot smoke (3Beans)** workflow boots CI-built canary cards headless
+in a pinned 3Beans emulator with a synthetic boot-ROM rig (no Nintendo boot ROM
+blobs) and asserts real Android boot evidence for both CM7 and CM6; see
+[docs/BOOT-SMOKE.md](docs/BOOT-SMOKE.md).
+
 See [docs/BUILD.md](docs/BUILD.md) for host setup, the CM7 source build and
 the firmware the build needs.
 

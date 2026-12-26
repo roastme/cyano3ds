@@ -235,6 +235,49 @@ if canary.is_file():
 check(not (WORKFLOWS / "cm9.yml").exists(),
       ".github/workflows/cm9.yml exists (CM9 is parked; no CM9 workflow)")
 
+# boot-smoke.yml: headless 3Beans boot of canary CM7/CM6 zips with a synthetic
+# boot-ROM rig, artifacts only. Must never embed Nintendo boot ROM blobs or
+# local paths, and must pin the 3Beans commit in port/pins.sh.
+smoke = WORKFLOWS / "boot-smoke.yml"
+check(smoke.is_file(), ".github/workflows/boot-smoke.yml is missing")
+CI_DIR = PORT / "ci"
+for rel in ("boot-smoke-rig.sh", "make-smoke-card.sh", "boot-smoke.lua",
+            "check_shot.py", "verify-smoke.py"):
+    check((CI_DIR / rel).is_file(), f"port/ci/{rel} is missing")
+if smoke.is_file():
+    text = read(smoke)
+    if yaml is not None:
+        try:
+            doc = yaml.safe_load(text)
+            on = doc.get("on", doc.get(True, {})) if isinstance(doc, dict) else {}
+            check(isinstance(on, dict) and
+                  set(on) == {"workflow_run", "workflow_dispatch"},
+                  "boot-smoke.yml: triggers must be workflow_run + workflow_dispatch")
+        except Exception as e:  # noqa: BLE001 - report as a test failure
+            check(False, f"boot-smoke.yml: invalid YAML: {e}")
+    check('workflows: ["Canary zips"]' in text,
+          "boot-smoke.yml: workflow_run must watch 'Canary zips'")
+    check("run-id:" in text and "canary-zips-*" in text,
+          "boot-smoke.yml: must download the canary artifact by run id")
+    for helper in ("boot-smoke-rig.sh", "make-smoke-card.sh", "boot-smoke.lua",
+                   "verify-smoke.py", "check_shot.py"):
+        check(f"port/ci/{helper}" in text,
+              f"boot-smoke.yml does not use port/ci/{helper}")
+    check("actions/upload-artifact@v4" in text and "retention-days: 14" in text,
+          "boot-smoke.yml: evidence upload or retention missing")
+    for bad in ("/mnt/", "/media/", "../3Beans", "boot9.bin.bak"):
+        check(bad not in text, f"boot-smoke.yml references local/private path {bad}")
+    for bad in DELETED_REFS:
+        check(bad not in text, f"boot-smoke.yml still references {bad}")
+
+pins = read(PORT / "pins.sh")
+check(re.search(r'^THREE_BEANS_COMMIT="[0-9a-f]{40}"$', pins, re.M) is not None,
+      "port/pins.sh: THREE_BEANS_COMMIT must be a pinned 40-hex commit")
+check('THREE_BEANS_REPO_URL="https://github.com/roastme/3Beans.git"' in pins,
+      "port/pins.sh: THREE_BEANS_REPO_URL must point to roastme/3Beans")
+check("port/ci/*.sh" in read(ci) and "port/ci/*.py" in read(ci),
+      "ci.yml: port/ci scripts must be in the syntax check")
+
 # Owned docs must not advertise the deleted image patchers/helpers or
 # image-writing debugfs as a supported route.  (Prose saying a mode is gone,
 # e.g. the terminal README's "no --bake mode", is fine and not checked here.)
