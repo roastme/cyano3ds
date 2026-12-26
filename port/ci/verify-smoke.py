@@ -49,6 +49,12 @@ def main():
     # "system ready!", which sysmon turns into CYANO3DS/BOOT-OK.txt.
     boot_done = ('PowerManagerService: bootCompleted' in android_log or
                  'PowerManagerService: system ready!' in android_log)
+    # The card is mounted by the bring-up init before Android starts, so
+    # MountService never emits ACTION_MEDIA_MOUNTED itself.  init.rc's
+    # media_mounted oneshot must broadcast it after boot completion;
+    # without that external scan the Music and Gallery libraries stay empty
+    # (issue #6) even though the SD card is mounted and writable.
+    external_scan = 'MediaScannerService: start scanning volume external' in android_log
 
     check('emulator reported boot marker', 'BOOT-SMOKE PASS' in emulog)
     check('guest init.log written', bool(init_log), f'{len(init_log)} bytes')
@@ -58,6 +64,9 @@ def main():
     check('system_server started', 'sysmon: system_server pid' in init_log)
     check('framework boot completed', boot_done,
           f'android-log.txt {len(android_log)} bytes')
+    check('external media scan ran', external_scan,
+          'MEDIA_MOUNTED broadcast scanned external storage' if external_scan else
+          'no external volume scan in android-log.txt')
     check('kernel log written', bool(kmsg_log), f'{len(kmsg_log)} bytes')
     check('no kernel panic in kmsg.log', 'Kernel panic' not in kmsg_log)
 

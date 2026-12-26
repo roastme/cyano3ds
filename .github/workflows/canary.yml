@@ -122,6 +122,11 @@ jobs:
           name: cm6-package-${{ github.sha }}-${{ github.run_number }}
           path: ci-artifacts/cm6
 
+      - name: Restore execute bits on downloaded Android init binaries
+        # download-artifact@v4 does not preserve Unix mode bits; mkinitramfs.sh
+        # requires out/cm{7,6}-init/init to be executable.
+        run: chmod 0755 ci-artifacts/cm7/cm7-init/init ci-artifacts/cm6/cm6-init/init
+
       - name: Fetch pinned BusyBox source for the static armel binary
         run: |
           set -euo pipefail

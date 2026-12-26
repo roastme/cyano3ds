@@ -228,6 +228,15 @@ if canary.is_file():
               f"canary.yml: does not call {called}")
     check("build-release-zips.sh" in text and "retention-days: 14" in text,
           "canary.yml: release job or 14-day artifact retention missing")
+    # download-artifact@v4 drops execute bits; both the workflow and the
+    # packager must restore +x on the Android init binaries or mkinitramfs fails.
+    check("chmod 0755 ci-artifacts/cm7/cm7-init/init "
+          "ci-artifacts/cm6/cm6-init/init" in text,
+          "canary.yml: does not restore +x on downloaded init binaries")
+    packager = REPO / "port/scripts/build-release-zips.sh"
+    check('chmod 0755 "$OUT_BUILD/cm7-init/init" "$OUT_BUILD/cm6-init/init"'
+          in read(packager),
+          "build-release-zips.sh: does not restore +x on staged init binaries")
     for bad in DELETED_REFS:
         check(bad not in text, f"canary.yml still references {bad}")
 

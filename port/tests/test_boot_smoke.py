@@ -105,7 +105,11 @@ if check_shot.is_file() and verify_smoke.is_file():
             '--- Android 2.3.7 (CyanogenMod 7.2) handover ---\n'
             'sysmon: system_server pid 840 up\n')
         android_log = logs / 'android-log.txt'
-        android_log.write_text('PowerManagerService: bootCompleted\n')
+        android_log.write_text(
+            'PowerManagerService: bootCompleted\n'
+            'BootReceiver: Got intent with action android.intent.action.MEDIA_MOUNTED\n'
+            'MediaScannerService: start scanning volume external\n'
+            'MediaScannerService: done scanning volume external\n')
         (logs / 'kmsg.log').write_text('Booting Linux\n')
         summary = root / 'summary.txt'
         cmd = [sys.executable, str(verify_smoke), '--card', str(card),
@@ -118,5 +122,9 @@ if check_shot.is_file() and verify_smoke.is_file():
         r = run(cmd)
         check(r.returncode == 1 and 'FAIL framework boot completed' in read(summary),
               "verify-smoke.py accepted a boot with no framework completion marker")
+        android_log.write_text('PowerManagerService: bootCompleted\n')
+        r = run(cmd)
+        check(r.returncode == 1 and 'FAIL external media scan ran' in read(summary),
+              "verify-smoke.py accepted a boot with no external media scan")
 
 done()

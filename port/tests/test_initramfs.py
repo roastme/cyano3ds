@@ -47,7 +47,17 @@ for gone in ("porthelper", "lid-sleep-hook", "svc power stayon true"):
 check("bin/powerkey" in files, "initramfs is missing /bin/powerkey")
 check("sleep_on_close" in init and "lid_enabled" in init,
       "initramfs /init does not wire switchable sleep_on_close / lid_enabled")
-check(b"service vold /bin/fakevold" in files.get("init.rc", (0, b""))[1], "initramfs init.rc still starts vold")
+rc = files.get("init.rc", (0, b""))[1].decode(errors="replace")
+check(b"service vold /bin/fakevold" in rc.encode(), "initramfs init.rc still starts vold")
+# Issue #6: fakevold reports the pre-mounted card only via "volume list", so
+# MountService never broadcasts ACTION_MEDIA_MOUNTED.  The packed init.rc must
+# fire the sh-wrapped am broadcast after boot completion (init execve()s the
+# program directly, so calling /system/bin/am without sh fails with ENOEXEC).
+check("on property:sys.boot_completed=1\n    start media_mounted" in rc,
+      "initramfs init.rc lacks the boot-completed media_mounted trigger")
+check("service media_mounted /system/bin/sh /system/bin/am broadcast "
+      "-a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard" in rc,
+      "initramfs init.rc lacks the sh-wrapped MEDIA_MOUNTED broadcast service")
 prop = files.get("default.prop", (0, b""))[1].decode(errors="replace")
 if flavor == "cm6":
     # CM6's bootanimation checks debug.sf.nobootanimation and would exit
