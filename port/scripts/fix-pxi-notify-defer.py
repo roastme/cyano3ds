@@ -81,6 +81,27 @@ OLD_FWD = "static void pxi_initialize_host(struct pxi_host *pxi)\n{\n"
 NEW_FWD = ("static void vpxi_notify_work(struct work_struct *work);\n\n"
            + OLD_FWD)
 
+OLD_REMOVE = '''static int ctr_pxi_remove(struct platform_device *pdev)
+{
+	return -EINVAL;
+}'''
+NEW_REMOVE = '''static int ctr_pxi_remove(struct platform_device *pdev)
+{
+	struct pxi_host *pxi = platform_get_drvdata(pdev);
+
+	disable_irq(pxi->sync_irq);
+	cancel_work_sync(&pxi->notify_work);
+	cancel_work_sync(&pxi->irq_worker);
+	disable_irq(pxi->tx_irq);
+	disable_irq(pxi->rx_irq);
+	return 0;
+}'''
+
+
+def fail(msg):
+    print(f"error: {msg}", file=sys.stderr)
+    return 1
+
 
 def main():
     if len(sys.argv) < 2:
@@ -92,39 +113,36 @@ def main():
     h = kd / "drivers/platform/nintendo3ds/ctr_pxi.h"
     for p in (c, h):
         if not p.exists():
-            print(f"error: {p} not found", file=sys.stderr)
-            return 1
+            return fail(f"{p} not found")
 
     src = c.read_text()
-    if MARK in src:
-        print("    ctr_pxi.c: virtio kick already deferred from atomic context")
-        return 0
-
-    if OLD_NOTIFY not in src:
-        print("error: ctr_pxi.c: vpxi_notify() is not the pristine version",
-              file=sys.stderr)
-        return 1
-    src = src.replace(OLD_NOTIFY, NEW_NOTIFY, 1)
-
-    if OLD_INIT not in src:
-        print("error: ctr_pxi.c: mutex_init(&pxi->fifo_lock) not found",
-              file=sys.stderr)
-        return 1
-    src = src.replace(OLD_INIT, NEW_INIT, 1)
-
-    if OLD_FWD not in src:
-        print("error: ctr_pxi.c: pxi_initialize_host() not found", file=sys.stderr)
-        return 1
-    src = src.replace(OLD_FWD, NEW_FWD, 1)
-
-    c.write_text(src)
-
     hsrc = h.read_text()
+
+    # Both files must be fully patched, or neither: a half-patched tree
+    # fails to build and used to be reported as already done.
+    if MARK in src or "notify_work" in hsrc:
+        if MARK in src and "notify_work" in hsrc:
+            print("    ctr_pxi.c: virtio kick already deferred from atomic context")
+            return 0
+        return fail("ctr_pxi.{c,h}: half-patched (notify_work present in only one file)")
+
+    anchors_c = ((OLD_NOTIFY, "vpxi_notify() is not the pristine version"),
+                 (OLD_INIT, "mutex_init(&pxi->fifo_lock) not found"),
+                 (OLD_FWD, "pxi_initialize_host() not found"),
+                 (OLD_REMOVE, "ctr_pxi_remove() is not the pristine version"))
+    for old, what in anchors_c:
+        if old not in src:
+            return fail(f"ctr_pxi.c: {what}")
     if OLD_STRUCT not in hsrc:
-        print("error: ctr_pxi.h: 'struct work_struct irq_worker;' not found",
-              file=sys.stderr)
-        return 1
+        return fail("ctr_pxi.h: 'struct work_struct irq_worker;' not found")
+
+    # All anchors validated in both files before writing either one.
+    src = src.replace(OLD_NOTIFY, NEW_NOTIFY, 1)
+    src = src.replace(OLD_INIT, NEW_INIT, 1)
+    src = src.replace(OLD_FWD, NEW_FWD, 1)
+    src = src.replace(OLD_REMOVE, NEW_REMOVE, 1)
     hsrc = hsrc.replace(OLD_STRUCT, NEW_STRUCT, 1)
+    c.write_text(src)
     h.write_text(hsrc)
 
     print("    ctr_pxi.c: vpxi_notify() defers the kick when in atomic context")

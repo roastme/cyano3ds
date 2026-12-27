@@ -216,7 +216,7 @@ static const struct name names[] = {
 	{ __NR_socket, "socket" },
 #endif
 #ifdef __NR_connect
-	{ __NR_socket, "connect" },
+	{ __NR_connect, "connect" },
 #endif
 };
 

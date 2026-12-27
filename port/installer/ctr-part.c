@@ -186,6 +186,21 @@ static void mib(char *buf, size_t n, uint64_t sectors)
 	snprintf(buf, n, "%.1f MiB", (double)sectors * SECTOR / (1024.0 * 1024.0));
 }
 
+static int parse_u64(const char *s, uint64_t *out)
+{
+	char *end;
+	unsigned long long v;
+
+	if (!s || !*s || *s == '-')
+		return -1;
+	errno = 0;
+	v = strtoull(s, &end, 0);
+	if (errno || end == s || *end)
+		return -1;
+	*out = (uint64_t)v;
+	return 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *disk;
@@ -207,8 +222,18 @@ int main(int argc, char **argv)
 		switch (opt) {
 		case 'n': dry = 1; break;
 		case 'r': recreate = 1; break;
-		case 'e': ext4_mib = strtoul(optarg, NULL, 0); break;
-		case 'm': keep_mib = strtoul(optarg, NULL, 0); break;
+		case 'e':
+			if (parse_u64(optarg, &ext4_mib) < 0) {
+				fprintf(stderr, "ctr-part: invalid ext4 size: %s\n", optarg);
+				return 2;
+			}
+			break;
+		case 'm':
+			if (parse_u64(optarg, &keep_mib) < 0) {
+				fprintf(stderr, "ctr-part: invalid keep size: %s\n", optarg);
+				return 2;
+			}
+			break;
 		default:
 			fprintf(stderr,
 				"usage: %s [-n] [-r] [-e ext4-MiB] [-m keep-MiB] "
@@ -224,7 +249,8 @@ int main(int argc, char **argv)
 	}
 	disk = argv[optind];
 
-	if (ext4_mib < 192 || ext4_mib > 65536 || keep_mib < 64) {
+	if (ext4_mib < 192 || ext4_mib > 65536 ||
+	    keep_mib < 64 || keep_mib > 2097152) {
 		fprintf(stderr, "ctr-part: unreasonable size (ext4 %llu MiB, keep %llu MiB)\n",
 			(unsigned long long)ext4_mib, (unsigned long long)keep_mib);
 		return 2;
@@ -421,7 +447,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	ext4_sectors = ext4_mib * (1024 * 1024 / SECTOR);
+	ext4_sectors = ext4_mib * (1024ULL * 1024ULL / SECTOR);
 	/* Keep both partition boundaries on 1 MiB (2048-sector) boundaries. */
 	p2_end = align_down(disk_sectors, 2048);
 	if (p2_end <= ext4_sectors + p1_start + 2048) {
@@ -486,7 +512,7 @@ int main(int argc, char **argv)
 		free(fat);
 		return 1;
 	}
-	min_free_clusters = (keep_mib * (1024 * 1024 / SECTOR)) / spc;
+	min_free_clusters = (keep_mib * (1024ULL * 1024ULL / SECTOR)) / spc;
 	if (free_new < min_free_clusters) {
 		fprintf(stderr,
 			"ctr-part: refusing to shrink: only %.1f MiB would be free "
@@ -578,8 +604,14 @@ int main(int argc, char **argv)
 				memset(sec, 0, sizeof(sec));
 			put32(sec + 0x1e8, (uint32_t)free_new);
 			put32(sec + 0x1ec, (uint32_t)next_free);
-			write_at(fd, (p1_start + (uint64_t)bkboot + 1) * SECTOR,
-				 sec, sizeof(sec));
+			if (write_at(fd, (p1_start + (uint64_t)bkboot + 1) * SECTOR,
+				     sec, sizeof(sec)) < 0) {
+				fprintf(stderr, "ctr-part: cannot write FAT backup FSInfo: %s\n",
+					strerror(errno));
+				free(fat);
+				close(fd);
+				return 1;
+			}
 		}
 	}
 
@@ -606,7 +638,12 @@ int main(int argc, char **argv)
 		free(fat);
 		return 1;
 	}
-	fsync(fd);
+	if (fsync(fd) < 0) {
+		fprintf(stderr, "ctr-part: cannot sync disk: %s\n", strerror(errno));
+		free(fat);
+		close(fd);
+		return 1;
+	}
 
 	if (reread_parttable(fd) < 0) {
 		free(fat);

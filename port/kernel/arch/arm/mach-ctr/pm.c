@@ -864,6 +864,24 @@ static int __init ctr_pm_init(void)
 	if (!ctr_pdn || !ctr_gx || !ctr_gpio3 || !ctr_twd ||
 	    !ctr_gic_pending_clear || !ctr_lcd) {
 		pr_err("ctr-pm: cannot map PDN/GX/GPIO/LCD registers, no sleep mode\n");
+		if (ctr_pdn)
+			iounmap(ctr_pdn);
+		if (ctr_gx)
+			iounmap(ctr_gx);
+		if (ctr_gpio3)
+			iounmap(ctr_gpio3);
+		if (ctr_twd)
+			iounmap(ctr_twd);
+		if (ctr_gic_pending_clear)
+			iounmap(ctr_gic_pending_clear);
+		if (ctr_lcd)
+			iounmap(ctr_lcd);
+		ctr_pdn = NULL;
+		ctr_gx = NULL;
+		ctr_gpio3 = NULL;
+		ctr_twd = NULL;
+		ctr_gic_pending_clear = NULL;
+		ctr_lcd = NULL;
 		return -ENOMEM;
 	}
 	ctr_vram_init();

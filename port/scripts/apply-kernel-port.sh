@@ -20,7 +20,7 @@
 
 set -euo pipefail
 
-KD="${1:-$HOME/p3ds/src/linux-5.11.22}"
+KD="${1:-${KD:-$HOME/p3ds/src/linux-5.11.22}}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
 SRC="$PORT/../src"                          # <repo>/src (created below if missing)
 
@@ -1437,6 +1437,21 @@ def i2c_retry(s):
     return s
 patch(p, "cyano3ds: retry a NAKed I2C transfer", i2c_retry,
       "I2C transfer retry on transient NACK")
+
+# 7c. platform_get_irq() returns a negative errno on failure; checking
+#     !i2c->irq misses that and passes the error to devm_request_irq().
+p = kd / "drivers/platform/nintendo3ds/ctr_i2c.c"
+i2c_irq_err = lambda s: s.replace(
+    "\ti2c->irq = platform_get_irq(pdev, 0);\n"
+    "\tif (!i2c->irq)\n"
+    "\t\treturn -EINVAL;\n",
+    '''\terr = platform_get_irq(pdev, 0);
+\tif (err < 0)
+\t\treturn err;
+\ti2c->irq = err;
+''', 1)
+patch(p, "err = platform_get_irq(pdev, 0);", i2c_irq_err,
+      "ctr_i2c platform_get_irq error check")
 
 p = kd / "drivers/platform/nintendo3ds/ctr_spi.c"
 def spi_resume(s):

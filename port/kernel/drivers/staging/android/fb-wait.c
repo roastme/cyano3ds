@@ -50,9 +50,12 @@ static atomic_t fb_sleep_waiters = ATOMIC_INIT(0);
 static ssize_t wait_for_fb_sleep_show(struct kobject *kobj,
 				      struct kobj_attribute *attr, char *buf)
 {
+	unsigned long flags;
 	int ret;
 
+	spin_lock_irqsave(&fb_state_lock, flags);
 	atomic_inc(&fb_sleep_waiters);
+	spin_unlock_irqrestore(&fb_state_lock, flags);
 	ret = wait_event_interruptible(fb_state_wq,
 				       READ_ONCE(fb_state) != FB_STATE_DRAWING_OK);
 	atomic_dec(&fb_sleep_waiters);
@@ -85,10 +88,11 @@ static ssize_t wait_for_fb_wake_show(struct kobject *kobj,
 static void fb_stop_drawing(void)
 {
 	unsigned long flags;
-	bool ask = atomic_read(&fb_sleep_waiters) > 0;
+	bool ask;
 
 	spin_lock_irqsave(&fb_state_lock, flags);
 	fb_state = FB_STATE_REQUEST_STOP_DRAWING;
+	ask = atomic_read(&fb_sleep_waiters) > 0;
 	spin_unlock_irqrestore(&fb_state_lock, flags);
 	wake_up_all(&fb_state_wq);
 
@@ -152,6 +156,9 @@ static int __init fb_wait_init(void)
 	ret = sysfs_create_group(power_kobj, &fb_wait_group);
 	if (ret)
 		return ret;
-	return register_pm_notifier(&fb_wait_pm_nb);
+	ret = register_pm_notifier(&fb_wait_pm_nb);
+	if (ret)
+		sysfs_remove_group(power_kobj, &fb_wait_group);
+	return ret;
 }
 late_initcall(fb_wait_init);

@@ -466,6 +466,7 @@ static int ctr_gyro_read_raw(struct iio_dev *indio_dev,
 {
 	struct ctr_gyro *gyro = iio_priv(indio_dev);
 	s16 data[3];
+	s16 calib;
 	int ret;
 
 	switch (mask) {
@@ -476,16 +477,19 @@ static int ctr_gyro_read_raw(struct iio_dev *indio_dev,
 			return -EBUSY;
 		}
 		ret = ctr_gyro_read_xyz(gyro, data);
+		if (!ret)
+			calib = gyro->calib[chan->address];
 		mutex_unlock(&gyro->lock);
 		if (ret)
 			return ret;
 		/* Subtract the zero-rate offset measured by /bin/gyrocal. */
-		*val = (int)data[chan->address] -
-		       (int)gyro->calib[chan->address];
+		*val = (int)data[chan->address] - (int)calib;
 		return IIO_VAL_INT;
 
 	case IIO_CHAN_INFO_CALIBBIAS:
+		mutex_lock(&gyro->lock);
 		*val = gyro->calib[chan->address];
+		mutex_unlock(&gyro->lock);
 		return IIO_VAL_INT;
 
 	case IIO_CHAN_INFO_SCALE:

@@ -255,7 +255,7 @@ if all(have(t) for t in ("cpio", "gzip", "mkfs.ext4")):
                 return p
 
             put("etc/cyano3ds-source-build",
-                "Cyano3DS source build (apply-cm*-device.sh before make)\n")
+                "Cyano3DS source build: cm7\n")
             put("etc/cyano3ds-installd-dexopt-root", "dexopt child runs as root\n")
             put("etc/permissions/platform.xml",
                 '<permissions><group gid="1300" /></permissions>\n')

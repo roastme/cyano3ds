@@ -1565,9 +1565,10 @@ echo "presuspend: saving /data before sleep ($reason)" > /dev/kmsg 2>/dev/null
 for f in kmsg.log android-log.txt; do
 	[ -f /mnt/probe/$f ] || continue
 	# tmp + rename, like the boot flusher: a reader on the card (or a
-	# suspend landing mid-copy) must never see a torn log.
-	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
-		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+	# suspend landing mid-copy) must never see a torn log; $$ keeps
+	# concurrent presuspend/shutdown copies from colliding.
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
 done
 if [ "$reason" = shutdown ]; then
 	/bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1 &
@@ -1584,17 +1585,36 @@ if kill -0 $pid 2>/dev/null; then
 	# Still running: suspend would freeze it mid-tar (the .tmp archive is
 	# never renamed, so the previous save survives, but this save is lost
 	# and its flock fd stays held until resume).  Kill the saver and its
-	# tar child instead, and say so in the log; the stamp is only moved
-	# after a successful rename, so the next save retries everything.
+	# whole process tree instead, and say so in the log; the stamp is only
+	# moved after a successful rename, so the next save retries everything.
 	echo "presuspend: save still running after 120 s, killing it before sleep" > /dev/kmsg 2>/dev/null
-	kill $pid 2>/dev/null
-	for t in $(pidof tar 2>/dev/null); do kill $t 2>/dev/null; done
-	sleep 2
-	kill -9 $pid 2>/dev/null
-	for t in $(pidof tar 2>/dev/null); do kill -9 $t 2>/dev/null; done
+	PIDS=""
+collect_tree() {
+	local p=$1 c cpid
+	[ "$p" = "$$" ] && return
+	case " $PIDS " in *" $p "*) return ;; esac
+	for c in /proc/[0-9]*/status; do
+		grep -q "^PPid:[[:space:]]*${p}\$" "$c" 2>/dev/null || continue
+		cpid=${c#/proc/}
+		cpid=${cpid%/status}
+		collect_tree "$cpid"
+	done
+	PIDS="$PIDS $p"
+}
+collect_tree "$pid"
+for p in $PIDS; do
+	kill -TERM "$p" 2>/dev/null
+done
+sleep 2
+collect_tree "$pid"
+for p in $PIDS; do
+	kill -KILL "$p" 2>/dev/null
+done
 fi
 echo "presuspend: done, suspending" > /dev/kmsg 2>/dev/null
-cp /mnt/probe/kmsg.log /mnt/sd/CYANO3DS/kmsg.log 2>/dev/null
+[ -f /mnt/probe/kmsg.log ] && \
+	cp /mnt/probe/kmsg.log /mnt/sd/CYANO3DS/.kmsg.log.$$.tmp 2>/dev/null && \
+	mv -f /mnt/sd/CYANO3DS/.kmsg.log.$$.tmp /mnt/sd/CYANO3DS/kmsg.log 2>/dev/null
 sync
 exit 0
 PS
@@ -1615,8 +1635,8 @@ PS
 echo "pre-shutdown: flushing logs and /data" > /dev/kmsg 2>/dev/null
 for f in kmsg.log android-log.txt; do
 	[ -f /mnt/probe/$f ] || continue
-	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
-		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
 done
 /bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
 sync
@@ -1718,8 +1738,8 @@ sleep 2
 #    lines.  tmp+rename, matching /bin/pre-shutdown.
 for f in kmsg.log android-log.txt kmsgdump.log; do
 	[ -f /mnt/probe/$f ] || continue
-	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
-		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
 done
 # 3. Build the ancestor skip list (self, parent, ..., PID 1) so powerkey
 #    (grandparent via `sh -c /bin/shutdown`) and any intermediate shell are
@@ -1751,8 +1771,8 @@ done
 # 5. copy any last tmpfs logs written during shutdown (tmp+rename)
 for f in kmsg.log android-log.txt kmsgdump.log; do
 	[ -f /mnt/probe/$f ] || continue
-	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.tmp 2>/dev/null && \
-		mv -f /mnt/sd/CYANO3DS/.$f.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
 done
 # 6. persist /data and flush the card
 [ -x /bin/dataflush ] && /bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
@@ -3044,14 +3064,29 @@ GBCXML
 		(
 			fifo=/mnt/probe/android-init.fifo
 			rm -f "$fifo" 2>/dev/null
-			mkfifo "$fifo" 2>/dev/null
-			tee -a /mnt/probe/android-init.log < "$fifo" &
-			tee_pid=$!
-			/bin/android-init > "$fifo" 2>&1
-			st=$?
-			kill -9 "$tee_pid" 2>/dev/null
-			wait "$tee_pid" 2>/dev/null
-			rm -f "$fifo" 2>/dev/null
+			if mkfifo "$fifo" 2>/dev/null; then
+				exec 3<>"$fifo"
+				exec 4<"$fifo"
+				exec 5>"$fifo"
+				exec 3>&-
+				tee -a /mnt/probe/android-init.log 0<&4 4<&- 5>&- &
+				tee_pid=$!
+				exec 4<&-
+				/bin/android-init >&5 2>&1 5>&-
+				st=$?
+				exec 5>&-
+				_tw=0
+				while kill -0 "$tee_pid" 2>/dev/null && [ "$_tw" -lt 20 ]; do
+					usleep 50000 2>/dev/null || { sleep 1; _tw=$((_tw + 10)); }
+					_tw=$((_tw + 1))
+				done
+				kill "$tee_pid" 2>/dev/null
+				wait "$tee_pid" 2>/dev/null
+				rm -f "$fifo" 2>/dev/null
+			else
+				/bin/android-init >> /mnt/probe/android-init.log 2>&1
+				st=$?
+			fi
 			echo "$st" > /mnt/probe/android-init.status
 			say ""
 			say "Android's init returned: status $st"

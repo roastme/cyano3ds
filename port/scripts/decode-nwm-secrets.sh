@@ -40,7 +40,9 @@ if [ "${#parts[@]}" -eq 0 ]; then
 	exit 0
 fi
 
-WORK="$(mktemp -d)"
+TMP_BASE="${TMPDIR:-${RUNNER_TEMP:-$REPO/out}}"
+mkdir -p "$TMP_BASE"
+WORK="$(mktemp -d "$TMP_BASE/nwm-secrets.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
 PAYLOAD="$WORK/nwm.tar.gz"
 : > "$PAYLOAD"

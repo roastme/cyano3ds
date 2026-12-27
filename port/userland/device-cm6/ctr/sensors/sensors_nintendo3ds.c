@@ -402,8 +402,15 @@ static native_handle_t *control_open_data_source(struct sensors_control_device_t
 
 	(void)dev;
 
+	h = native_handle_create(1, 0);
+	if (!h) {
+		LOGE("native_handle_create failed");
+		return NULL;
+	}
+
 	if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
 		LOGE("socketpair: %s", strerror(errno));
+		native_handle_delete(h);
 		return NULL;
 	}
 
@@ -412,6 +419,7 @@ static native_handle_t *control_open_data_source(struct sensors_control_device_t
 		pthread_mutex_unlock(&g_ctx.lock);
 		close(sv[0]);
 		close(sv[1]);
+		native_handle_delete(h);
 		return NULL;
 	}
 	g_ctx.write_fd = sv[1];
@@ -426,14 +434,10 @@ static native_handle_t *control_open_data_source(struct sensors_control_device_t
 		pthread_mutex_unlock(&g_ctx.lock);
 		close(sv[0]);
 		close(sv[1]);
+		native_handle_delete(h);
 		return NULL;
 	}
 
-	h = native_handle_create(1, 0);
-	if (!h) {
-		close(sv[0]);
-		return NULL;
-	}
 	h->data[0] = sv[0];
 	return h;
 }
@@ -686,7 +690,7 @@ static int sensors_device_open(const struct hw_module_t *module,
 		static const char *const axis[3] = { "x", "y", "z" };
 		int a;
 
-		if (!d->present)
+		if (!d->present || s->present)
 			continue;
 		memset(s, 0, sizeof(*s));
 		s->present = true;
@@ -699,6 +703,16 @@ static int sensors_device_open(const struct hw_module_t *module,
 			snprintf(s->raw_path[a], sizeof(s->raw_path[a]),
 				 "%s/%s_%s_raw", d->dir, d->prefix, axis[a]);
 			s->raw_fd[a] = open(s->raw_path[a], O_RDONLY);
+			if (s->raw_fd[a] < 0) {
+				int b;
+
+				for (b = 0; b < a; b++)
+					close(s->raw_fd[b]);
+				for (b = 0; b < 3; b++)
+					s->raw_fd[b] = -1;
+				s->present = false;
+				break;
+			}
 		}
 		snprintf(s->en_path, sizeof(s->en_path), "%s/%s_en",
 			 d->dir, d->prefix);

@@ -97,7 +97,7 @@ for flavor, cfg in FLAVORS.items():
 
     # Disk + timeouts: >=25 GB free asserted in both jobs, every timeout
     # within GitHub's 6 h hard limit.
-    check(text.count('test "$avail" -ge 25') >= 2,
+    check('test "$avail" -ge 25' in build_sec and 'test "$avail" -ge 25' in package_sec,
           f"{cfg['file']}: free-disk >=25G assertion missing from a job")
     timeouts = [int(m) for m in re.findall(r"timeout-minutes:\s*(\d+)", text)]
     check(bool(timeouts) and all(t <= 360 for t in timeouts),
@@ -120,8 +120,7 @@ for flavor, cfg in FLAVORS.items():
           f"{cfg['file']}: build job never runs the port stage")
     check(f"{cfg['rootless']} build" in build_sec,
           f"{cfg['file']}: build job never runs the build stage")
-    check("scan-cm-source.py" in build_sec and f" {flavor}\n" in build_sec or
-          "scan-cm-source.py" in build_sec,
+    check("scan-cm-source.py" in build_sec and f" {flavor}\n" in build_sec,
           f"{cfg['file']}: no explicit scan-cm-source.py fail-fast check")
     _port_at = build_sec.index(f"{cfg['rootless']} port")
     _scan_at = build_sec.index("scan-cm-source.py")
@@ -130,6 +129,15 @@ for flavor, cfg in FLAVORS.items():
           f"{cfg['file']}: marker scan is not between the port and build stages")
     check(cfg["tar"] in build_sec,
           f"{cfg['file']}: build job does not ship a {cfg['tar']}")
+    # Collect and upload steps in the build job must both be if: always().
+    steps = build_sec.split("\n      - ")
+    collect = [s for s in steps if s.startswith("name: Collect build artifact\n")]
+    upload = [s for s in steps
+              if s.startswith("uses: actions/upload-artifact@v4\n")]
+    check(len(collect) == 1 and "        if: always()\n" in collect[0],
+          f"{cfg['file']}: Collect build artifact step is not if: always()")
+    check(len(upload) == 1 and "        if: always()\n" in upload[0],
+          f"{cfg['file']}: build artifact upload step is not if: always()")
     check(build_sec.count("if: always()") >= 2,
           f"{cfg['file']}: collect/upload steps are not if: always() in build job")
     check("actions/upload-artifact@v4" in build_sec,
@@ -141,6 +149,19 @@ for flavor, cfg in FLAVORS.items():
     _bret = re.search(r"retention-days:\s*(\d+)", build_sec)
     check(bool(_bret) and int(_bret.group(1)) <= 14,
           f"{cfg['file']}: build artifact retention missing or >14 days")
+    if flavor == "cm6":
+        # repo init must use the pinned repo tool revision from port/pins.sh.
+        sync_steps = [s for s in steps
+                      if s.startswith("name: Sync froyo-stable (manifest)\n")]
+        check(len(sync_steps) == 1,
+              "cm6.yml: Sync froyo-stable (manifest) step is missing")
+        if sync_steps:
+            sync_run = sync_steps[0].split("        run: |\n", 1)[-1]
+            check(". port/pins.sh" in sync_run or "source port/pins.sh" in sync_run,
+                  "cm6.yml: Sync froyo-stable step must source port/pins.sh")
+            check("--repo-rev \"$REPO_TOOL_REV\"" in sync_run and
+                  "python3 \"$HOME/repo\" init" in sync_run,
+                  "cm6.yml: repo init must pass --repo-rev \"$REPO_TOOL_REV\"")
 
     # Package job: download the product tree, reconstruct it at the product
     # path, run the verify-only packager + explicit read-only verification,
@@ -268,6 +289,9 @@ if smoke.is_file():
           "boot-smoke.yml: workflow_run must watch 'Canary zips'")
     check("run-id:" in text and "canary-zips-*" in text,
           "boot-smoke.yml: must download the canary artifact by run id")
+    check("if: github.event_name != 'workflow_run' || "
+          "github.event.workflow_run.conclusion != 'cancelled'" in text,
+          "boot-smoke.yml: resolve job must fail on non-success workflow_run")
     for helper in ("boot-smoke-rig.sh", "make-smoke-card.sh", "make-smoke-sd.sh",
                    "boot-smoke.lua", "verify-smoke.py", "check_shot.py"):
         check(f"port/ci/{helper}" in text,
@@ -276,9 +300,11 @@ if smoke.is_file():
     pick_sec = resolve_sec[resolve_sec.index("        id: pick"):]
     pick_env, pick_run = pick_sec.split("        run: |\n", 1)
     check("${{ inputs." not in pick_run and "${{" not in pick_run
-          and all(k in pick_env for k in ("CANARY_RUN_ID: ${{ inputs.canary_run_id }}",
+          and all(k in pick_env for k in ("WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}",
+                                          "CANARY_RUN_ID: ${{ inputs.canary_run_id }}",
                                           "FLAVOR: ${{ inputs.flavor }}",
-                                          "MAX_FRAMES: ${{ inputs.max_frames }}")),
+                                          "MAX_FRAMES: ${{ inputs.max_frames }}"))
+          and '[ "$EVENT_NAME" = workflow_run ] && [ "$WORKFLOW_RUN_CONCLUSION" != success ]' in pick_run,
           "boot-smoke.yml resolve step must pass inputs via env:, not interpolate into run:")
     check("--sd \"$SD_IMG\"" in text and "--sd-commit" not in text,
           "boot-smoke.yml must boot a FAT32 --sd image (not --sd-folder/--sd-commit)")

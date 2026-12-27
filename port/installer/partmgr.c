@@ -396,10 +396,12 @@ static int fat_write_tot(struct disk *d, struct fat *f, uint32_t tot,
 				memset(sec, 0, sizeof(sec));
 			put32(sec + 0x1e8, free_clusters);
 			put32(sec + 0x1ec, next_free);
-			write_at(d->fd, off, sec, sizeof(sec));
+			if (write_at(d->fd, off, sec, sizeof(sec)) < 0)
+				goto err;
 		}
 	}
-	fsync(d->fd);
+	if (fsync(d->fd) < 0)
+		goto err;
 	return 0;
 err:
 	fprintf(stderr, "partmgr: cannot write FAT32 metadata: %s\n",
@@ -451,6 +453,8 @@ static int ext4_open(struct disk *d, struct ext4 *e)
 	if (!e->inode_size)
 		e->inode_size = 128;
 	if (!e->bpg || !e->ipg || !e->inodes || !e->blocks)
+		return -1;
+	if (e->blocks <= e->first_data || e->first_data == UINT32_MAX)
 		return -1;
 	e->groups = (e->blocks - e->first_data + e->bpg - 1) / e->bpg;
 	e->gdt_off = (uint64_t)(e->first_data + 1) * e->block_size;
@@ -663,6 +667,7 @@ static int cmd_delete(struct disk *d)
 	struct fat f;
 	uint64_t max_used = 0, fat_free = 0, first_free = 0;
 	uint64_t restore_sectors, restore_tot, new_clusters, new_free, next_free;
+	uint64_t aligned;
 	uint8_t *e;
 
 	if (d->ext4 < 0) {
@@ -677,7 +682,12 @@ static int cmd_delete(struct disk *d)
 	if (fat_open(d, &f) < 0 || fat_scan(d, &f, &max_used, &fat_free,
 					    &first_free) < 0)
 		return 1;
-	restore_sectors = align_down(d->sectors, 2048) - f.start;
+	aligned = align_down(d->sectors, 2048);
+	if (aligned <= f.start) {
+		fprintf(stderr, "partmgr: card geometry is out of range\n");
+		return 1;
+	}
+	restore_sectors = aligned - f.start;
 	if (restore_sectors > 0xffffffffu / 2048u ||
 	    part_start(d, d->ext4) + part_sectors(d, d->ext4) > d->sectors) {
 		fprintf(stderr, "partmgr: card geometry is out of range\n");
@@ -686,6 +696,10 @@ static int cmd_delete(struct disk *d)
 	restore_tot = (restore_sectors * SECTOR) / f.bps;
 	if (restore_tot > 0xffffffffu) {
 		fprintf(stderr, "partmgr: restored FAT32 is too large\n");
+		return 1;
+	}
+	if (restore_tot <= f.data_start) {
+		fprintf(stderr, "partmgr: restored FAT32 has no data area\n");
 		return 1;
 	}
 	new_clusters = (restore_tot - f.data_start) / f.spc;
@@ -723,7 +737,10 @@ static int cmd_delete(struct disk *d)
 		fprintf(stderr, "partmgr: cannot write MBR: %s\n", strerror(errno));
 		return 1;
 	}
-	fsync(d->fd);
+	if (fsync(d->fd) < 0) {
+		fprintf(stderr, "partmgr: cannot sync MBR: %s\n", strerror(errno));
+		return 1;
+	}
 	if (reread_parttable(d->fd) < 0)
 		return 1;
 	printf("partmgr: ext4 MBR entry cleared; FAT32 volume restored "

@@ -884,7 +884,7 @@ static int ctr_sdhc_pm_resume(struct device *dev)
 
 static int ctr_sdhc_probe(struct platform_device *pdev)
 {
-	int ret;
+	int ret, irq;
 	struct clk *sdclk;
 	struct device *dev;
 	struct mmc_host *mmc;
@@ -941,7 +941,7 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 
 	host->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(host->regs)) {
-		ret = -ENOMEM;
+		ret = PTR_ERR(host->regs);
 		goto free_mmc;
 	}
 
@@ -980,13 +980,23 @@ static int ctr_sdhc_probe(struct platform_device *pdev)
 		 "AR6002 SDHC IRQ timer fallback=v4 period=%ums cap=hardware (N3DS_SDIO_POLL_REALTIME)\n",
 		 SDHC_SDIO_POLL_MS);
 
-	ret = devm_request_threaded_irq(dev, platform_get_irq(pdev, 0),
+	irq = platform_get_irq(pdev, 0);
+	if (irq < 0) {
+		ret = irq;
+		goto free_mmc;
+	}
+	ret = devm_request_threaded_irq(dev, irq,
 					ctr_sdhc_irq, ctr_sdhc_thread_irq,
 					IRQF_SHARED, DRIVER_NAME, host);
 	if (ret)
 		goto free_mmc;
 
-	ret = devm_request_irq(dev, platform_get_irq(pdev, 1),
+	irq = platform_get_irq(pdev, 1);
+	if (irq < 0) {
+		ret = irq;
+		goto free_mmc;
+	}
+	ret = devm_request_irq(dev, irq,
 			       ctr_sdhc_sdio_irq, 0, DRIVER_NAME, host);
 	if (ret)
 		goto free_mmc;

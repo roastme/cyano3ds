@@ -326,6 +326,17 @@ static int parse_hhmm(const char *s)
 	return h * 60 + m;
 }
 
+static int parse_finite_double(const char *s, double *out)
+{
+	char *end;
+	double v = strtod(s, &end);
+
+	if (end == s || *end != '\0' || !isfinite(v))
+		return 0;
+	*out = v;
+	return 1;
+}
+
 static void light_config_parse(const char *path, struct light_config *c)
 {
 	FILE *f;
@@ -340,6 +351,7 @@ static void light_config_parse(const char *path, struct light_config *c)
 	while (fgets(line, sizeof(line), f)) {
 		char *p = trim(line);
 		char *eq, *key, *val;
+		double val_d;
 
 		if (!*p || *p == '#')
 			continue;
@@ -358,17 +370,22 @@ static void light_config_parse(const char *path, struct light_config *c)
 		key = trim(p);
 		val = trim(eq + 1);
 
-		if (!strcmp(key, "night"))
-			c->night_lux = atof(val);
-		else if (!strcmp(key, "day"))
-			c->day_lux = atof(val);
-		else if (!strcmp(key, "scale"))
-			c->scale = atof(val);
-		else if (!strcmp(key, "fixed"))
-			c->fixed_lux = atof(val);
-		else if (!strcmp(key, "hour"))
-			c->forced_hour = atof(val);
-		else if (!strcmp(key, "tz"))
+		if (!strcmp(key, "night")) {
+			if (parse_finite_double(val, &val_d))
+				c->night_lux = val_d;
+		} else if (!strcmp(key, "day")) {
+			if (parse_finite_double(val, &val_d))
+				c->day_lux = val_d;
+		} else if (!strcmp(key, "scale")) {
+			if (parse_finite_double(val, &val_d))
+				c->scale = val_d;
+		} else if (!strcmp(key, "fixed")) {
+			if (parse_finite_double(val, &val_d))
+				c->fixed_lux = val_d;
+		} else if (!strcmp(key, "hour")) {
+			if (parse_finite_double(val, &val_d))
+				c->forced_hour = val_d;
+		} else if (!strcmp(key, "tz"))
 			snprintf(c->tz, sizeof(c->tz), "%s", val);
 		else if (!strcmp(key, "dawn")) {
 			int v = parse_hhmm(val);
@@ -792,13 +809,15 @@ static int write_enable(const char *path, int enabled)
 {
 	int fd;
 	ssize_t n;
+	int err;
 
 	fd = open(path, O_WRONLY);
 	if (fd < 0)
 		return -errno;
 	n = write(fd, enabled ? "1" : "0", 1);
+	err = (n < 0 && errno) ? -errno : -EIO;
 	close(fd);
-	return n == 1 ? 0 : -errno;
+	return n == 1 ? 0 : err;
 }
 
 static void wake_poll(struct sensors_ctx *ctx)
@@ -968,17 +987,22 @@ static int poll_events(struct sensors_poll_device_t *dev, sensors_event_t *data,
 				continue;
 
 			if (s->kind == SENSOR_TYPE_LIGHT) {
-				memset(&data[n], 0, sizeof(data[n]));
-				data[n].version = sizeof(sensors_event_t);
-				data[n].sensor = s->handle;
-				data[n].type = s->type;
-				data[n].timestamp = now;
-				data[n].data[0] = (float)light_read();
-				n++;
+				int handle = s->handle, type = s->type;
+				float lux;
 
 				s->next_ns += s->delay_ns;
 				if (s->next_ns <= now)
 					s->next_ns = now + s->delay_ns;
+				pthread_mutex_unlock(&ctx->lock);
+				lux = (float)light_read();
+				pthread_mutex_lock(&ctx->lock);
+				memset(&data[n], 0, sizeof(data[n]));
+				data[n].version = sizeof(sensors_event_t);
+				data[n].sensor = handle;
+				data[n].type = type;
+				data[n].timestamp = now;
+				data[n].data[0] = lux;
+				n++;
 				continue;
 			}
 

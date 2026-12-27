@@ -86,11 +86,14 @@ jobs:
 
       - name: Host tools
         run: |
+          set -euo pipefail
+          . port/pins.sh
           nproc; free -h
           sudo apt-get update -qq
           sudo apt-get install -y -qq fakeroot e2fsprogs cpio
-          command -v repo >/dev/null || curl -fsSL -o /home/runner/repo \
-            https://storage.googleapis.com/git-repo-downloads/repo
+          [ -f /home/runner/repo ] || curl -fsSL -o /home/runner/repo \
+            "$REPO_LAUNCHER_URL"
+          verify_sha256 /home/runner/repo "$REPO_LAUNCHER_SHA256" "repo launcher"
           chmod +x /home/runner/repo
 
       - name: Restore i386 chroot
@@ -133,18 +136,24 @@ jobs:
           git -C "$M" -c user.name=ci -c user.email=ci@local commit -qm manifest
           echo "manifest commit: $(git -C "$M" rev-parse --short HEAD)"
 
+          . port/pins.sh
+
           mkdir -p "$CM6_DIR"
           cd "$CM6_DIR"
           export GIT_AUTHOR_NAME=cm6-build GIT_AUTHOR_EMAIL=cm6-build@localhost \
                  GIT_COMMITTER_NAME=cm6-build GIT_COMMITTER_EMAIL=cm6-build@localhost
+          synced=0
           [ -d .repo/manifests ] || python3 "$HOME/repo" init --no-repo-verify \
-            -u "file://$M" -b master -m default.xml
+            --repo-rev "$REPO_TOOL_REV" -u "file://$M" -b master -m default.xml
           for i in 1 2 3; do
             echo "repo sync attempt $i"
-            python3 "$HOME/repo" sync -j"$JOBS" -c --no-tags && break
+            if python3 "$HOME/repo" sync -j"$JOBS" -c --no-tags; then
+              synced=1
+              break
+            fi
             sleep $((i * 60))
           done
-          [ -d build ] || { echo "sync did not produce a tree" >&2; exit 1; }
+          [ "$synced" -eq 1 ] && [ -d build ] || { echo "repo sync failed" >&2; exit 1; }
 
       - name: Apply port (device tree + source patches)
         timeout-minutes: 60

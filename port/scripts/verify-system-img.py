@@ -298,7 +298,12 @@ def main(argv):
             # If the stamp names a flavor, it must name this one.
             stamp = img.dump(stamp_path) or b""
             named = set(re.findall(rb"\bcm[679]\b", stamp.lower()))
-            if named and flavor.encode() not in named:
+            if not named:
+                fail(
+                    "source-build stamp %s is empty or does not name a flavor (expected %s)"
+                    % (stamp_path, flavor)
+                )
+            elif flavor.encode() not in named:
                 fail(
                     "source-build stamp %s names %s, not %s"
                     % (stamp_path, b",".join(sorted(named)).decode(), flavor)

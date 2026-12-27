@@ -126,6 +126,7 @@ struct ctr_backlight {
 };
 
 static struct ctr_backlight *ctr_bl_dev;
+static DEFINE_MUTEX(ctr_bl_dev_lock);
 
 static const struct {
 	const char *name;
@@ -329,36 +330,44 @@ static int ctr_bl_power(struct ctr_backlight *bl, bool on, bool deep)
  */
 void ctr_backlight_display_off(bool deep)
 {
-	struct ctr_backlight *bl = ctr_bl_dev;
+	struct ctr_backlight *bl;
 
+	mutex_lock(&ctr_bl_dev_lock);
+	bl = ctr_bl_dev;
 	if (!bl)
-		return;
+		goto out;
 	mutex_lock(&bl->lock);
 	if (!bl->blanked || (deep && !bl->lcd_power_off))
 		ctr_bl_power(bl, false, deep);
 	mutex_unlock(&bl->lock);
+out:
+	mutex_unlock(&ctr_bl_dev_lock);
 }
 EXPORT_SYMBOL_GPL(ctr_backlight_display_off);
 
 void ctr_backlight_display_on(bool deep)
 {
-	struct ctr_backlight *bl = ctr_bl_dev;
+	struct ctr_backlight *bl;
 
+	mutex_lock(&ctr_bl_dev_lock);
+	bl = ctr_bl_dev;
 	if (!bl)
-		return;
+		goto out;
 	mutex_lock(&bl->lock);
 	/* Already restored: lid and platform resume both call this helper. */
 	if (!bl->blanked && !bl->lcd_power_off)
-		goto out;
+		goto out_bl;
 	/* A screen Android turned off stays off across a refused suspend: only
 	 * bring the panel rails back so a later brightness write can unblank. */
 	if (!bl->desired_on) {
 		ctr_bl_power_on_rails(bl);
-		goto out;
+		goto out_bl;
 	}
 	ctr_bl_power(bl, true, bl->lcd_power_off || deep);
-out:
+out_bl:
 	mutex_unlock(&bl->lock);
+out:
+	mutex_unlock(&ctr_bl_dev_lock);
 }
 EXPORT_SYMBOL_GPL(ctr_backlight_display_on);
 
@@ -487,7 +496,6 @@ static int ctr_bl_probe(struct platform_device *pdev)
 		return PTR_ERR(bl->regs);
 
 	platform_set_drvdata(pdev, bl);
-	ctr_bl_dev = bl;
 
 	dev_info(dev, "3DS LCD backlight at %pR (%u ABL banks, %s)\n",
 		 res, (unsigned int)ARRAY_SIZE(ctr_bl_layout),
@@ -539,12 +547,17 @@ static int ctr_bl_probe(struct platform_device *pdev)
 		}
 	}
 
+	mutex_lock(&ctr_bl_dev_lock);
+	WRITE_ONCE(ctr_bl_dev, bl);
+	mutex_unlock(&ctr_bl_dev_lock);
 	return 0;
 }
 
 static int ctr_bl_remove(struct platform_device *pdev)
 {
-	ctr_bl_dev = NULL;
+	mutex_lock(&ctr_bl_dev_lock);
+	WRITE_ONCE(ctr_bl_dev, NULL);
+	mutex_unlock(&ctr_bl_dev_lock);
 	return 0;
 }
 

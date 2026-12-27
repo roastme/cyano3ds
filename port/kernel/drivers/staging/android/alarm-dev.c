@@ -29,10 +29,12 @@
  * MCU alarm registers or a timed wake from PDN.
  */
 
+#include <linux/atomic.h>
 #include <linux/fs.h>
 #include <linux/hrtimer.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pm.h>
 #include <linux/pm_wakeup.h>
 #include <linux/rtc.h>
@@ -73,6 +75,9 @@ int ctr_rtc_set_alarm(const struct rtc_time *tm);
 void ctr_rtc_alarm_clear(void);
 
 static DEFINE_SPINLOCK(alarm_lock);
+static DEFINE_MUTEX(hw_alarm_lock);
+static atomic_t hw_alarm_gen = ATOMIC_INIT(0);
+static atomic_t hw_alarm_clear_gen = ATOMIC_INIT(0);
 static DECLARE_WAIT_QUEUE_HEAD(alarm_wait_queue);
 static struct hrtimer alarm_timers[ANDROID_ALARM_TYPE_COUNT];
 static u32 alarm_enabled;
@@ -139,29 +144,45 @@ static void alarm_program_hw(int type, const struct timespec64 *target)
 			wall = now_rt;
 	}
 
+	mutex_lock(&hw_alarm_lock);
 	rtc_time64_to_tm(wall.tv_sec, &tm);
 	if (!ctr_rtc_set_alarm(&tm)) {
 		hw_alarm_armed = true;
+		atomic_inc(&hw_alarm_gen);
 		pr_info("alarm-dev: MCU RTC alarm set %04d-%02d-%02d %02d:%02d\n",
 			tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday,
 			tm.tm_hour, tm.tm_min);
 	} else {
 		pr_warn("alarm-dev: cannot program MCU RTC alarm\n");
 	}
+	mutex_unlock(&hw_alarm_lock);
+}
+
+static void alarm_clear_hw_cond(bool check_gen, int expected_gen)
+{
+	mutex_lock(&hw_alarm_lock);
+	if (check_gen && atomic_read(&hw_alarm_gen) != expected_gen) {
+		mutex_unlock(&hw_alarm_lock);
+		return;
+	}
+	if (!hw_alarm_armed) {
+		mutex_unlock(&hw_alarm_lock);
+		return;
+	}
+	hw_alarm_armed = false;
+	ctr_rtc_alarm_clear();
+	mutex_unlock(&hw_alarm_lock);
 }
 
 static void alarm_clear_hw(void)
 {
-	if (!hw_alarm_armed)
-		return;
-	hw_alarm_armed = false;
-	ctr_rtc_alarm_clear();
+	alarm_clear_hw_cond(false, 0);
 }
 
 /* The hrtimer runs in softirq context; the MCU clear is an I2C write. */
 static void alarm_clear_workfn(struct work_struct *work)
 {
-	alarm_clear_hw();
+	alarm_clear_hw_cond(true, atomic_read(&hw_alarm_clear_gen));
 }
 static DECLARE_WORK(alarm_clear_work, alarm_clear_workfn);
 
@@ -183,6 +204,7 @@ static enum hrtimer_restart alarm_fired(struct hrtimer *t)
 		/* keep the console awake long enough for AlarmManager to run */
 		if (alarm_device.this_device)
 			pm_wakeup_event(alarm_device.this_device, 0);
+		atomic_set(&hw_alarm_clear_gen, atomic_read(&hw_alarm_gen));
 		schedule_work(&alarm_clear_work);
 	}
 	return HRTIMER_NORESTART;
@@ -360,6 +382,8 @@ static void __exit alarm_dev_exit(void)
 	int i;
 
 	unregister_pm_notifier(&alarm_pm_nb);
+	for (i = 0; i < ANDROID_ALARM_TYPE_COUNT; i++)
+		hrtimer_cancel(&alarm_timers[i]);
 	cancel_work_sync(&alarm_clear_work);
 	alarm_clear_hw();
 	misc_deregister(&alarm_device);

@@ -30,7 +30,7 @@ while true; do
 	if [ -n "$SYS" ] && [ -d "/proc/$SYS/task" ]; then
 		for d in /proc/$SYS/task/*; do
 			[ -d "$d" ] || continue
-			c=$(awk '{print $14+$15}' "$d/stat" 2>/dev/null)
+			c=$(sed 's/^.*) //' "$d/stat" 2>/dev/null | awk '{print $12+$13}')
 			[ -n "$c" ] || continue
 			if [ "$c" -gt "$topn" ]; then
 				topn=$c
@@ -42,7 +42,7 @@ while true; do
 	# A TID is not a PID: the thread's files live under
 	# /proc/<pid>/task/<tid>/, not /proc/<tid>/.  Reading the latter blanked
 	# this whole block (unless the TID happened to collide with a PID).
-	[ -n "$top" ] && tcm=$(sed 's/^.*(//; s/).*$//' "/proc/$SYS/task/$top/stat" 2>/dev/null)
+	[ -n "$top" ] && tcm=$(sed 's/^[^(]*(//; s/)[^)]*$//' "/proc/$SYS/task/$top/stat" 2>/dev/null)
 	# What is that thread actually doing?  If it is in a syscall,
 	# /proc/<pid>/task/<tid>/syscall gives the syscall number, args and the
 	# PC; the kernel PC is field 30 (kstkeip) of the task stat.  The last

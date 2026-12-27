@@ -281,7 +281,7 @@ c6="$(cd "$REL6" && zcat linux/initramfs.cpio.gz \
       | cpio -i --to-stdout etc/media_profiles.xml 2>/dev/null \
       | grep -c '<CamcorderProfiles' || true)"
 printf '  media_profiles CamcorderProfiles: cm7=%s cm6=%s\n' "$c7" "$c6"
-[ "$c7" -ge 1 ] && [ "$c6" -ge 1 ] || die "packed initramfs flavor marker check failed"
+[ "$c7" -eq 2 ] && [ "$c6" -eq 1 ] || die "packed initramfs flavor marker check failed (expected cm7=2 cm6=1, got cm7=$c7 cm6=$c6)"
 grep -q "Build: Cyano3DS $VERSION" "$REL7/ANDROID-3DS-README.txt"
 grep -q "Build: Cyano3DS $VERSION" "$REL6/ANDROID-3DS-README.txt"
 grep -q "Build variant: $WIFI_TAG" "$REL7/ANDROID-3DS-README.txt"

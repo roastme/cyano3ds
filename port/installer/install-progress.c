@@ -35,16 +35,22 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <time.h>
 #include <unistd.h>
+
+#ifdef __linux__
+#include <linux/fs.h>
+#endif
 
 #define CHUNK		(1u << 20)	/* 1 MiB: one SD card write burst */
 #define TICK		10.0		/* console progress line, seconds */
@@ -102,13 +108,18 @@ static void note(const char *fmt, ...)
 	va_end(ap);
 	if (n < 0)
 		return;
+	if ((size_t)n > sizeof(buf) - 3)
+		n = (int)(sizeof(buf) - 3);
 	buf[n++] = '\n';
 	buf[n] = '\0';
 	if (tty >= 0)
 		(void)!write(tty, buf, (size_t)n);
 	m = snprintf(kb, sizeof(kb), "<6>install: %s", buf);
-	if (m > 0 && kmsg >= 0)
+	if (m > 0 && kmsg >= 0) {
+		if ((size_t)m > sizeof(kb) - 1)
+			m = (int)(sizeof(kb) - 1);
 		(void)!write(kmsg, kb, (size_t)m);
+	}
 }
 
 static void mib(char *out, size_t len, double bytes)
@@ -202,7 +213,7 @@ static int cmd_write(int argc, char **argv)
 	double t0, t, last, last_kmsg, prev_done, prev_t;
 	double total, done, written, skipped;
 	long long devsize;
-	int fd, rc = 0;
+	int is_blk = 0, fd, rc = 0;
 
 	if (argc > 1 && (!strcmp(argv[1], "-f") || !strcmp(argv[1], "--full"))) {
 		full = 1;
@@ -232,12 +243,29 @@ static int cmd_write(int argc, char **argv)
 	/* Never run off the end of a partition that is too small: that would
 	 * overwrite whatever follows it. */
 	devsize = lseek(fd, 0, SEEK_END);
+	if (devsize < 0) {
+#ifdef BLKGETSIZE64
+		uint64_t bsz = 0;
+		struct stat st;
+
+		if (fstat(fd, &st) == 0 && S_ISBLK(st.st_mode))
+			is_blk = 1;
+		if (ioctl(fd, BLKGETSIZE64, &bsz) == 0)
+			devsize = (long long)bsz;
+#endif
+	}
+	if (devsize < 0) {
+		note("%s: cannot determine size of %s: %s", label, dev,
+		     strerror(errno));
+		rc = 1;
+		goto out;
+	}
 	if (lseek(fd, 0, SEEK_SET) < 0) {
 		note("%s: cannot seek in %s: %s", label, dev, strerror(errno));
 		rc = 1;
 		goto out;
 	}
-	if (total > 0 && devsize > 0 && devsize < (long long)total) {
+	if (total > 0 && (devsize > 0 || is_blk) && devsize < (long long)total) {
 		note("%s: %s holds %lld bytes, image needs %.0f", label, dev,
 		     devsize, total);
 		rc = 1;

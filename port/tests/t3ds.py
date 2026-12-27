@@ -75,6 +75,8 @@ def have(tool):
 
 
 def run(cmd, **kw):
+    if "input" not in kw:
+        kw.setdefault("stdin", subprocess.DEVNULL)
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 

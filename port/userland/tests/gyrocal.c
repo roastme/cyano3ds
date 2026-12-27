@@ -244,8 +244,12 @@ int main(int argc, char **argv)
 
 	/* Read back through the same path the HAL uses: if the driver ignored
 	 * calibbias the mean would still be the raw one. */
-	for (a = 0; a < 3; a++)
-		sample_axis(dir, axes[a], VERIFY, &mean[a], &spread[a]);
+	for (a = 0; a < 3; a++) {
+		if (sample_axis(dir, axes[a], VERIFY, &mean[a], &spread[a])) {
+			printf("gyrocal: residual read failed\n");
+			goto out;
+		}
+	}
 	printf("gyrocal: calib %d %d %d LSB applied, residual %d %d %d LSB\n",
 	       calib[0], calib[1], calib[2], mean[0], mean[1], mean[2]);
 

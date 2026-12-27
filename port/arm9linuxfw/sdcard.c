@@ -47,6 +47,7 @@
 #define VIRTIO_BLK_T_FLUSH	4	/* no-op here: the card flushes itself */
 #define VIRTIO_BLK_S_OK		0
 #define VIRTIO_BLK_S_IOERR	1
+#define VIRTIO_BLK_S_UNSUPP	2
 
 /*
  * Upper bound on how many virtio requests this device services per call.
@@ -128,40 +129,98 @@ static void sdmc_process_vqueue(vdev_s *vdev, vqueue_s *vq) {
 		u32 type = VIRTIO_BLK_T_IN;
 		u8 status = VIRTIO_BLK_S_OK;
 		bool header_seen = false;
+		int next = -1;
+		u8 *status_buf = NULL;
+		bool status_seen = false;
 
 		do {
 			vdesc_s desc;
+
 			vqueue_get_job_desc(vq, &vjob, &desc);
+			if (!desc.data) {
+				/* Out-of-range descriptor index: cannot fetch
+				 * the next link safely and length/dir are
+				 * uninitialized. */
+				if (status == VIRTIO_BLK_S_OK)
+					status = VIRTIO_BLK_S_IOERR;
+				next = -1;
+				break;
+			}
+			next = vqueue_fetch_job_next(vq, &vjob);
 
 			if (!header_seen) {
 				/* virtio-blk: the header is always first */
 				const vblk_t *blk = (const vblk_t*)desc.data;
+
+				if (desc.dir != HOST_TO_VDEV ||
+				    desc.length < sizeof(vblk_t)) {
+					if (status == VIRTIO_BLK_S_OK)
+						status = VIRTIO_BLK_S_IOERR;
+					header_seen = true;
+					continue;
+				}
 				type = blk->type;
 				sector = (u32)blk->sector_offset;
+				if (type != VIRTIO_BLK_T_IN && type != VIRTIO_BLK_T_OUT &&
+				    type != VIRTIO_BLK_T_FLUSH)
+					status = VIRTIO_BLK_S_UNSUPP;
 				header_seen = true;
 				continue;
+			}
+
+			if (next < 0) {
+				/* Final descriptor: the status byte. */
+				if (desc.dir == VDEV_TO_HOST && desc.length == 1) {
+					status_buf = desc.data;
+					status_seen = true;
+				} else if (status == VIRTIO_BLK_S_OK) {
+					status = VIRTIO_BLK_S_IOERR;
+				}
+				break;
 			}
 
 			if (desc.dir == HOST_TO_VDEV) {
 				/* write data (VIRTIO_BLK_T_OUT) */
 				u32 sectors = desc.length >> 9;
-				if (sectors) {
-					if (sdmmc_sdcard_writesectors(sector, sectors,
-								      (const u8*)desc.data))
+
+				if (type != VIRTIO_BLK_T_OUT || desc.length == 0 ||
+				    (desc.length & 511)) {
+					if (status == VIRTIO_BLK_S_OK)
 						status = VIRTIO_BLK_S_IOERR;
-					sector += sectors;
+					continue;
 				}
-			} else if (desc.length < 512) {
-				/* the status byte (VDEV_TO_HOST, 1 byte) */
-				*(u8*)desc.data = status;
+				if (status == VIRTIO_BLK_S_OK &&
+				    sdmmc_sdcard_writesectors(sector, sectors,
+							      (const u8*)desc.data))
+					status = VIRTIO_BLK_S_IOERR;
+				else if (status == VIRTIO_BLK_S_OK)
+					sector += sectors;
 			} else {
 				/* read data (VIRTIO_BLK_T_IN) */
 				u32 sectors = desc.length >> 9;
-				sdmmc_sdcard_readsectors(sector, sectors, desc.data);
-				sector += sectors;
-				vjob_add_written(&vjob, desc.length);
+
+				if (type != VIRTIO_BLK_T_IN || desc.length == 0 ||
+				    (desc.length & 511)) {
+					if (status == VIRTIO_BLK_S_OK)
+						status = VIRTIO_BLK_S_IOERR;
+					continue;
+				}
+				if (status == VIRTIO_BLK_S_OK) {
+					if (sdmmc_sdcard_readsectors(sector, sectors,
+								    desc.data))
+						status = VIRTIO_BLK_S_IOERR;
+					else {
+						sector += sectors;
+						vjob_add_written(&vjob, desc.length);
+					}
+				}
 			}
-		} while(vqueue_fetch_job_next(vq, &vjob) >= 0);
+		} while(next >= 0);
+
+		if (status_seen && status_buf) {
+			*status_buf = status;
+			vjob_add_written(&vjob, 1);
+		}
 
 		vqueue_push_job(vq, &vjob);
 

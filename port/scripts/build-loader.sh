@@ -73,10 +73,30 @@ ensure_repo arm9linuxfw "$ARM9LINUXFW_URL" "$ARM9LINUXFW_COMMIT"
 
 echo "==> firmtool (private venv: $VENV)"
 if [ -x "$VENV/bin/firmtool" ] && [ "$FIRMTOOL_PINNED" = 1 ]; then
-	du="$(ls "$VENV"/lib/python*/site-packages/firmtool-*.dist-info/direct_url.json 2>/dev/null | head -n1 || true)"
-	if [ -n "$du" ] && ! grep -q "$FIRMTOOL_COMMIT" "$du"; then
-		die "$VENV has a different firmtool commit; remove $VENV and re-run (pinned: $FIRMTOOL_COMMIT)"
-	fi
+	# Read direct_url.json via the venv's own importlib.metadata: this finds
+	# the distribution in site-packages or dist-packages, avoids SIGPIPE from
+	# ls | head under pipefail, and checks the exact vcs_info.commit_id.
+	du_ok="$("$VENV/bin/python3" - "$FIRMTOOL_COMMIT" <<'PY' || true
+import json
+import sys
+from importlib import metadata
+
+want = sys.argv[1]
+try:
+    raw = metadata.distribution("firmtool").read_text("direct_url.json")
+except (metadata.PackageNotFoundError, OSError):
+    raw = None
+if raw:
+    try:
+        info = json.loads(raw)
+    except (ValueError, TypeError):
+        info = None
+    vcs = info.get("vcs_info") if isinstance(info, dict) else None
+    if isinstance(vcs, dict) and vcs.get("commit_id") == want:
+        sys.stdout.write("ok\n")
+PY
+)"
+	[ "$du_ok" = ok ] || die "$VENV has a different firmtool commit; remove $VENV and re-run (pinned: $FIRMTOOL_COMMIT)"
 fi
 if [ ! -x "$VENV/bin/firmtool" ]; then
 	python3 -m venv "$VENV" || die "python3 -m venv failed (apt: python3-venv)"

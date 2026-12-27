@@ -871,6 +871,9 @@ with tempfile.TemporaryDirectory() as td:
           "\t\tif (!(ctr_i2c_read_cnt(i2c) & I2C_CNT_ERRACK))\n"
           "\t\t\treturn i ? i : ctr_i2c_abort(i2c);\n"
           "\tadap->algo_data\t= i2c;\n"
+          "\ti2c->irq = platform_get_irq(pdev, 0);\n"
+          "\tif (!i2c->irq)\n"
+          "\t\treturn -EINVAL;\n"
           "static int ctr_i2c_remove(struct platform_device *pdev)\n"
           "{\n\tstruct ctr_i2c *i2c = platform_get_drvdata(pdev);\n"
           "\t\t.name\t= DRIVER_NAME,\n")
@@ -910,6 +913,10 @@ with tempfile.TemporaryDirectory() as td:
     check("cyano3ds: retry a NAKed I2C transfer" in s and
           "tries = 8" in s and "goto retry;" in s,
           "ctr_i2c.c does not retry a transient NAKed transfer")
+    check("err = platform_get_irq(pdev, 0);" in s and
+          "if (err < 0)" in s and "i2c->irq = err;" in s and
+          "if (!i2c->irq)" not in s,
+          "ctr_i2c.c does not check platform_get_irq() for negative errno")
     s = (root / "include/linux/suspend.h").read_text()
     check("ctr_pm_defer_if_wakelock" in s and
           "ctr_pm_cancel_suspend_request" in s and
@@ -929,7 +936,10 @@ with tempfile.TemporaryDirectory() as td:
     old_bus = ("\t/* bus 2 (0x10144000) is the MCU/LCD I2C bus */\n"
                "\tif (dev->of_node && !strcmp(dev->of_node->name, \"i2c@10144000\"))\n"
                "\t\tctr_i2c_bus2 = adap;\n")
-    p_i2c.write_text(cur[:a] + old_bus + cur[b:])
+    pristine_irq = ("\ti2c->irq = platform_get_irq(pdev, 0);\n"
+                    "\tif (!i2c->irq)\n"
+                    "\t\treturn -EINVAL;\n")
+    p_i2c.write_text(cur[:a] + old_bus + pristine_irq + cur[b:])
     p_susp = root / "include/linux/suspend.h"
     susp_txt = p_susp.read_text()
     susp_txt = susp_txt.replace("bool ctr_pm_defer_if_wakelock(void);\n", "")
@@ -965,6 +975,8 @@ with tempfile.TemporaryDirectory() as td:
           "res->start == 0x10148000" not in s and
           "strcmp(dev->of_node->name" not in s and "i2c@10144000" not in s,
           "phone-sleep block did not repair the old ctr_i2c bus lookup")
+    check("err = platform_get_irq(pdev, 0);" in s,
+          "phone-sleep block did not restore the ctr_i2c platform_get_irq check")
     s = p_susp.read_text()
     check("ctr_pm_defer_if_wakelock" in s and
           "ctr_pm_schedule_suspend_retry" in s,
@@ -972,5 +984,149 @@ with tempfile.TemporaryDirectory() as td:
     s = p_main.read_text()
     check("ctr_pm_defer_if_wakelock()" in s,
           "phone-sleep block did not repair the old state_store deferral")
+
+# --- fix-pxi-notify-defer.py / fix-pxi-notify-always.py / fix-pxi-capture.py --
+# The three PXI scripts touch ctr_pxi.c and ctr_pxi.h in sequence.  A
+# half-patched .c/.h pair must be rejected rather than reported as done,
+# and ctr_cap_pxi must only be published after virtio init succeeds.
+PXI_C = (
+    '#include <linux/platform_device.h>\n'
+    'static void pxi_initialize_host(struct pxi_host *pxi)\n'
+    '{\n'
+    '\tmutex_init(&pxi->fifo_lock);\n'
+    '}\n'
+    '\n'
+    'static bool vpxi_notify(struct virtqueue *vq)\n'
+    '{\n'
+    '\tstruct virtio_pxi_dev *vpd = to_vpxi_dev(vq->vdev);\n'
+    '\tstruct pxi_host *pxi = to_pxi_host(vpd);\n'
+    '\tvpxi_write_reg(pxi, vpd->id, VPXI_REG_QUEUE_NOTIFY(vq->index), 1);\n'
+    '\treturn true;\n'
+    '}\n'
+    '\n'
+    'static int ctr_pxi_probe(struct platform_device *pdev)\n'
+    '{\n'
+    '\terr = pxi_init_virtio(pxi);\n'
+    '\tif (err) {\n'
+    '\t\tpr_err("failed to init virtio bridge (%d)", err);\n'
+    '\t\treturn err;\n'
+    '\t}\n'
+    '\n'
+    '\tpr_info("discovered %d virtio devices", pxi->vpd_count);\n'
+    '\treturn 0;\n'
+    '}\n'
+    '\n'
+    'static int ctr_pxi_remove(struct platform_device *pdev)\n'
+    '{\n'
+    '\treturn -EINVAL;\n'
+    '}\n'
+)
+PXI_H = 'struct pxi_host {\n\tstruct work_struct irq_worker;\n};\n'
+
+
+def pxi_tree(root):
+    write(root, "drivers/platform/nintendo3ds/ctr_pxi.c", PXI_C)
+    write(root, "drivers/platform/nintendo3ds/ctr_pxi.h", PXI_H)
+
+
+def check_pxi_fail(script, root):
+    before = digest(root)
+    r = run_expect_failure(["python3", str(SCRIPTS / script), str(root)])
+    check(digest(root) == before,
+          f"{script} modified files on a half-patched tree")
+    check("half-patched" in r.stderr,
+          f"{script} did not report a half-patched tree: {r.stderr.strip()}")
+
+
+with tempfile.TemporaryDirectory() as td:
+    root = pathlib.Path(td)
+    pxi_tree(root)
+    run_twice("fix-pxi-notify-defer.py", root)
+    s = (root / "drivers/platform/nintendo3ds/ctr_pxi.c").read_text()
+    h = (root / "drivers/platform/nintendo3ds/ctr_pxi.h").read_text()
+    rm = s[s.index("static int ctr_pxi_remove"):]
+    check("vpxi_notify_work" in s and "notify_work" in h and
+          "disable_irq(pxi->sync_irq);" in rm and
+          "cancel_work_sync(&pxi->notify_work);" in rm and
+          "cancel_work_sync(&pxi->irq_worker);" in rm and
+          "disable_irq(pxi->tx_irq);" in rm and
+          "disable_irq(pxi->rx_irq);" in rm and
+          "return -EINVAL;" not in rm and
+          rm.index("disable_irq(pxi->sync_irq);") <
+          rm.index("cancel_work_sync(&pxi->notify_work);") <
+          rm.index("cancel_work_sync(&pxi->irq_worker);") <
+          min(rm.index("disable_irq(pxi->tx_irq);"),
+              rm.index("disable_irq(pxi->rx_irq);")),
+          "fix-pxi-notify-defer.py did not cancel works before disabling tx/rx IRQs")
+    for bad_c, bad_h in ((s.replace("vpxi_notify_work", "vpxi_notify_kick"), h),
+                         (s, h.replace("notify_work", "kick_work"))):
+        write(root, "drivers/platform/nintendo3ds/ctr_pxi.c", bad_c)
+        write(root, "drivers/platform/nintendo3ds/ctr_pxi.h", bad_h)
+        check_pxi_fail("fix-pxi-notify-defer.py", root)
+
+    pxi_tree(root)
+    run_twice("fix-pxi-notify-defer.py", root)
+    run_twice("fix-pxi-notify-always.py", root)
+    s = (root / "drivers/platform/nintendo3ds/ctr_pxi.c").read_text()
+    h = (root / "drivers/platform/nintendo3ds/ctr_pxi.h").read_text()
+    check("notify_pending" in s and "notify_pending" in h and
+          "set_bit(0, &pxi->notify_pending);" in s and
+          "clear_bit(0, &pxi->notify_pending);" in s and
+          "in_atomic() || irqs_disabled()" not in s,
+          "fix-pxi-notify-always.py did not always defer the virtio kick")
+    for bad_c, bad_h in ((s.replace("notify_pending", "notify_flag"), h),
+                         (s, h.replace("notify_pending", "notify_flag"))):
+        write(root, "drivers/platform/nintendo3ds/ctr_pxi.c", bad_c)
+        write(root, "drivers/platform/nintendo3ds/ctr_pxi.h", bad_h)
+        check_pxi_fail("fix-pxi-notify-always.py", root)
+
+    pxi_tree(root)
+    run_twice("fix-pxi-notify-defer.py", root)
+    run_twice("fix-pxi-notify-always.py", root)
+    run_twice("fix-pxi-capture.py", root)
+    s = (root / "drivers/platform/nintendo3ds/ctr_pxi.c").read_text()
+    rm = s[s.index("static int ctr_pxi_remove"):]
+    check(s.count("EXPORT_SYMBOL_GPL(ctr_pxi_mgr_write);") == 1 and
+          s.count("static DEFINE_MUTEX(ctr_cap_pxi_lock);") == 1 and
+          "ctr_cap_pxi = pxi;" in s and
+          "ctr_cap_pxi = NULL;" in rm and
+          s.index("ctr_cap_pxi = pxi;") > s.index("err = pxi_init_virtio(pxi);") and
+          rm.index("struct pxi_host *pxi = platform_get_drvdata(pdev);") <
+          rm.index("ctr_cap_pxi = NULL;") <
+          rm.index("disable_irq(pxi->sync_irq);") <
+          rm.index("return 0;") and
+          s.index("mutex_lock(&ctr_cap_pxi_lock);") < s.index("ctr_cap_pxi = pxi;") and
+          s.index("mutex_lock(&ctr_cap_pxi_lock);") <
+          s.index("pxi = ctr_cap_pxi;") <
+          s.index("vpxi_write_reg(pxi, 0, VPXI_REG_MANAGER(reg), val);") <
+          s.index("mutex_unlock(&ctr_cap_pxi_lock);",
+                  s.index("vpxi_write_reg(pxi, 0, VPXI_REG_MANAGER(reg), val);")) and
+          rm.index("mutex_lock(&ctr_cap_pxi_lock);") <
+          rm.index("ctr_cap_pxi = NULL;") <
+          rm.index("mutex_unlock(&ctr_cap_pxi_lock);"),
+          "fix-pxi-capture.py published or cleared ctr_cap_pxi at the wrong point")
+    # Declaration must precede every statement in ctr_pxi_remove().
+    remove_body = rm.split("\n", 2)[2]
+    check(remove_body.lstrip().startswith("struct pxi_host *pxi = platform_get_drvdata(pdev);"),
+          "fix-pxi-capture.py inserted a statement before a declaration")
+
+    # fix-pxi-capture.py must also apply to a pristine pxi_tree.
+    pxi_tree(root)
+    run_twice("fix-pxi-capture.py", root)
+    s = (root / "drivers/platform/nintendo3ds/ctr_pxi.c").read_text()
+    check(s.count("EXPORT_SYMBOL_GPL(ctr_pxi_mgr_write);") == 1 and
+          "ctr_cap_pxi = pxi;" in s and
+          "ctr_cap_pxi = NULL;" in s[s.index("static int ctr_pxi_remove"):],
+          "fix-pxi-capture.py failed on a pristine pxi_tree")
+
+    # An anchor failure must not leave a partially modified ctr_pxi.c.
+    pxi_tree(root)
+    bad = (root / "drivers/platform/nintendo3ds/ctr_pxi.c").read_text().replace(
+        "err = pxi_init_virtio(pxi);", "err = pxi_init_virtio_other(pxi);")
+    write(root, "drivers/platform/nintendo3ds/ctr_pxi.c", bad)
+    before = digest(root)
+    run_expect_failure(["python3", str(SCRIPTS / "fix-pxi-capture.py"), str(root)])
+    check(digest(root) == before,
+          "fix-pxi-capture.py modified ctr_pxi.c despite a missing anchor")
 
 done()

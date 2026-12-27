@@ -74,10 +74,13 @@ jobs:
 
       - name: Build a bring-up initramfs
         run: |
+          set -euo pipefail
+          . port/pins.sh
           mkdir -p src tools firmware/ath6k/AR6002/nwm out/cm7-init
           ln -sfn ../port/android-staging src/android-staging
-          curl -fsSL -o src/busybox-1.36.1.tar.bz2 \
-            https://busybox.net/downloads/busybox-1.36.1.tar.bz2
+          curl -fsSL -o "src/busybox-${BUSYBOX_VERSION}.tar.bz2" "$BUSYBOX_TARBALL_URL"
+          verify_sha256 "src/busybox-${BUSYBOX_VERSION}.tar.bz2" \
+            "$BUSYBOX_TARBALL_SHA256" "busybox tarball"
 
           # Synthetic NWM blobs at the GBATEK block sizes test_wifi checks.
           head -c 56   /dev/zero > firmware/ath6k/AR6002/nwm/stub_data.bin

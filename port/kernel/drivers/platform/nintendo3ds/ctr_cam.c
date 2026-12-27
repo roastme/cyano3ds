@@ -81,6 +81,7 @@
 #include <linux/uaccess.h>
 #include <linux/vmalloc.h>
 #include <linux/kthread.h>
+#include <linux/kref.h>
 #include <linux/sched.h>
 #include <linux/wait.h>
 #include <linux/spinlock.h>
@@ -227,6 +228,8 @@ struct ctr_cam_port {
 };
 
 struct ctr_cam {
+	struct kref ref;
+	bool removed;
 	struct device *dev;
 	void __iomem *pdn;
 	struct ctr_cam_port port[2];
@@ -600,10 +603,10 @@ static void ctr_cam_deliver(struct ctr_cam *cam)
 	swap(cam->fill, cam->ready);
 	cam->ready_len = cam->frame_bytes;
 	cam->ready_seq++;
+	cam->stats.frames++;
 	spin_unlock(&cam->buf_lock);
 	wake_up_interruptible(&cam->frame_wq);
 
-	cam->stats.frames++;
 	cam->consec_overruns = 0;
 	cam->pos = 0;
 	cam->need_gap = !cam->gapless;
@@ -611,15 +614,17 @@ static void ctr_cam_deliver(struct ctr_cam *cam)
 
 static void ctr_cam_gap(struct ctr_cam *cam)
 {
+	spin_lock(&cam->buf_lock);
 	cam->stats.last_gap_bytes = cam->since_gap;
+	if (!cam->need_gap && cam->pos)
+		cam->stats.short_frames++;
+	spin_unlock(&cam->buf_lock);
 	if (cam->gaps_logged < 4) {
 		cam->gaps_logged++;
 		dev_info(cam->dev, "%s: frame gap after %u bytes (a %ux%u frame is %u)\n",
 			 cam->sensor[cam->cur].name, cam->since_gap,
 			 cam->width, cam->height, cam->frame_bytes);
 	}
-	if (!cam->need_gap && cam->pos)
-		cam->stats.short_frames++;
 	cam->since_gap = 0;
 	cam->pos = 0;
 	cam->need_gap = false;
@@ -629,7 +634,9 @@ static void ctr_cam_drain(struct ctr_cam *cam, struct ctr_cam_port *p,
 			  unsigned int n)
 {
 	cam->since_gap += n * 4;
+	spin_lock(&cam->buf_lock);
 	cam->stats.words += n;
+	spin_unlock(&cam->buf_lock);
 
 	while (n) {
 		u32 *dst;
@@ -669,13 +676,17 @@ static void ctr_cam_overrun(struct ctr_cam *cam, struct ctr_cam_port *p)
 	int ret;
 
 	ctr_cam_port_stop(p, &cam->win);
+	spin_lock(&cam->buf_lock);
 	cam->stats.overruns++;
+	spin_unlock(&cam->buf_lock);
 
 	if (++cam->consec_overruns >= CAM_OVERRUN_SLOWDOWN &&
 	    cam->p1 < CAM_P1_MAX) {
 		cam->p1++;
 		cam->p1_learned[cam->width > 320] = cam->p1;
+		spin_lock(&cam->buf_lock);
 		cam->stats.p1 = cam->p1;
+		spin_unlock(&cam->buf_lock);
 		dev_warn(cam->dev,
 			 "%s: %u overruns without a frame; slowing the pixel clock to P1 %u\n",
 			 s->name, cam->consec_overruns, cam->p1);
@@ -796,8 +807,10 @@ static int ctr_cam_thread(void *data)
 		if (n) {
 			u64 drain_start = ktime_get_ns();
 
+			spin_lock(&cam->buf_lock);
 			if (n > cam->stats.max_fifo)
 				cam->stats.max_fifo = n;
+			spin_unlock(&cam->buf_lock);
 			ctr_cam_drain(cam, p, n);
 			max_drain = max_t(u64, max_drain, ktime_get_ns() - drain_start);
 			cam->last_data_ns = ktime_get_ns();
@@ -858,17 +871,21 @@ static int ctr_cam_thread(void *data)
 		/* Only between frames: the i2c reads below take milliseconds. */
 		if (now > next_report && !cam->since_gap) {
 			struct apt a = { .cam = cam, .s = s };
-			u32 frames = cam->stats.frames;
+			struct ctr_cam_stats st;
 			u16 ae_index = apt_mcu_rd(&a, MT9V113_VAR_AE_INDEX);
 			u16 ae_gain = apt_mcu_rd(&a, MT9V113_VAR_AE_VIRTGAIN);
 
+			spin_lock(&cam->buf_lock);
+			st = cam->stats;
+			spin_unlock(&cam->buf_lock);
+
 			dev_info(cam->dev,
 				 "%s: %u frames (%u in 10 s), %u short, %u overruns, last gap-to-gap %u bytes (want %u), FIFO peak %u, P1 %u, AE index %u (max %u) gain 0x%02x (i2c %d)\n",
-				 s->name, frames,
-				 frames - frames_at_report,
-				 cam->stats.short_frames, cam->stats.overruns,
-				 cam->stats.last_gap_bytes, cam->frame_bytes,
-				 cam->stats.max_fifo, cam->p1, ae_index,
+				 s->name, st.frames,
+				 st.frames - frames_at_report,
+				 st.short_frames, st.overruns,
+				 st.last_gap_bytes, cam->frame_bytes,
+				 st.max_fifo, cam->p1, ae_index,
 				 ae_max_index, ae_gain, a.err);
 			dev_info(cam->dev,
 				 "%s: diag: %u passes in 10 s, longest pass gap %llu us, longest drain %llu us, last overrun STAT %04x\n",
@@ -878,7 +895,7 @@ static int ctr_cam_thread(void *data)
 			passes = 0;
 			max_pass_gap = 0;
 			max_drain = 0;
-			frames_at_report = frames;
+			frames_at_report = st.frames;
 			next_report = ktime_get_ns() + CAM_REPORT_NS;
 		}
 
@@ -901,6 +918,7 @@ static int ctr_cam_thread(void *data)
 static void ctr_cam_stream_stop(struct ctr_cam *cam)
 {
 	struct ctr_cam_sensor *s;
+	u32 frames, short_frames, overruns;
 
 	if (cam->cur < 0)
 		return;
@@ -918,9 +936,13 @@ static void ctr_cam_stream_stop(struct ctr_cam *cam)
 	spin_unlock(&cam->buf_lock);
 	wake_up_interruptible(&cam->frame_wq);
 
+	spin_lock(&cam->buf_lock);
+	frames = cam->stats.frames;
+	short_frames = cam->stats.short_frames;
+	overruns = cam->stats.overruns;
+	spin_unlock(&cam->buf_lock);
 	dev_info(cam->dev, "%s: stopped after %u frames, %u short, %u overruns\n",
-		 s->name, cam->stats.frames, cam->stats.short_frames,
-		 cam->stats.overruns);
+		 s->name, frames, short_frames, overruns);
 	cam->cur = -1;
 }
 
@@ -966,8 +988,10 @@ static int ctr_cam_stream_start(struct ctr_cam *cam,
 			      CAM_P1_MAX));
 	cam->gapless = false;
 	cam->gaps_logged = 0;
+	spin_lock(&cam->buf_lock);
 	memset(&cam->stats, 0, sizeof(cam->stats));
 	cam->stats.p1 = cam->p1;
+	spin_unlock(&cam->buf_lock);
 
 	/* N3DS_CAM_RECEIVER_RESET: before the sensor drives the bus again. */
 	ctr_cam_port_reset(&cam->port[s->port], &cam->win);
@@ -1004,6 +1028,13 @@ static int ctr_cam_stream_start(struct ctr_cam *cam,
 
 /* ---- /dev/ctr_cam --------------------------------------------------------- */
 
+static void ctr_cam_free(struct kref *ref)
+{
+	struct ctr_cam *cam = container_of(ref, struct ctr_cam, ref);
+
+	kfree(cam);
+}
+
 static struct ctr_cam *ctr_cam_from_file(struct file *f)
 {
 	return container_of(f->private_data, struct ctr_cam, misc);
@@ -1016,6 +1047,10 @@ static int ctr_cam_open(struct inode *inode, struct file *f)
 	int ret = 0;
 
 	mutex_lock(&cam->lock);
+	if (READ_ONCE(cam->removed)) {
+		mutex_unlock(&cam->lock);
+		return -ENODEV;
+	}
 	if (cam->opened) {
 		ret = -EBUSY;
 		goto out;
@@ -1037,6 +1072,7 @@ static int ctr_cam_open(struct inode *inode, struct file *f)
 	cam->ready_seq = cam->user_seq = 0;
 	cam->ready_len = 0;
 	cam->opened = true;
+	kref_get(&cam->ref);
 out:
 	mutex_unlock(&cam->lock);
 	return ret;
@@ -1048,13 +1084,15 @@ static int ctr_cam_release(struct inode *inode, struct file *f)
 	unsigned int i;
 
 	mutex_lock(&cam->lock);
-	ctr_cam_stream_stop(cam);
+	if (!READ_ONCE(cam->removed))
+		ctr_cam_stream_stop(cam);
 	for (i = 0; i < 3; i++) {
 		vfree(cam->buf[i]);
 		cam->buf[i] = NULL;
 	}
 	cam->opened = false;
 	mutex_unlock(&cam->lock);
+	kref_put(&cam->ref, ctr_cam_free);
 	return 0;
 }
 
@@ -1063,7 +1101,8 @@ static bool ctr_cam_frame_waiting(struct ctr_cam *cam)
 	bool ret;
 
 	spin_lock(&cam->buf_lock);
-	ret = cam->ready_seq != cam->user_seq || !cam->streaming;
+	ret = READ_ONCE(cam->removed) || cam->ready_seq != cam->user_seq ||
+	      !cam->streaming;
 	spin_unlock(&cam->buf_lock);
 	return ret;
 }
@@ -1111,6 +1150,10 @@ static ssize_t ctr_cam_read(struct file *f, char __user *ubuf, size_t len,
 	}
 
 	spin_lock(&cam->buf_lock);
+	if (READ_ONCE(cam->removed)) {
+		spin_unlock(&cam->buf_lock);
+		return -ENODEV;
+	}
 	if (!cam->streaming) {
 		spin_unlock(&cam->buf_lock);
 		return -EIO;
@@ -1150,16 +1193,26 @@ static long ctr_cam_ioctl(struct file *f, unsigned int cmd, unsigned long arg)
 		if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
 			return -EFAULT;
 		mutex_lock(&cam->lock);
-		ret = ctr_cam_stream_start(cam, &cfg);
+		if (READ_ONCE(cam->removed))
+			ret = -ENODEV;
+		else
+			ret = ctr_cam_stream_start(cam, &cfg);
 		mutex_unlock(&cam->lock);
 		return ret;
 	case CTR_CAM_IOC_STOP:
 		mutex_lock(&cam->lock);
-		ctr_cam_stream_stop(cam);
+		if (READ_ONCE(cam->removed))
+			ret = -ENODEV;
+		else {
+			ctr_cam_stream_stop(cam);
+			ret = 0;
+		}
 		mutex_unlock(&cam->lock);
-		return 0;
+		return ret;
 	case CTR_CAM_IOC_STATS:
+		spin_lock(&cam->buf_lock);
 		st = cam->stats;
+		spin_unlock(&cam->buf_lock);
 		if (copy_to_user((void __user *)arg, &st, sizeof(st)))
 			return -EFAULT;
 		return 0;
@@ -1253,7 +1306,7 @@ static int ctr_cam_probe(struct platform_device *pdev)
 	unsigned int i;
 	int ret;
 
-	cam = devm_kzalloc(&pdev->dev, sizeof(*cam), GFP_KERNEL);
+	cam = kzalloc(sizeof(*cam), GFP_KERNEL);
 	if (!cam)
 		return -ENOMEM;
 
@@ -1261,6 +1314,7 @@ static int ctr_cam_probe(struct platform_device *pdev)
 	cam->cur = -1;
 	mutex_init(&cam->lock);
 	spin_lock_init(&cam->buf_lock);
+	kref_init(&cam->ref);
 	init_waitqueue_head(&cam->frame_wq);
 	platform_set_drvdata(pdev, cam);
 
@@ -1278,7 +1332,8 @@ static int ctr_cam_probe(struct platform_device *pdev)
 			PTR_ERR_OR_ZERO(cam->port[1].regs),
 			PTR_ERR_OR_ZERO(cam->port[0].fifo),
 			PTR_ERR_OR_ZERO(cam->port[1].fifo));
-		return -ENODEV;
+		ret = -ENODEV;
+		goto err_free;
 	}
 
 	bus0 = ctr_cam_bus(cam, 0);
@@ -1293,7 +1348,8 @@ static int ctr_cam_probe(struct platform_device *pdev)
 		if (!IS_ERR_OR_NULL(bus1))
 			i2c_put_adapter(bus1);
 		dev_info(cam->dev, "i2c bus not registered yet; deferring probe\n");
-		return -EPROBE_DEFER;
+		ret = -EPROBE_DEFER;
+		goto err_free;
 	}
 
 	cam->sensor[CTR_CAM_OUTER_RIGHT] = (struct ctr_cam_sensor) {
@@ -1330,7 +1386,7 @@ static int ctr_cam_probe(struct platform_device *pdev)
 	if (ret) {
 		dev_err(cam->dev, "misc_register failed: %d\n", ret);
 		ctr_cam_put_buses(cam);
-		return ret;
+		goto err_free;
 	}
 
 	dev_info(cam->dev,
@@ -1339,6 +1395,10 @@ static int ctr_cam_probe(struct platform_device *pdev)
 		 cam->sensor[1].present ? "yes" : "NO",
 		 cam->sensor[2].present ? "yes" : "NO");
 	return 0;
+
+err_free:
+	kfree(cam);
+	return ret;
 }
 
 static int ctr_cam_remove(struct platform_device *pdev)
@@ -1346,18 +1406,21 @@ static int ctr_cam_remove(struct platform_device *pdev)
 	struct ctr_cam *cam = platform_get_drvdata(pdev);
 
 	/*
-	 * Stop streaming first (under cam->lock, like release/open):
-	 * stream_stop() kthread_stops the drain thread and parks the
-	 * sensor.  Deregistering the misc device and freeing the state
-	 * while the thread was still draining FIFO words into it was a
-	 * use-after-free on unbind-while-streaming.
+	 * Mark removed and stop streaming under cam->lock before deregistering
+	 * so an open() that already passed the misc_mtx lookup cannot allocate
+	 * buffers and get a live fd while teardown is in progress.  Releasing
+	 * cam->lock before misc_deregister() avoids nesting with misc_mtx.
+	 * The final kref_put() frees cam once all open fds are released.
 	 */
 	mutex_lock(&cam->lock);
+	WRITE_ONCE(cam->removed, true);
 	ctr_cam_stream_stop(cam);
 	mutex_unlock(&cam->lock);
 	misc_deregister(&cam->misc);
+	wake_up_all(&cam->frame_wq);
 	ctr_cam_put_buses(cam);
 	iowrite8(ioread8(cam->pdn) & ~PDN_CAM_CLOCK_ENABLE, cam->pdn);
+	kref_put(&cam->ref, ctr_cam_free);
 	return 0;
 }
 

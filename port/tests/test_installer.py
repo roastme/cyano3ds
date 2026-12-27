@@ -9,6 +9,7 @@ functions from init.sh against a temporary SD-card directory, and exercises
 partmgr / ctr-part -r / install-menu on a synthetic FAT32 + ext4 card.
 """
 import hashlib
+import gzip
 import os
 import shutil
 import struct
@@ -92,7 +93,7 @@ with tempfile.TemporaryDirectory() as td:
         path = td / name
         path.write_text("#!/bin/sh\n"
                         'die() { echo "DIE: $*" >&2; exit 99; }\n'
-                        'say() { echo "say: $*"; }\n'
+                        'say() { echo "say: $*"; [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         + block + "\n" + commands)
         return run(shell + [str(path)])
 
@@ -450,11 +451,16 @@ with tempfile.TemporaryDirectory() as td:
         ("/bin/install-menu", "$MENU_BIN"),
         ("/bin/install-progress", "$PROG_BIN"),
         ("/sys/class/block", "$SYS_BLOCK"),
+        ("/sys/devices/system/cpu/online", "$CPU_ONLINE"),
         ("/proc/mounts", "$PROCMOUNTS"),
+        ("/tmp/chunk.", "$PM_TMP/chunk."),
+        ("/tmp/repart.log", "$PM_TMP/repart.log"),
+        ("/tmp/ext4-img.bad", "$PM_TMP/ext4-img.bad"),
         ("/mnt/sd", "$SD"),
         ("/mnt/", "$MNT/"),
         ('[ ! -b "$PART2" ]', '! is_block "$PART2"'),
         ('[ -b "$PART2" ]', 'is_block "$PART2"'),
+        ('of="$PART2"', 'of="$PART2_FILE"'),
     ):
         pm_block = pm_block.replace(old, new)
 
@@ -462,15 +468,18 @@ with tempfile.TemporaryDirectory() as td:
     pmsd = pmroot / "sd"
     pmmnt = pmroot / "mnt"
     pmsys = pmroot / "sys"
+    pmtmp = pmroot / "tmp"
     for d in (pmsd / "installer", pmsd / "android", pmmnt / "system/bin",
-              pmsys / "vda2"):
+              pmsys / "vda2", pmsd / "CYANO3DS", pmtmp):
         d.mkdir(parents=True)
+    (pmsys / "vda2/dev").write_text("254:2\n")
+    (pmroot / "cpu-online").write_text("0\n")
     (pmmnt / "system/bin/app_process").write_bytes(b"x")
     (pmmnt / "system/bin/app_process").chmod(0o755)
     (pmsd / "android/system.img").write_bytes(b"system")
     (pmsd / "installer/SHA256SUMS").write_text("")
     for size in (192, 256, 320):
-        (pmsd / f"installer/ext4-{size}.img.gz").write_bytes(b"gz")
+        (pmsd / f"installer/ext4-{size}.img.gz").write_bytes(gzip.compress(b""))
     (pmsd / "installer/production-initramfs.cpio.gz").write_bytes(b"init")
 
     def write_stub(name, body):
@@ -481,7 +490,8 @@ with tempfile.TemporaryDirectory() as td:
 
     prog_bin = write_stub("stub-progress",
                           'case "$1" in\n'
-                          '  watch) sleep 60 ;;\n'
+                          '  watch) exec sleep 60 ;;\n'
+                          '  write) echo "PROGRESS-WRITE: $*" >> "$CALLLOG"; cat >/dev/null; echo 0 ;;\n'
                           '  *) echo 0 ;;\n'
                           'esac\n')
     pm_bin = write_stub("stub-partmgr",
@@ -493,11 +503,12 @@ with tempfile.TemporaryDirectory() as td:
                         '      echo "EXT4-GEOM LBA ${MBR_START} SECTORS ${MBR_SECTORS}"\n'
                         '    }\n'
                         '    ;;\n'
-                        '  delete) echo "PM-DELETE: $*" >> "$CALLLOG" ;;\n'
+                        '  delete) echo "PM-DELETE: $*" >> "$CALLLOG"; [ "${CTR_VERBOSE:-0}" = 1 ] && echo "PM-DELETE: $*" ;;\n'
                         'esac\n')
     ctr_bin = write_stub("stub-ctr-part",
                          'echo "CTR-PART: $*" >> "$CALLLOG"\n'
-                         'if grep -Eq " $PART2 " "$PROCMOUNTS"; then\n'
+                         '[ "${CTR_VERBOSE:-0}" = 1 ] && echo "CTR-PART: $*"\n'
+                         'if grep -Eq "(^| )$PART2 " "$PROCMOUNTS"; then\n'
                          '  echo "CTR_UNMOUNTED=no" >> "$CALLLOG"\n'
                          'else\n'
                          '  echo "CTR_UNMOUNTED=yes" >> "$CALLLOG"\n'
@@ -513,15 +524,23 @@ with tempfile.TemporaryDirectory() as td:
         path = td / name
         path.write_text("#!/bin/sh\n"
                         'die() { echo "DIE: $*" >&2; exit 99; }\n'
-                        'say() { echo "say: $*"; }\n'
+                        'say() { echo "say: $*"; [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         'step() { say "step: $*"; }\n'
-                        'is_block() { return "${IS_BLOCK_RC:-0}"; }\n'
-                        'mknod() { :; }\n'
+                        'is_block() { [ "$1" = "$PART2" ] && [ "${IS_BLOCK_RC:-0}" = 0 ]; }\n'
+                        'mknod() { echo "MKNOD: $*" >> "$CALLLOG"; return 1; }\n'
+                        'stat() {\n'
+                        '  if [ "$1" = "-c" ] && [ "$2" = "%t:%T" ] && [ "$3" = "$PART2" ]; then\n'
+                        '    echo "${PART2_STAT_HEX-fe:2}"; return 0;\n'
+                        '  fi\n'
+                        '  command stat "$@"\n'
+                        '}\n'
                         'sync() { :; }\n'
+                        'mount_sd() { mount -t vfat -o rw /dev/vda1 "$SD"; }\n'
                         'unmount_sd() { sync; umount "$SD"; LOG=""; }\n'
                         'mount() {\n'
                         '  echo "MOUNT: $*" >> "$CALLLOG"\n'
                         '  [ "${MOUNT_RC:-0}" = 0 ] || return "${MOUNT_RC}"\n'
+                        '  echo "MOUNT-FIRST: $1" >> "$CALLLOG"\n'
                         '  _mnt=""\n'
                         '  for _a in "$@"; do _prev=$_mnt; _mnt=$_a; done\n'
                         '  echo "$_prev $_mnt rw 0 0" >> "$PROCMOUNTS"\n'
@@ -534,13 +553,27 @@ with tempfile.TemporaryDirectory() as td:
                         '  mv "$PROCMOUNTS.tmp" "$PROCMOUNTS"\n'
                         '  return 0\n'
                         '}\n'
-                        'partprobe() { echo "PARTPROBE: $*" >> "$CALLLOG"; return 0; }\n'
+                        'partprobe() {\n'
+                        '  echo "PARTPROBE: $*" >> "$CALLLOG"\n'
+                        '  if grep -Eq "(^| )($PART2|$SDDEV|$WHOLE) " "$PROCMOUNTS"; then\n'
+                        '    echo "PARTPROBE: busy" >> "$CALLLOG"\n'
+                        '    return 1\n'
+                        '  fi\n'
+                        '  if [ "${PARTPROBE_SYNC_START:-0}" = 1 ]; then\n'
+                        '    echo "$MBR_START" > "$SYS_BLOCK/vda2/start"\n'
+                        '    echo "$MBR_SECTORS" > "$SYS_BLOCK/vda2/size"\n'
+                        '  fi\n'
+                        '  return 0\n'
+                        '}\n'
                         'blockdev() { echo "${BLOCKDEV_SIZE:-}"; }\n'
                         + pm_block + "\n" + commands)
         env = dict(os.environ)
         env.update(
             SD=str(pmsd), MNT=str(pmmnt), SYS_BLOCK=str(pmsys),
+            PM_TMP=str(pmtmp), CPU_ONLINE=str(pmroot / "cpu-online"),
+            PART2_FILE=str(pmroot / "vda2"),
             PROCMOUNTS=str(pmroot / "mounts"), CALLLOG=str(pmroot / "calls.log"),
+            PROD_INIT=str(pmsd / "installer/production-initramfs.cpio.gz"),
             PM_BIN=str(pm_bin), CTR_BIN=str(ctr_bin),
             MENU_BIN=str(menu_bin), PROG_BIN=str(prog_bin),
             SDDEV="/dev/vda1", WHOLE="/dev/vda", PART2="/dev/vda2",
@@ -551,6 +584,9 @@ with tempfile.TemporaryDirectory() as td:
             env.update(extra_env)
         (pmroot / "mounts").write_text(mounts or "/dev/vda1 " + str(pmsd) + " rw 0 0\n")
         (pmroot / "calls.log").write_text("")
+        for f in pmtmp.iterdir():
+            f.unlink()
+        (pmsd / "CYANO3DS/partmgr.log").write_text("")
         return run(shell + [str(path)], env=env)
 
     # refresh_system unmounts /mnt/ext4, /mnt/system and /mnt/data on success
@@ -589,16 +625,34 @@ with tempfile.TemporaryDirectory() as td:
     # repartition actions must unmount /mnt/ext4 before calling ctr-part or
     # partmgr delete, and refuse if a mount cannot be cleared.
     ext4_mount = "/dev/vda2 " + str(pmmnt / "ext4") + " rw 0 0\n"
-    r = pm_harness('( pm_action_recreate ) || :\n',
+    # Stale sysfs is synced only by partprobe once everything is unmounted.
+    # wait_for_part2 must run before mount_sd so BLKRRPART is not EBUSY.
+    (pmsys / "vda2/start").write_text("2048\n")
+    (pmsys / "vda2/size").write_text("1048576\n")
+    r = pm_harness('pm_action_recreate\n'
+                   'echo "RECREATE_RC=$?"\n',
                    "recreate-order.sh",
-                   {"MENU_ANS": "recreate", "CTR_RC": "1",
-                    "SYS_START": "524288", "SYS_SIZE": "524288"},
+                   {"MENU_ANS": "recreate", "CTR_RC": "0",
+                    "PARTPROBE_SYNC_START": "1",
+                    "CTR_VERBOSE": "1"},
                    mounts="/dev/vda1 " + str(pmsd) + " rw 0 0\n" + ext4_mount)
     calllog = (pmroot / "calls.log").read_text()
     check("CTR_UNMOUNTED=yes" in calllog and
           calllog.index("UMOUNT: " + str(pmmnt / "ext4")) <
           calllog.index("CTR-PART:"),
           "pm_action_recreate repartitioned with ext4 mounted: " + calllog)
+    check("RECREATE_RC=0" in r.stdout and
+          r.returncode == 0 and
+          "DIE:" not in r.stderr and
+          "PARTPROBE: busy" not in calllog and
+          "MKNOD:" not in calllog and
+          calllog.index("PARTPROBE: /dev/vda") <
+          calllog.index("MOUNT-FIRST: -t"),
+          "pm_action_recreate did not wait for part2 before mount_sd: "
+          + r.stdout + r.stderr + calllog)
+    check("CTR-PART: -r -e 256 -m 512 /dev/vda" in
+          (pmsd / "CYANO3DS/partmgr.log").read_text(),
+          "ctr-part output was not mirrored into CYANO3DS/partmgr.log")
 
     r = pm_harness('( pm_action_delete ) || :\n',
                    "delete-order.sh",
@@ -634,6 +688,184 @@ with tempfile.TemporaryDirectory() as td:
     check(r.returncode == 0 and "RC=0" in r.stdout,
           "wait_for_part2 rejected MBR-matching geometry: "
           + r.stdout + r.stderr)
+
+    # partprobe must detect a mounted device even at column 0 of PROCMOUNTS.
+    r = pm_harness('partprobe "$WHOLE"; echo RC=$?\n', "partprobe-busy.sh",
+                   mounts="/dev/vda1 " + str(pmsd) + " rw 0 0\n")
+    check(r.returncode == 0 and "RC=1" in r.stdout and
+          "PARTPROBE: busy" in (pmroot / "calls.log").read_text(),
+          "partprobe did not report busy for a column-0 mount: "
+          + r.stdout + r.stderr + (pmroot / "calls.log").read_text())
+
+    # ctr-part must detect a mounted ext4 partition at column 0 too.
+    r = pm_harness('CALLLOG="$PM_TMP/ctr-calls" sh "$CTR_BIN" -r\n',
+                   "ctr-busy.sh",
+                   mounts="/dev/vda2 " + str(pmmnt / "ext4") + " rw 0 0\n")
+    check("CTR_UNMOUNTED=no" in (pmtmp / "ctr-calls").read_text(),
+          "stub-ctr-part missed a column-0 ext4 mount: "
+          + r.stdout + r.stderr + (pmtmp / "ctr-calls").read_text())
+
+    # H4: wait_for_part2 diagnostics must be buffered into /tmp/repart.log
+    # while /mnt/sd is unmounted, then flushed into CYANO3DS/partmgr.log.
+    (pmsys / "vda2/start").write_text("2048\n")
+    (pmsys / "vda2/size").write_text("1048576\n")
+    r = pm_harness('pm_action_recreate\n', "recreate-wait-fail.sh",
+                   {"MENU_ANS": "recreate", "CTR_RC": "0",
+                    "CTR_VERBOSE": "1"})
+    log = (pmsd / "CYANO3DS/partmgr.log").read_text()
+    check(r.returncode == 99 and "failed to remount" not in r.stderr and
+          "CTR-PART: -r -e 256 -m 512 /dev/vda" in log and
+          "does not match the MBR ext4 geometry" in log,
+          "recreate did not flush wait_for_part2 diagnostics into partmgr.log: "
+          + r.stdout + r.stderr + log)
+    (pmsys / "vda2/start").write_text("524288\n")
+    (pmsys / "vda2/size").write_text("524288\n")
+
+    # M4: a failed remount after repartition must die and echo the buffered
+    # /tmp/repart.log to the console instead of losing it on tmpfs.
+    for action, marker in (
+        ("recreate", "CTR-PART: -r -e 256 -m 512 /dev/vda"),
+        ("delete", "PM-DELETE:"),
+    ):
+        r = pm_harness('pm_action_' + action + '\n',
+                       "remount-fail-" + action + ".sh",
+                       {"MENU_ANS": action, "MOUNT_RC": "1",
+                        "CTR_VERBOSE": "1"})
+        check(r.returncode == 99 and "failed to remount" in r.stderr and
+              marker in r.stdout,
+              f"{action} ignored a failed remount or lost the buffered log: "
+              + r.stdout + r.stderr)
+        check(not (pmtmp / "repart.log").exists(),
+              f"{action} left /tmp/repart.log behind after remount failure")
+
+    # sysfs dev must match the node's major:minor, not just start/size.
+    r = pm_harness('wait_for_part2; echo RC=$?\n', "dev-mismatch.sh",
+                   {"PART2_STAT_HEX": "fe:3"})
+    check(r.returncode == 0 and "RC=1" in r.stdout,
+          "wait_for_part2 accepted a mismatched device number: "
+          + r.stdout + r.stderr)
+    r = pm_harness('wait_for_part2; echo RC=$?\n', "dev-match.sh",
+                   {"PART2_STAT_HEX": "fe:2"})
+    check(r.returncode == 0 and "RC=0" in r.stdout,
+          "wait_for_part2 rejected the matching device number: "
+          + r.stdout + r.stderr)
+
+    # Malformed stat hex must be rejected directly (no 10s wait loop).
+    for bad_hex in ("fe", "", "fe:2:3", "zz:2", ":2", "fe:"):
+        r = pm_harness('sys_geom_matches "$MBR_START" "$MBR_SECTORS"; '
+                       'echo RC=$?\n', "dev-malformed.sh",
+                       {"PART2_STAT_HEX": bad_hex})
+        check(r.returncode == 0 and "RC=1" in r.stdout,
+              f"sys_geom_matches accepted malformed PART2_STAT_HEX={bad_hex!r}: "
+              + r.stdout + r.stderr)
+
+    # validate_idx: 3 args (max, gzmax), strictly monotonic M from 0,
+    # non-overlapping COFF within gzmax, and CLEN > 0 unconditionally.
+    idx = td / "test.idx"
+    idx.write_text("# blocked-gzip index\n"
+                   "0 0 0 10 0 1048576\n"
+                   "1 1048576 10 10 1 1048576\n")
+    r = pm_harness('validate_idx "$IDX" 2097152 20; echo RC=$?\n',
+                   "idx-ok.sh", {"IDX": str(idx)})
+    check(r.returncode == 0 and "RC=0" in r.stdout,
+          "validate_idx rejected a valid index: " + r.stdout + r.stderr)
+    for label, rows in (
+        ("unaligned", "0 512 0 10 0 1048576\n"),
+        ("overlap", "0 0 0 10 0 2097152\n"
+                     "1 1048576 10 10 0 1048576\n"),
+        ("out-of-bounds", "0 0 0 10 0 3145728\n"),
+        ("gz-out-of-bounds", "0 0 15 10 0 1048576\n"),
+        ("overlap-coff", "0 0 0 10 0 1048576\n"
+                          "1 1048576 5 10 0 1048576\n"),
+        ("dup-m", "0 0 0 10 0 1048576\n"
+                   "0 1048576 10 10 0 1048576\n"),
+        ("gap-m", "0 0 0 10 0 1048576\n"
+                   "2 1048576 10 10 0 1048576\n"),
+        ("start-at-1", "1 0 0 10 0 1048576\n"),
+        ("zero-clen", "0 0 0 0 1 1048576\n"),
+        ("bad-max", "0 0 0 10 0 1048576\n"),
+        ("bad-gzmax", "0 0 0 10 0 1048576\n"),
+        ("extra-field", "0 0 0 10 0 1048576 extra\n"),
+        ("non-numeric", "0 0 0 10 0 abc\n"),
+        ("zero-length", "0 0 0 10 0 0\n"),
+        ("empty", "# only a comment\n"),
+    ):
+        if label == "bad-max":
+            args = '0 20'
+        elif label == "bad-gzmax":
+            args = '2097152 0'
+        else:
+            args = '2097152 20'
+        idx.write_text(rows)
+        r = pm_harness(f'validate_idx "$IDX" {args}; echo RC=$?\n',
+                       "idx-" + label + ".sh", {"IDX": str(idx)})
+        check(r.returncode == 0 and "RC=1" in r.stdout,
+              f"validate_idx accepted {label} index: " + r.stdout + r.stderr)
+
+    # M6: exercise write_ext4_image() with NCPU > 1 on a real blocked-gzip
+    # index: verified parallel inflate, plus unverified and invalid fallbacks.
+    raw = td / "ext4-2.raw"
+    raw.write_bytes(bytes(range(256)) * 4096 + bytes(1024 * 1024))
+    gz = td / "ext4-2.img.gz"
+    idx2 = td / "ext4-2.img.gz.idx"
+    r = run([sys.executable, str(SCRIPTS / "blocked-gzip.py"),
+             str(raw), str(gz), str(idx2), "1048576"])
+    check(r.returncode == 0, "blocked-gzip.py failed: " + r.stdout + r.stderr)
+    shutil.copyfile(gz, pmsd / "installer/ext4-2.img.gz")
+    shutil.copyfile(idx2, pmsd / "installer/ext4-2.img.gz.idx")
+    (pmroot / "cpu-online").write_text("0-3\n")
+    sums = pmsd / "installer/SHA256SUMS"
+    gzsum = sha256(gz)
+    idxsum = sha256(idx2)
+    sums.write_text(f"{gzsum}  installer/ext4-2.img.gz\n"
+                    f"{idxsum}  installer/ext4-2.img.gz.idx\n")
+    write_cmd = ('IMG="$SD/installer/ext4-2.img.gz"\n'
+                 'EXT4_MIB=2\nIMG_BYTES=2097152\n'
+                 'dd if=/dev/zero of="$PART2_FILE" bs=1048576 count=2 2>/dev/null\n'
+                 'verify_rel installer/ext4-2.img.gz\n'
+                 'verify_rel installer/ext4-2.img.gz.idx\n'
+                 'write_ext4_image\n')
+    r = pm_harness(write_cmd, "write-idx-ok.sh")
+    check(r.returncode == 0 and "writing the ext4 image in parallel" in r.stdout,
+          "write_ext4_image did not use the index for parallel inflate: "
+          + r.stdout + r.stderr)
+    with open(pmroot / "vda2", "rb") as f:
+        check(f.read(1024 * 1024) == raw.read_bytes()[:1024 * 1024],
+              "parallel inflate wrote the wrong first 1 MiB to $PART2")
+    check("PROGRESS-WRITE:" not in (pmroot / "calls.log").read_text(),
+          "parallel inflate unexpectedly ran single-stream install-progress")
+
+    # Unverified .idx (omitted from SHA256SUMS) must fall back.
+    sums.write_text(f"{gzsum}  installer/ext4-2.img.gz\n")
+    r = pm_harness(write_cmd, "write-idx-unverified.sh")
+    check(r.returncode == 0 and
+          "is unverified or invalid; falling back to single-stream gunzip" in r.stdout and
+          "PROGRESS-WRITE:" in (pmroot / "calls.log").read_text(),
+          "write_ext4_image did not fall back for an unverified index: "
+          + r.stdout + r.stderr)
+
+    # Invalid .idx even when its checksum is listed must fall back.
+    bad_idx = idx2.read_text().replace("0 0 ", "0 0 999999 ", 1)
+    bad_idx_path = pmsd / "installer/ext4-2.img.gz.idx"
+    bad_idx_path.write_text(bad_idx)
+    sums.write_text(f"{gzsum}  installer/ext4-2.img.gz\n"
+                    f"{sha256(bad_idx_path)}  installer/ext4-2.img.gz.idx\n")
+    r = pm_harness(write_cmd, "write-idx-invalid.sh")
+    check(r.returncode == 0 and
+          "is unverified or invalid; falling back to single-stream gunzip" in r.stdout and
+          "PROGRESS-WRITE:" in (pmroot / "calls.log").read_text(),
+          "write_ext4_image did not fall back for an invalid index: "
+          + r.stdout + r.stderr)
+    (pmsd / "installer/SHA256SUMS").write_text("")
+    (pmroot / "cpu-online").write_text("0\n")
+    (pmroot / "vda2").unlink()
+
+    # ctr-part must reject non-numeric and out-of-range -m values with rc 2.
+    for bad_m in ("abc", "999999999"):
+        r = run([str(ctr), "-e", "256", "-m", bad_m, str(td / "disk-none")])
+        check(r.returncode == 2,
+              f"ctr-part -m {bad_m} was not rejected with rc 2: "
+              f"rc={r.returncode} out={r.stdout!r} err={r.stderr[:120]!r}")
 
     # pm_prep_image takes MBR start/sectors, cross-checks /sys and refuses
     # a stale partition size before selecting an image.

@@ -241,7 +241,6 @@ with tempfile.TemporaryDirectory() as td:
 retry_loop = extract(init, "\t\t\t\tSQL_OK=0", '\n\t\t\t\tif [ "$SQL_OK" = 1 ]; then')
 branches = extract(init, '\t\t\t\tif [ "$SQL_OK" = 1 ]; then', '\n\t\t\t\tif [ "$POKE" = 1 ]; then')
 shim_retry = """#!/bin/sh
-cat >/dev/null
 n=$(cat "$3" 2>/dev/null || echo 0)
 n=$((n + 1))
 echo "$n" > "$3"

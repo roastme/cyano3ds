@@ -959,6 +959,7 @@ static u32 ctr_cap_text_len;
 static u32 ctr_cap_seq;
 static unsigned int ctr_cap_attempts;
 static bool ctr_cap_handshake_done;
+static DEFINE_SPINLOCK(ctr_cap_lock);
 
 static void ctr_cap_handshake(void)
 {
@@ -996,6 +997,9 @@ static void ctr_cap_timer_tick(void)
 	 * last interrupted task (with the udelay caller if it is in one) and
 	 * [40..] the last kernel-mode watchdog report.
 	 */
+	spin_lock_bh(&ctr_cap_lock);
+	/* seqlock: odd = update in progress, even = consistent */
+	ctr_cap_page->seq = ++ctr_cap_seq;
 	ctr_cap_page->reserved[2]++;
 	ctr_cap_page->reserved[3] = (u32)ctr_flip_count;
 	ctr_cap_page->reserved[4] = ctr_pan_calls;
@@ -1007,6 +1011,10 @@ static void ctr_cap_timer_tick(void)
 	strscpy(ws, ctr_wd_state, ws_len);
 	ctr_cap_alog_publish();
 	dmac_flush_range(&ctr_cap_page->reserved[1], ws + ws_len);
+	ctr_cap_page->seq = ++ctr_cap_seq;
+	dmac_flush_range((void *)&ctr_cap_page->seq,
+			 (void *)((char *)&ctr_cap_page->seq + sizeof(u32)));
+	spin_unlock_bh(&ctr_cap_lock);
 }
 
 static void ctr_cap_setup_file(void)
@@ -1097,6 +1105,10 @@ static void ctr_cap_setup_file(void)
 		return;
 	}
 
+	/* seqlock: odd = update in progress, even = consistent */
+	spin_lock_bh(&ctr_cap_lock);
+	ctr_cap_seq = 0;
+	ctr_cap_page->seq = ++ctr_cap_seq;
 	ctr_cap_page->magic = ARM9CAP_MAGIC;
 	ctr_cap_page->version = ARM9CAP_VERSION;
 	ctr_cap_page->sector = first;
@@ -1104,13 +1116,15 @@ static void ctr_cap_setup_file(void)
 	ctr_cap_page->text_len = 0;
 	ctr_cap_page->text_off = 0;
 	ctr_cap_page->heartbeat = 0;
-	ctr_cap_page->seq = 0;
 	ctr_cap_text_len = 0;
-	ctr_cap_seq = 0;
 	ctr_cap_page->reserved[0] = 0;
 	ctr_cap_page->reserved[1] = 0;
 	dmac_flush_range((void *)ctr_cap_page,
 			 (void *)((char *)ctr_cap_page + ARM9CAP_SIZE));
+	ctr_cap_page->seq = ++ctr_cap_seq;
+	dmac_flush_range((void *)&ctr_cap_page->seq,
+			 (void *)((char *)&ctr_cap_page->seq + sizeof(u32)));
+	spin_unlock_bh(&ctr_cap_lock);
 
 	pr_info("ctr-cap: arm9cap.bin lba=%u run=%u sectors slots=%u\n",
 		first, run, ctr_cap_page->slots);
@@ -1235,6 +1249,7 @@ static void ctr_cap_append(const char *text, size_t len)
 		len = ARM9CAP_DIAG_LEN;
 
 	/* seqlock: odd = update in progress, even = consistent */
+	spin_lock_bh(&ctr_cap_lock);
 	ctr_cap_page->seq = ++ctr_cap_seq;
 	ctr_cap_ring(ctr_cap_page->text, ARM9CAP_DIAG_LEN, &ctr_cap_text_len,
 		     text, len);
@@ -1253,6 +1268,7 @@ static void ctr_cap_append(const char *text, size_t len)
 	ctr_cap_page->seq = ++ctr_cap_seq;
 	dmac_flush_range((void *)&ctr_cap_page->seq,
 			 (void *)((char *)&ctr_cap_page->seq + sizeof(u32)));
+	spin_unlock_bh(&ctr_cap_lock);
 }
 
 static int ctr_diag_thread(void *unused)

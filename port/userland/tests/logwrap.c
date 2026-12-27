@@ -32,18 +32,32 @@ static void klog(const char *fmt, ...)
 	char buf[256];
 	va_list ap;
 	int n, fd;
+	size_t off = 0;
 
 	va_start(ap, fmt);
-	n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+	n = vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	if (n < 0)
+	if (n <= 0)
 		return;
+	if (n >= (int)sizeof(buf))
+		n = (int)sizeof(buf) - 1;
 	buf[n] = '\0';
 
 	fd = open("/dev/kmsg", O_WRONLY);
 	if (fd < 0)
 		return;
-	write(fd, buf, strlen(buf));
+	while (off < (size_t)n) {
+		ssize_t w = write(fd, buf + off, (size_t)n - off);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (w == 0)
+			break;
+		off += (size_t)w;
+	}
 	close(fd);
 }
 
@@ -78,8 +92,24 @@ int main(int argc, char **argv)
 			char hdr[256];
 			int n = snprintf(hdr, sizeof(hdr),
 					"\n===== %s =====\n", argv[1]);
-			if (n > 0)
-				write(fd, hdr, n);
+			if (n > 0) {
+				size_t off = 0;
+
+				if (n >= (int)sizeof(hdr))
+					n = (int)sizeof(hdr) - 1;
+				while (off < (size_t)n) {
+					ssize_t w = write(fd, hdr + off, (size_t)n - off);
+
+					if (w < 0) {
+						if (errno == EINTR)
+							continue;
+						break;
+					}
+					if (w == 0)
+						break;
+					off += (size_t)w;
+				}
+			}
 			dup2(fd, 1);
 			dup2(fd, 2);
 			if (fd > 2)

@@ -145,6 +145,45 @@ hsize()
 	fi
 }
 
+# Check a blocked-gzip .idx index before letting parallel inflate use its
+# offsets and lengths as dd arguments.  Fields: member raw_off comp_off comp_len
+# zero raw_len; raw ranges must be MiB-aligned, ordered, non-overlapping and
+# inside the image.
+validate_idx()
+{
+	idx=$1
+	max=$2
+	gzmax=$3
+	[ -f "$idx" ] || return 1
+	case "$max" in ''|*[!0-9]*|0) return 1 ;; esac
+	case "$gzmax" in ''|*[!0-9]*|0) return 1 ;; esac
+	COUNT=0
+	PREV_END=0
+	PREV_CEND=0
+	EXPECT_M=0
+	while read -r M ROFF COFF CLEN ZERO RLEN EXTRA; do
+		case "$M" in ''|'#'*) continue ;; esac
+		[ -z "$EXTRA" ] || return 1
+		for _f in "$M" "$ROFF" "$COFF" "$CLEN" "$ZERO" "$RLEN"; do
+			case "$_f" in ''|*[!0-9]*) return 1 ;; esac
+		done
+		[ "$M" -eq "$EXPECT_M" ] || return 1
+		[ "$ZERO" = 0 ] || [ "$ZERO" = 1 ] || return 1
+		[ "$RLEN" -gt 0 ] || return 1
+		[ "$CLEN" -gt 0 ] || return 1
+		[ $((ROFF % 1048576)) -eq 0 ] || return 1
+		[ "$ROFF" -ge "$PREV_END" ] || return 1
+		[ $((ROFF + RLEN)) -le "$max" ] || return 1
+		[ "$COFF" -ge "$PREV_CEND" ] || return 1
+		[ $((COFF + CLEN)) -le "$gzmax" ] || return 1
+		PREV_END=$((ROFF + RLEN))
+		PREV_CEND=$((COFF + CLEN))
+		EXPECT_M=$((EXPECT_M + 1))
+		COUNT=$((COUNT + 1))
+	done < "$idx"
+	[ "$COUNT" -gt 0 ]
+}
+
 verify_rel()
 {
 	rel=$1
@@ -205,6 +244,28 @@ assert_unmounted_for_repartition()
 	return 0
 }
 
+# Remount the FAT partition after repartitioning and flush the buffered
+# /tmp/repart.log into $LOG on the card.  /mnt/sd is unmounted during the
+# repartition, so a failed remount must dump the buffer to the console/kmsg
+# instead of writing it into the unmounted tmpfs mountpoint and losing it.
+remount_sd_flush_log()
+{
+	_dst=$1
+	LOG=""
+	if ! mount_sd; then
+		echo "cyano3ds-install: ERROR: failed to remount $SDDEV after repartition; buffered log:"
+		echo "cyano3ds-install: ERROR: failed to remount $SDDEV after repartition" > /dev/kmsg 2>/dev/null
+		cat /tmp/repart.log 2>/dev/null
+		cat /tmp/repart.log > /dev/kmsg 2>/dev/null
+		rm -f /tmp/repart.log
+		die "failed to remount $SDDEV on /mnt/sd after repartition"
+	fi
+	LOG=$_dst
+	mkdir -p "${_dst%/*}" 2>/dev/null
+	cat /tmp/repart.log >> "$LOG" 2>/dev/null
+	rm -f /tmp/repart.log
+}
+
 # Machine-readable ext4 start/sector count straight from the MBR, not /sys:
 # /sys may still describe a deleted or resized partition.
 mbr_ext4_geom()
@@ -232,6 +293,20 @@ sys_geom_matches()
 	else
 		[ "$(blockdev --getsz "$PART2" 2>/dev/null)" = "$2" ] || return 1
 	fi
+	if [ -r "$SYS_BLOCK/${PART2##*/}/dev" ]; then
+		SYS_DEV=$(cat "$SYS_BLOCK/${PART2##*/}/dev" 2>/dev/null)
+		NODE_HEX=$(stat -c '%t:%T' "$PART2" 2>/dev/null)
+		[ -n "$SYS_DEV" ] || return 1
+		case "$NODE_HEX" in
+			*:*) ;;
+			*) return 1 ;;
+		esac
+		case "$NODE_HEX" in
+			*:*:*|:*|*:|*[!0-9a-fA-F:]*) return 1 ;;
+		esac
+		NODE_DEV="$((0x${NODE_HEX%%:*})):$((0x${NODE_HEX##*:}))"
+		[ "$NODE_DEV" = "$SYS_DEV" ] || return 1
+	fi
 	return 0
 }
 
@@ -245,21 +320,19 @@ check_part2_geom()
 # an MBR rewrite.  A stale $PART2 node from an earlier layout is not enough.
 wait_for_part2()
 {
+	mbr_ext4_geom || return 1
 	i=0
 	while [ "$i" -lt 10 ]; do
-		partprobe "$WHOLE" 2>/dev/null
-		if [ ! -b "$PART2" ]; then
-			# The kernel may know the partition but devtmpfs has no node yet.
-			DEV=$(cat "$SYS_BLOCK/${PART2##*/}/dev" 2>/dev/null)
-			if [ -n "$DEV" ]; then
-				set -- $DEV
-				mknod "$PART2" b "$1" "$2" 2>/dev/null
-			fi
-		fi
-		check_part2_geom && return 0
+		sys_geom_matches "$MBR_START" "$MBR_SECTORS" && return 0
+		PP_ERR=$(partprobe "$WHOLE" 2>&1)
+		[ -z "$PP_ERR" ] || say "partprobe: $PP_ERR"
+		sys_geom_matches "$MBR_START" "$MBR_SECTORS" && return 0
 		sleep 1
 		i=$((i + 1))
 	done
+	say "$PART2 does not match the MBR ext4 geometry (LBA $MBR_START, $MBR_SECTORS sectors)"
+	say "  /sys start=$(cat "$SYS_BLOCK/${PART2##*/}/start" 2>/dev/null) size=$(cat "$SYS_BLOCK/${PART2##*/}/size" 2>/dev/null) dev=$(cat "$SYS_BLOCK/${PART2##*/}/dev" 2>/dev/null)"
+	say "  mounts: $(grep -E "(^| )($PART2|$WHOLE) | /mnt/" /proc/mounts 2>/dev/null)"
 	return 1
 }
 
@@ -349,33 +422,45 @@ write_ext4_image()
 	case "$NCPU" in ''|*[!0-9]*) NCPU=1 ;; esac
 	[ "$NCPU" -ge 1 ] && [ "$NCPU" -le 8 ] || NCPU=1
 
-	RC=0
+	USE_IDX=0
 	if [ "$NCPU" -gt 1 ] && [ -f "$IMG.idx" ]; then
+		IMG_GZ_BYTES=$(stat -c %s "$IMG" 2>/dev/null)
+		if verified "installer/${IMG##*/}.idx" && \
+		   validate_idx "$IMG.idx" "$IMG_BYTES" "$IMG_GZ_BYTES"; then
+			USE_IDX=1
+		else
+			say "WARNING: installer/${IMG##*/}.idx is unverified or invalid; falling back to single-stream gunzip"
+		fi
+	fi
+	RC=0
+	if [ "$USE_IDX" = 1 ]; then
 		say "writing the ext4 image in parallel ($NCPU cores, blocked gzip)"
 		rm -f /tmp/chunk.*.rc /tmp/chunk.*
 		NJOBS=0
+		IDX_LINE=0
 		while read M ROFF COFF CLEN ZERO RLEN; do
 			case "$M" in ''|'#'*) continue ;; esac
+			IDX_LINE=$((IDX_LINE + 1))
 			if [ "$ZERO" = 1 ] && [ -z "$FULL" ]; then
 				continue
 			fi
 			(
 				tail -c +$((COFF + 1)) "$IMG" 2>/dev/null \
 				  | head -c "$CLEN" 2>/dev/null \
-				  | gunzip -c > "/tmp/chunk.$M" 2>/dev/null
+				  | gunzip -c > "/tmp/chunk.$IDX_LINE" 2>/dev/null
 				# $? is only gunzip's (no pipefail in busybox sh): a
 				# failing tail/head shows up as a short chunk, so the
 				# inflated size must match the index's raw length.
 				if [ $? -ne 0 ] || \
-				   [ "$(stat -c %s "/tmp/chunk.$M" 2>/dev/null)" != "$RLEN" ]; then
-					echo 1 > "/tmp/chunk.$M.rc"
+				   [ "$(stat -c %s "/tmp/chunk.$IDX_LINE" 2>/dev/null)" != "$RLEN" ]; then
+					echo 1 > "/tmp/chunk.$IDX_LINE.rc"
 				else
-					dd if="/tmp/chunk.$M" of="$PART2" \
+					dd if="/tmp/chunk.$IDX_LINE" of="$PART2" \
 					  bs=1048576 seek=$((ROFF / 1048576)) \
 					  conv=notrunc 2>/dev/null
-					echo $? > "/tmp/chunk.$M.rc"
+					echo $? > "/tmp/chunk.$IDX_LINE.rc"
 				fi
-				rm -f "/tmp/chunk.$M"
+				rm -f "/tmp/chunk.$IDX_LINE"
 			) &
 			NJOBS=$((NJOBS + 1))
 			if [ "$NJOBS" -ge "$NCPU" ]; then
@@ -528,14 +613,19 @@ pm_action_recreate()
 	verify_write_inputs
 
 	assert_unmounted_for_repartition
-	/bin/ctr-part -r -e "$SIZE" -m 512 "$WHOLE"
+	/bin/ctr-part -r -e "$SIZE" -m 512 "$WHOLE" > /tmp/repart.log 2>&1
 	RC=$?
-	mount_sd
-	LOG=/mnt/sd/CYANO3DS/partmgr.log
-	[ "$RC" -eq 0 ] || \
+	cat /tmp/repart.log
+	LOG=/tmp/repart.log
+	if [ "$RC" -ne 0 ]; then
+		remount_sd_flush_log /mnt/sd/CYANO3DS/partmgr.log
 		die "ctr-part recreate failed (rc=$RC); the card was not changed"
-	wait_for_part2 || \
+	fi
+	if ! wait_for_part2; then
+		remount_sd_flush_log /mnt/sd/CYANO3DS/partmgr.log
 		die "partition table updated but $PART2 is not present; reboot and retry"
+	fi
+	remount_sd_flush_log /mnt/sd/CYANO3DS/partmgr.log
 	write_ext4_image
 	refresh_system
 	install_prod_initramfs
@@ -547,10 +637,11 @@ pm_action_delete()
 	ANS=$(/bin/install-menu --ask-delete --timeout 30)
 	[ "$ANS" = delete ] || { say "cancelled; the card was not changed"; return 0; }
 	assert_unmounted_for_repartition
-	/bin/partmgr delete --yes "$WHOLE"
+	/bin/partmgr delete --yes "$WHOLE" > /tmp/repart.log 2>&1
 	RC=$?
-	mount_sd
-	LOG=/mnt/sd/CYANO3DS/partmgr.log
+	cat /tmp/repart.log
+	LOG=/tmp/repart.log
+	remount_sd_flush_log /mnt/sd/CYANO3DS/partmgr.log
 	[ "$RC" -eq 0 ] || \
 		die "deleting ext4 failed (rc=$RC); the card was not changed"
 	say "ext4 entry removed; FAT32 restored to the full card"
@@ -831,21 +922,23 @@ if [ -b "$PART2" ]; then
 else
 	step "partitioning $WHOLE: FAT32 first, then a ${EXT4_MIB} MiB ext4 partition"
 	assert_unmounted_for_repartition
-	/bin/ctr-part -e "$EXT4_MIB" -m 512 "$WHOLE"
+	/bin/ctr-part -e "$EXT4_MIB" -m 512 "$WHOLE" > /tmp/repart.log 2>&1
 	RC=$?
+	cat /tmp/repart.log
+	LOG=/tmp/repart.log
 	if [ "$RC" -ne 0 ]; then
-		mount_sd
-		LOG=/mnt/sd/CYANO3DS/install.log
+		remount_sd_flush_log /mnt/sd/CYANO3DS/install.log
 		die "ctr-part failed (rc=$RC); the card was not changed"
 	fi
 
 	# Let the kernel re-read the MBR and verify the new partition's geometry
 	# against what ctr-part wrote before any ext4 image is written.
-	wait_for_part2 || \
+	if ! wait_for_part2; then
+		remount_sd_flush_log /mnt/sd/CYANO3DS/install.log
 		die "partition table updated but $PART2 does not match the MBR; reboot and run the installer again"
+	fi
 
-	mount_sd
-	LOG=/mnt/sd/CYANO3DS/install.log
+	remount_sd_flush_log /mnt/sd/CYANO3DS/install.log
 	[ -d /mnt/sd/installer ] || die "FAT partition vanished after partitioning"
 fi
 

@@ -144,8 +144,21 @@ static void logmsg(const char *fmt, ...)
 static int reply(int fd, const char *msg)
 {
 	size_t n = strlen(msg) + 1;	/* the terminating NUL is the separator */
+	size_t off = 0;
 
-	return write(fd, msg, n) == (ssize_t)n ? 0 : -1;
+	while (off < n) {
+		ssize_t w = write(fd, msg + off, n - off);
+
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (w == 0)
+			return -1;
+		off += (size_t)w;
+	}
+	return 0;
 }
 
 /* ------------------------------------------------------------------ MD5 */
@@ -284,14 +297,26 @@ static int valid_id(const char *id)
 	return 1;
 }
 
-static void asec_file(char *buf, size_t len, const char *id)
+static int asec_file(char *buf, size_t len, const char *id)
 {
-	snprintf(buf, len, "%s/%s.asec", sec_asect_dir, id);
+	int n = snprintf(buf, len, "%s/%s.asec", sec_asect_dir, id);
+
+	if (n < 0 || (size_t)n >= len) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	return 0;
 }
 
-static void asec_mountpoint(char *buf, size_t len, const char *id)
+static int asec_mountpoint(char *buf, size_t len, const char *id)
 {
-	snprintf(buf, len, "%s/%s", asec_dir, id);
+	int n = snprintf(buf, len, "%s/%s", asec_dir, id);
+
+	if (n < 0 || (size_t)n >= len) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	return 0;
 }
 
 static int is_mounted(const char *mp)
@@ -742,7 +767,7 @@ static int do_create(const char *id, unsigned int size_mb, const char *fstype,
 {
 	struct asec_superblock sb;
 	unsigned int fat_size, num_img_sectors;
-	char file[300], mp[300], hash[33], loopdev[64], dmdev[64];
+	char file[512], mp[512], hash[33], loopdev[64], dmdev[64];
 	int fd, have_dm = 0;
 
 	memset(&sb, 0, sizeof(sb));
@@ -753,8 +778,9 @@ static int do_create(const char *id, unsigned int size_mb, const char *fstype,
 		errno = EINVAL;
 		return -1;
 	}
-	asec_file(file, sizeof(file), id);
-	asec_mountpoint(mp, sizeof(mp), id);
+	if (asec_file(file, sizeof(file), id) < 0 ||
+	    asec_mountpoint(mp, sizeof(mp), id) < 0)
+		return -1;
 	if (access(file, F_OK) == 0) {
 		errno = EADDRINUSE;
 		return -1;
@@ -857,13 +883,14 @@ static int do_create(const char *id, unsigned int size_mb, const char *fstype,
 
 static int do_finalize(const char *id)
 {
-	char hash[33], mp[300], loopdev[64], dmdev[64];
+	char hash[33], mp[512], loopdev[64], dmdev[64];
 	const char *dev;
 
 	md5_hex(id, hash);
 	if (loop_lookup(hash, loopdev, sizeof(loopdev)) < 0)
 		return -1;
-	asec_mountpoint(mp, sizeof(mp), id);
+	if (asec_mountpoint(mp, sizeof(mp), id) < 0)
+		return -1;
 	if (!is_mounted(mp)) {
 		errno = ENOENT;
 		return -1;
@@ -876,13 +903,14 @@ static int do_finalize(const char *id)
 static int do_mount(const char *id, const char *key, int owner_uid)
 {
 	struct asec_superblock sb;
-	char file[300], mp[300], hash[33], loopdev[64], dmdev[64];
+	char file[512], mp[512], hash[33], loopdev[64], dmdev[64];
 	uint64_t nr_bytes = 0;
 	unsigned int nr_sec;
 	int fd, have_dm = 0, created_loop = 0;
 
-	asec_file(file, sizeof(file), id);
-	asec_mountpoint(mp, sizeof(mp), id);
+	if (asec_file(file, sizeof(file), id) < 0 ||
+	    asec_mountpoint(mp, sizeof(mp), id) < 0)
+		return -1;
 	if (access(file, F_OK) < 0)
 		return -1;
 	if (is_mounted(mp)) {
@@ -959,10 +987,11 @@ static int do_mount(const char *id, const char *key, int owner_uid)
 
 static int do_unmount(const char *id, int force)
 {
-	char mp[300], hash[33], loopdev[64];
+	char mp[512], hash[33], loopdev[64];
 	int i, rc = -1;
 
-	asec_mountpoint(mp, sizeof(mp), id);
+	if (asec_mountpoint(mp, sizeof(mp), id) < 0)
+		return -1;
 	md5_hex(id, hash);
 	if (!is_mounted(mp)) {
 		errno = ENOENT;
@@ -996,10 +1025,11 @@ static int do_unmount(const char *id, int force)
 
 static int do_destroy(const char *id, int force)
 {
-	char file[300], mp[300], hash[33], loopdev[64];
+	char file[512], mp[512], hash[33], loopdev[64];
 
-	asec_file(file, sizeof(file), id);
-	asec_mountpoint(mp, sizeof(mp), id);
+	if (asec_file(file, sizeof(file), id) < 0 ||
+	    asec_mountpoint(mp, sizeof(mp), id) < 0)
+		return -1;
 	md5_hex(id, hash);
 	if (is_mounted(mp) && do_unmount(id, force) < 0)
 		return -1;
@@ -1015,16 +1045,18 @@ static int do_destroy(const char *id, int force)
 
 static int do_rename(const char *old_id, const char *new_id)
 {
-	char f1[300], f2[300], mp[300];
+	char f1[512], f2[512], mp[512];
 
-	asec_file(f1, sizeof(f1), old_id);
-	asec_file(f2, sizeof(f2), new_id);
-	asec_mountpoint(mp, sizeof(mp), old_id);
+	if (asec_file(f1, sizeof(f1), old_id) < 0 ||
+	    asec_file(f2, sizeof(f2), new_id) < 0 ||
+	    asec_mountpoint(mp, sizeof(mp), old_id) < 0)
+		return -1;
 	if (is_mounted(mp)) {
 		errno = EBUSY;
 		return -1;
 	}
-	asec_mountpoint(mp, sizeof(mp), new_id);
+	if (asec_mountpoint(mp, sizeof(mp), new_id) < 0)
+		return -1;
 	if (is_mounted(mp)) {
 		errno = EBUSY;
 		return -1;
@@ -1093,9 +1125,9 @@ static void kill_worker_group(pid_t pid)
 
 	kill(-pid, SIGKILL);
 	for (i = 0; i < 100; i++) {	/* reap briefly; a D-state child may linger */
-		if (waitpid(pid, &status, WNOHANG) == pid)
-			break;
-		if (errno == ECHILD)
+		pid_t r = waitpid(pid, &status, WNOHANG);
+
+		if (r == pid || (r < 0 && errno == ECHILD))
 			break;
 		usleep(20000);
 	}
@@ -1223,7 +1255,7 @@ static int handle_asec(int fd, char *cmd)
 		}
 		while ((dent = readdir(d))) {
 			size_t n = strlen(dent->d_name);
-			char line[256];
+			char line[512];
 
 			if (dent->d_name[0] == '.' || n <= 5 ||
 			    strcmp(dent->d_name + n - 5, ".asec"))
@@ -1336,7 +1368,8 @@ static int handle_asec(int fd, char *cmd)
 		return rc ? asec_fail(fd) : asec_ok(fd);
 	}
 	if (!strcmp(argv[1], "path")) {
-		char file[300], line[300];
+		char file[512], line[512];
+		int n;
 
 		if (argc != 3)
 			return reply(fd, "500 Usage: asec path <container-id>");
@@ -1344,10 +1377,15 @@ static int handle_asec(int fd, char *cmd)
 			errno = EINVAL;
 			return asec_fail(fd);
 		}
-		asec_file(file, sizeof(file), argv[2]);
+		if (asec_file(file, sizeof(file), argv[2]) < 0)
+			return asec_fail(fd);
 		if (access(file, F_OK) < 0)
 			return asec_fail(fd);
-		snprintf(line, sizeof(line), "211 %s/%s", asec_dir, argv[2]);
+		n = snprintf(line, sizeof(line), "211 %s/%s", asec_dir, argv[2]);
+		if (n < 0 || (size_t)n >= sizeof(line)) {
+			errno = ENAMETOOLONG;
+			return asec_fail(fd);
+		}
 		return reply(fd, line);	/* no 200 follows, as in stock vold */
 	}
 	return reply(fd, "500 Unknown asec cmd");
@@ -1387,18 +1425,21 @@ static void serve(int fd)
 	size_t have = 0;
 
 	for (;;) {
-		ssize_t n = read(fd, buf + have, sizeof(buf) - 1 - have);
+		ssize_t n;
 		char *start, *end;
 
+		if (have >= sizeof(buf) - 1)
+			have = 0; /* oversized garbage: drop it */
+		n = read(fd, buf + have, sizeof(buf) - 1 - have);
 		if (n <= 0)
 			return;
-		have += n;
+		have += (size_t)n;
 		buf[have] = '\0';
 		start = buf;
 		/* commands are NUL-terminated (some clients add a newline) */
 		while ((end = memchr(start, '\0', buf + have - start)) &&
 		       end < buf + have) {
-			char *nl = strchr(start, '\n');
+			char *nl = memchr(start, '\n', (size_t)(end - start));
 
 			if (nl)
 				*nl = '\0';
@@ -1406,10 +1447,8 @@ static void serve(int fd)
 				return;
 			start = end + 1;
 		}
-		have = buf + have - start;
+		have = (size_t)(buf + have - start);
 		memmove(buf, start, have);
-		if (have >= sizeof(buf) - 1)
-			have = 0;	/* oversized garbage: drop it */
 	}
 }
 

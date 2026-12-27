@@ -111,9 +111,17 @@ def main():
             return 1
 
     src = c.read_text()
-    if "notify_pending" in src:
-        print("    ctr_pxi.c: virtio kick is already always deferred")
-        return 0
+    hsrc = h.read_text()
+
+    # Both files must be fully patched, or neither: a half-patched tree
+    # fails to build and used to be reported as already done.
+    if MARK in src or MARK in hsrc:
+        if MARK in src and MARK in hsrc:
+            print("    ctr_pxi.c: virtio kick is already always deferred")
+            return 0
+        print("error: ctr_pxi.{c,h}: half-patched (notify_pending present in only one file)",
+              file=sys.stderr)
+        return 1
 
     for old, new, what in ((OLD_WORK, NEW_WORK, "vpxi_notify_work()"),
                            (OLD_NOTIFY, NEW_NOTIFY, "vpxi_notify()")):
@@ -121,15 +129,15 @@ def main():
             print(f"error: ctr_pxi.c: {what} is not the expected version",
                   file=sys.stderr)
             return 1
-        src = src.replace(old, new, 1)
-
-    c.write_text(src)
-
-    hsrc = h.read_text()
     if OLD_HDR not in hsrc:
         print("error: ctr_pxi.h: notify_index field not found", file=sys.stderr)
         return 1
+
+    # All anchors validated in both files before writing either one.
+    for old, new in ((OLD_WORK, NEW_WORK), (OLD_NOTIFY, NEW_NOTIFY)):
+        src = src.replace(old, new, 1)
     hsrc = hsrc.replace(OLD_HDR, NEW_HDR, 1)
+    c.write_text(src)
     h.write_text(hsrc)
 
     print("    ctr_pxi.c: vpxi_notify() always defers; work loops on "

@@ -91,8 +91,11 @@ static void con_raw(const char *fmt, ...)
 	va_start(ap, fmt);
 	n = vsnprintf(buf, sizeof(buf), fmt, ap);
 	va_end(ap);
-	if (n > 0)
-		(void)!write(tty, buf, (size_t)n);
+	if (n <= 0)
+		return;
+	if ((size_t)n > sizeof(buf) - 1)
+		n = (int)(sizeof(buf) - 1);
+	(void)!write(tty, buf, (size_t)n);
 }
 
 /* Console output goes to the top screen only: stdout carries the answer. */
@@ -109,6 +112,8 @@ static void con(const char *fmt, ...)
 	va_end(ap);
 	if (n < 0)
 		return;
+	if ((size_t)n > sizeof(buf) - 3)
+		n = (int)(sizeof(buf) - 3);
 	buf[n++] = '\n';
 	buf[n] = '\0';
 	(void)!write(tty, buf, (size_t)n);

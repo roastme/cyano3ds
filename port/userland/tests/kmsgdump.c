@@ -39,6 +39,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <poll.h>
 #include <sys/stat.h>
@@ -118,16 +119,27 @@ static long long monotonic_sec(void)
 /* /dev/kmsg lines start with "PRIORITY,SEQNUM,TIMESTAMP,...". */
 static long long line_seqno(const char *s, size_t n)
 {
-	const char *comma;
-	char *end;
+	const char *p = s, *end = s + n;
+	long long seq = 0;
+	int have_seq = 0;
 
-	comma = memchr(s, ',', n);
-	if (!comma)
+	while (p < end && *p >= '0' && *p <= '9')
+		p++;
+	if (p == s || p >= end || *p != ',')
 		return -1;
-	strtoll(comma + 1, &end, 10);
-	if (end == comma + 1 || *end != ',')
+	p++;
+	while (p < end && *p >= '0' && *p <= '9') {
+		int d = *p - '0';
+
+		if (seq > (LLONG_MAX - d) / 10)
+			return -1;
+		seq = seq * 10 + d;
+		have_seq = 1;
+		p++;
+	}
+	if (!have_seq || p >= end || *p != ',')
 		return -1;
-	return strtoll(comma + 1, NULL, 10);
+	return seq;
 }
 
 /* Persist the last seen /dev/kmsg sequence number so a supervisor restart
@@ -136,14 +148,26 @@ static long long line_seqno(const char *s, size_t n)
 static void save_last_seq(long long seq)
 {
 	char buf[32];
+	size_t len, off = 0;
+	ssize_t w;
 	int fd;
 
-	snprintf(buf, sizeof(buf), "%lld\n", seq);
+	len = (size_t)snprintf(buf, sizeof(buf), "%lld\n", seq);
 	fd = open(seq_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	if (fd < 0)
 		return;
-	if (write(fd, buf, strlen(buf)) < 0)
-		;
+	while (off < len) {
+		w = write(fd, buf + off, len - off);
+		if (w < 0) {
+			if (errno == EINTR || errno == EAGAIN)
+				continue;
+			fprintf(stderr, "kmsgdump: save_last_seq: %s\n",
+				strerror(errno));
+			break;
+		}
+		off += (size_t)w;
+	}
+	fsync(fd);
 	close(fd);
 }
 
@@ -240,32 +264,44 @@ int main(int argc, char **argv)
 				/* Always track the sequence number, so a fresh
 				 * boot persists it for a later supervisor restart;
 				 * only dedup when resuming an existing log. */
-				if (append && last_seq >= 0 && seq >= 0 &&
+				if (seq >= 0 && append && last_seq >= 0 &&
 				    seq <= last_seq) {
 					off += (ssize_t)llen;
 					continue;
 				}
-				if (seq >= 0) {
-					last_seq = seq;
-					seq_changed = 1;
-				}
 				{
-					ssize_t w = write(out, line, llen);
+					const char *p = line;
+					size_t left = llen;
+					ssize_t w;
+					int wrote_any = 0;
 
-					if (w < 0) {
-						if (errno == EINTR || errno == EAGAIN)
-							continue;
-						/* device full or gone: keep going, but say so */
-						fprintf(stderr, "kmsgdump: write: %s\n",
-							strerror(errno));
-						off = n;
-						break;
+					while (left > 0) {
+						w = write(out, p, left);
+						if (w < 0) {
+							if (errno == EINTR || errno == EAGAIN)
+								continue;
+							/* device full or gone: keep going, but say so */
+							fprintf(stderr, "kmsgdump: write: %s\n",
+								strerror(errno));
+							off = n;
+							break;
+						}
+						p += w;
+						left -= (size_t)w;
+						wrote_any = 1;
+						total_bytes += (unsigned long long)w;
 					}
-					off += w;
-					total_bytes += (unsigned long long)w;
+					if (left > 0)
+						break;
+					if (wrote_any)
+						got = 1;
+					if (seq >= 0) {
+						last_seq = seq;
+						seq_changed = 1;
+					}
 				}
+				off += (ssize_t)llen;
 			}
-			got = 1;
 		}
 		if (n < 0 && errno == EPIPE)	/* ring buffer overrun indicator */
 			dropped++;

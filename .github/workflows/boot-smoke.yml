@@ -9,7 +9,7 @@
 # Artifacts only (logs, screenshots, summary); no releases, no tags, no pushes.
 #
 # Triggers:
-#   - workflow_run on "Canary zips" completion (successful runs only): boots
+#   - workflow_run on "Canary zips" completion (fails loudly on non-success completions; skips cancelled runs): boots
 #     both CM7 and CM6 from that run's canary-zips-* artifact.
 #   - workflow_dispatch (usable on a pushed patch branch): optionally takes a
 #     specific Canary zips run ID, a flavor, and a frame cap.
@@ -58,8 +58,9 @@ env:
 
 jobs:
   resolve:
-    # A failed/cancelled canary has no usable zip artifact.
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # A failed/cancelled canary has no usable zip artifact; fail loudly on
+    # non-success workflow_run completions rather than silently skipping.
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
@@ -74,12 +75,17 @@ jobs:
         id: pick
         env:
           EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
           WORKFLOW_RUN_ID: ${{ github.event.workflow_run.id }}
           CANARY_RUN_ID: ${{ inputs.canary_run_id }}
           FLAVOR: ${{ inputs.flavor }}
           MAX_FRAMES: ${{ inputs.max_frames }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = workflow_run ] && [ "$WORKFLOW_RUN_CONCLUSION" != success ]; then
+            echo "::error::Canary zips workflow_run did not succeed: $WORKFLOW_RUN_CONCLUSION" >&2
+            exit 1
+          fi
           if [ "$EVENT_NAME" = workflow_run ]; then
             run_id="$WORKFLOW_RUN_ID"
           elif [ -n "$CANARY_RUN_ID" ]; then
