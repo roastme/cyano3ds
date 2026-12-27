@@ -320,7 +320,10 @@ check_part2_geom()
 # an MBR rewrite.  A stale $PART2 node from an earlier layout is not enough.
 wait_for_part2()
 {
-	mbr_ext4_geom || return 1
+	if ! mbr_ext4_geom; then
+		say "wait_for_part2: no valid ext4 geometry from /bin/partmgr info $WHOLE"
+		return 1
+	fi
 	i=0
 	while [ "$i" -lt 10 ]; do
 		sys_geom_matches "$MBR_START" "$MBR_SECTORS" && return 0

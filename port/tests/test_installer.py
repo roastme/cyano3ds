@@ -11,6 +11,7 @@ partmgr / ctr-part -r / install-menu on a synthetic FAT32 + ext4 card.
 import hashlib
 import gzip
 import os
+import re
 import shutil
 import struct
 import tempfile
@@ -65,6 +66,54 @@ with tempfile.TemporaryDirectory() as td:
     check('SYSTEM_IMG="$OUT/cm6/android/system.img"' in bi,
           "build-installer.sh ignores $OUT for the CM6 system image")
 
+    # build-installer.sh must clean stale .idx sidecars before regenerating
+    # them, otherwise a changed image can be paired with an old index.
+    check(any(ln.startswith("rm -f ") and "ext4*.img.gz.idx" in ln
+              for ln in bi.splitlines()),
+          "build-installer.sh does not remove stale ext4*.img.gz.idx")
+
+    # Parse the exact busybox applet list symlinked into the installer
+    # initramfs, so a command used by init.sh that build-installer.sh forgot
+    # to link (e.g. sed for MBR geometry) is caught before hardware.
+    m = re.search(r'for a in (.*?); do\n\tln -sf busybox "\$ROOT/bin/\$a"',
+                  bi, re.S)
+    check(m is not None, "build-installer.sh lost its busybox applet loop")
+    applets = m.group(1).replace("\\\n", " ").split() if m else []
+    check(bool(applets), "build-installer.sh busybox applet list is empty")
+    check("sed" in applets,
+          "build-installer.sh does not symlink sed into the installer /bin")
+
+    bb_armel = PORT.parent / "tools/busybox-armel"
+    if bb_armel.is_file() and have("qemu-arm-static"):
+        r = run(["qemu-arm-static", str(bb_armel), "--list"])
+        check(r.returncode == 0,
+              "busybox-armel --list failed: " + r.stderr[:300])
+        listed = set(r.stdout.splitlines())
+        missing = [a for a in applets if a not in listed]
+        check(not missing, f"busybox-armel is missing applets: {missing}")
+
+    # Restrict PATH to exactly those applets when running init.sh's helpers,
+    # so any other external command fails immediately.
+    core_applets = {
+        "sed", "awk", "grep", "stat", "sha256sum", "tr", "cut", "head",
+        "tail", "dd", "gzip", "gunzip", "cat", "sh", "[", "test", "echo",
+        "sleep", "sync", "mount", "umount", "mkdir", "rm", "mv", "cp",
+        "chmod", "chown", "date", "uname", "kill", "ls", "wc",
+    }
+    applet_bin = td / "applet_bin"
+    applet_bin.mkdir()
+    host_busybox = shutil.which("busybox") if have("busybox") else None
+    for a in applets:
+        target = host_busybox or shutil.which(a)
+        if target is None:
+            check(a not in core_applets,
+                  f"no host binary for core applet {a!r}")
+            continue
+        (applet_bin / a).symlink_to(target)
+    missing_core = sorted(core_applets - {p.name for p in applet_bin.iterdir()})
+    check(not missing_core,
+          f"core applets missing from installer /bin or host: {missing_core}")
+
     # Run the real checksum functions from init.sh against a temp card root.
     start = init.index("SUMS=/mnt/sd/installer/SHA256SUMS")
     end = init.index("# The kernel starts this script as PID 1")
@@ -87,7 +136,11 @@ with tempfile.TemporaryDirectory() as td:
     one_kib = sd / "one.bin"
     one_kib.write_bytes(b"x" * 1024)
 
-    shell = ["busybox", "sh"] if have("busybox") else ["sh"]
+    # Resolve the shell by absolute path before restricting PATH.
+    shell = ([shutil.which("busybox"), "sh"] if have("busybox")
+             else [shutil.which("sh")])
+    applet_env = dict(os.environ)
+    applet_env["PATH"] = str(applet_bin)
 
     def harness(commands, name="h.sh"):
         path = td / name
@@ -95,7 +148,7 @@ with tempfile.TemporaryDirectory() as td:
                         'die() { echo "DIE: $*" >&2; exit 99; }\n'
                         'say() { echo "say: $*"; [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         + block + "\n" + commands)
-        return run(shell + [str(path)])
+        return run(shell + [str(path)], env=applet_env)
 
     r = harness(
         "verify_rel installer/production-initramfs.cpio.gz || exit 1\n"
@@ -567,7 +620,7 @@ with tempfile.TemporaryDirectory() as td:
                         '}\n'
                         'blockdev() { echo "${BLOCKDEV_SIZE:-}"; }\n'
                         + pm_block + "\n" + commands)
-        env = dict(os.environ)
+        env = dict(applet_env)
         env.update(
             SD=str(pmsd), MNT=str(pmmnt), SYS_BLOCK=str(pmsys),
             PM_TMP=str(pmtmp), CPU_ONLINE=str(pmroot / "cpu-online"),
@@ -687,6 +740,12 @@ with tempfile.TemporaryDirectory() as td:
     r = pm_harness('wait_for_part2; echo RC=$?\n', "fresh-node.sh")
     check(r.returncode == 0 and "RC=0" in r.stdout,
           "wait_for_part2 rejected MBR-matching geometry: "
+          + r.stdout + r.stderr)
+    r = pm_harness('wait_for_part2; echo RC=$?\n', "no-ext4-geom.sh",
+                   {"PM_NO_EXT4": "1"})
+    check(r.returncode == 0 and "RC=1" in r.stdout and
+          "wait_for_part2: no valid ext4 geometry" in r.stdout,
+          "wait_for_part2 did not log a diagnostic when mbr_ext4_geom failed: "
           + r.stdout + r.stderr)
 
     # partprobe must detect a mounted device even at column 0 of PROCMOUNTS.

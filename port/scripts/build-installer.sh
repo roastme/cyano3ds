@@ -147,7 +147,7 @@ install -m 0755 "$PORT/../tools/busybox-armel" "$ROOT/bin/busybox"
 # list explicit: a symlink to a missing applet fails at the worst moment.
 for a in sh ash mount umount mkdir cat echo sleep sync poweroff reboot \
 	 partprobe mknod blockdev gzip gunzip dd cp mv rm chmod chown \
-	 date uname test [ ls kill sha256sum awk cut tr wc grep stat head tail; do
+	 date uname test [ ls kill sha256sum awk cut tr wc grep sed stat head tail; do
 	ln -sf busybox "$ROOT/bin/$a"
 done
 arm-linux-gnueabi-gcc -static -Os -s -Wall -Wextra \
@@ -174,7 +174,7 @@ SZ=$(stat -c%s "$INST/initramfs.cpio.gz")
 	die "installer initramfs is ${SZ} bytes; firm_linux_loader only reserves 8 MiB"
 
 say "empty ext4 filesystems (${EXT4_SIZES} MiB; default ${EXT4_MIB})"
-rm -f "$INST"/ext4*.img "$INST"/ext4*.img.gz "$INST/SHA256SUMS"
+rm -f "$INST"/ext4*.img "$INST"/ext4*.img.gz "$INST"/ext4*.img.gz.idx "$INST/SHA256SUMS"
 for S in $EXT4_SIZES; do
 	IMG="$INST/ext4-$S.img"
 	truncate -s "${S}M" "$IMG"
