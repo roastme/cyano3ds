@@ -2,7 +2,7 @@
 # build-loader.sh - build the FIRM payload + ARM9 firmware for the 3DS
 #
 # Usage: build-loader.sh [src-dir] [out-dir]
-#        defaults: $HOME/p3ds/src  <repo>/out
+#        src-dir: pass as arg 1 or set $SRC; out-dir defaults to <repo>/out
 #
 # Builds, from https://github.com/linux-3ds:
 #   firm_linux_loader.firm   (ARM11 FIRM payload: loads zImage/dtb/initramfs,
@@ -26,7 +26,14 @@ set -euo pipefail
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$PORT/.." && pwd)"
 . "$PORT/pins.sh"
-SRC="${1:-${SRC:-$HOME/p3ds/src}}"
+die() { echo "FATAL: $*" >&2; exit 1; }
+if [ "$#" -gt 0 ]; then
+	SRC="$1"
+elif [ -n "${SRC:-}" ]; then
+	:
+else
+	die "set SRC or pass src-dir as arg 1"
+fi
 OUT="${2:-${OUT:-$REPO/out}}"
 if [ -z "${FIRMTOOL_REPO:-}" ]; then
 	FIRMTOOL_REPO="git+${FIRMTOOL_REPO_URL}@${FIRMTOOL_COMMIT}"
@@ -36,8 +43,6 @@ else
 fi
 VENV="$SRC/.venv-firmtool"
 export CC=arm-none-eabi-gcc
-
-die() { echo "FATAL: $*" >&2; exit 1; }
 
 bash "$PORT/scripts/check-deps.sh" loader
 

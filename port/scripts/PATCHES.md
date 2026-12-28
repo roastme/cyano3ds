@@ -41,6 +41,7 @@ python3 port/tests/test_patch_idempotence.py
 | `add-ctr-sleep.py` | kernel tree | Lid suspend/resume, CPU hotplug hooks in `pm.c`/`platsmp.c`, and idle `preempt_count` reset before a returning `cpu_die()` restarts `secondary_start_kernel()` | `test_patch_idempotence.py` |
 | `add-heartbeat.py` | kernel tree | Early ARM11 zImage-decompressor heartbeat band | — |
 | `add-mcu-poweroff.py` | kernel tree | Power-button reboot notifier through the MCU power-off regulator | — |
+| `add-oops-summary.py` | kernel tree | Repeat the oops PC/LR/addr pair (`OOPS-SUM`) at the end of the scrolling dump and record the kernel fault address (`3ds-far`) in `__do_kernel_fault` (extracted from `apply-kernel-port.sh`) | `test_p1_kernel_drivers.py` |
 | `add-phone-sleep.py` | kernel tree | Phone-like sleep: Android wakelock retry, MCU RTC alarm wake, wake-mappable charger/alarm IRQs and I2C deep-PDN LCD re-init helper (extracted from `apply-kernel-port.sh`) | `test_patch_idempotence.py` |
 | `add-vfat-android-volume-id.py` | kernel tree | `VFAT_IOCTL_GET_VOLUME_ID` ioctl for Gingerbread MediaProvider | — |
 | `fix-binder-32bit.py` | kernel tree | Binder protocol-7 32-bit ABI for Android | — |
@@ -48,6 +49,7 @@ python3 port/tests/test_patch_idempotence.py
 | `fix-cacheflush-pan.py` | kernel tree | Make `cacheflush(2)` work with software PAN | — |
 | `fix-cgroup-sched-perm.py` | kernel tree | Let CAP_SYS_NICE migrate tasks in cgroup v1 | — |
 | `fix-cpu-arch.py` | kernel tree | Report the ARM11 as ARMv6K, not ARMv7 | `test_patch_idempotence.py` |
+| `fix-ctr-time-cleanup.py` | kernel tree | Remove leftover `CTR_TIME` Kconfig/Makefile entries and `ctr_time.c` from trees an older apply left behind (extracted from `apply-kernel-port.sh`) | `test_p1_kernel_drivers.py` |
 | `fix-i2c-ack.py` | kernel tree | Report missing I2C devices and recover the bus | `test_i2c.py` |
 | `fix-mcu-battery.py` | kernel tree | Live MCU battery/charger attributes | — |
 | `fix-mcu-home-button.py` | kernel tree | Split Home into its own `gpio-keys` device mapped to KEY_HOME | `test_patch_idempotence.py` |

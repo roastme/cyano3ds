@@ -32,12 +32,24 @@ Define BINDER_IPC_32BIT for ARCH_CTR so the kernel's struct sizes, ioctl
 numbers and reported protocol version all match the 32-bit userspace.
 
 Idempotent.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import pathlib
 import os
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 mk = kd / "drivers/android/Makefile"
 s = mk.read_text()
 

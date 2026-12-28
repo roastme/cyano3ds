@@ -22,13 +22,25 @@ i2cget / i2cset can be used to look at a bus from the bring-up console.
 Idempotent: running it twice changes nothing.
 
 Usage: fix-i2c-ack.py [kernel-tree]
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 
+import os
 import pathlib
 import sys
 
-KD = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else
-                  pathlib.Path.home() / "p3ds/src/linux-5.11.22")
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+KD = kernel_tree()
 SRC = KD / "drivers/platform/nintendo3ds/ctr_i2c.c"
 
 OLD_SELECT = '''static int ctr_i2c_select_device(struct ctr_i2c *i2c, struct i2c_msg *msg)

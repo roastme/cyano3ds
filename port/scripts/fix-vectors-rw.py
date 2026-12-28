@@ -8,12 +8,24 @@ kernel never writes that page, and fix-cpu-arch.py already reports ARMv6 -
 so the stock `cpu_arch == CPU_ARCH_ARMv6` mapping is correct and this script
 removes its earlier insertion.  With CYANO3DS_LEGACY_KUSER_TLS=1 the forcing
 is re-applied for the single-core rollback build.  Idempotent both ways.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import os
 import pathlib
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 legacy = os.environ.get("CYANO3DS_LEGACY_KUSER_TLS") == "1"
 p = kd / "arch/arm/mm/mmu.c"
 s = p.read_text()

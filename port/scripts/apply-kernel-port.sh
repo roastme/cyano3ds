@@ -2,7 +2,7 @@
 # apply-kernel-port.sh - apply the Cyano3DS (CM7.2-on-Nintendo-3DS) kernel port
 #
 # Usage: apply-kernel-port.sh [kernel-tree]
-#        (default kernel tree: $HOME/p3ds/src/linux-5.11.22)
+#        (or set KERNEL_TREE / KD)
 #
 # Everything this script touches lives in this repository under port/ and
 # src/android-staging/ so that the port stays reviewable and re-appliable on a
@@ -19,7 +19,11 @@
 
 set -euo pipefail
 
-KD="${1:-${KD:-$HOME/p3ds/src/linux-5.11.22}}"
+KD="${1:-${KD:-${KERNEL_TREE:-}}}"
+if [ -z "$KD" ] && [ -d "$(dirname "$0")/../../../scratch/p3ds/src/linux-5.11.22" ]; then
+	KD="$(cd "$(dirname "$0")/../../../scratch/p3ds/src/linux-5.11.22" && pwd)"
+fi
+[ -n "$KD" ] || { printf 'error: usage: apply-kernel-port.sh [kernel-tree] (or set KERNEL_TREE / KD)\n' >&2; exit 1; }
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
 SRC="$PORT/../src"                          # <repo>/src (created below if missing)
 
@@ -971,99 +975,11 @@ python3 "$PORT/scripts/fix-wifi-octoblimp.py" "$KD"
 # ---------------------------------------------------------------------------
 step "kernel: remove ctr_time (dead clocksource probe)"
 # ---------------------------------------------------------------------------
-# 11/12 ctr_time cleanup (dead clocksource probe)
-#
-# ctr_time.c probed the MPCore watchdog for 10 ms at every boot, then
-# deliberately never registered it (precise 1 ms hrtimers saturate the
-# core under Android) and unmapped it
-# again.  Dead code costing boot time and a misleading log line, so it
-# is gone (recoverable from git history); timekeeping stays on jiffies
-# at HZ=1000 by design (see docs/BUILD.md).  This section actively
-# removes the Kconfig/Makefile entries and the installed file from
-# trees an older apply left behind, so a re-run of this script cleans
-# them up instead of silently keeping the dead driver.
-python3 - "$KD" <<'PY'
-import pathlib, sys
-kd = pathlib.Path(sys.argv[1])
-
-kc = kd / "drivers/platform/nintendo3ds/Kconfig"
-lines = kc.read_text().splitlines(keepends=True)
-out, skip = [], False
-for ln in lines:
-    if ln.startswith("config CTR_TIME"):
-        skip = True
-        continue
-    if skip and ln.strip() and not ln[0].isspace():
-        skip = False	# next config/endif/...: the CTR_TIME block is over
-    if not skip:
-        out.append(ln)
-s = "".join(out)
-if s != "".join(lines):
-    kc.write_text(s)
-    print("    drivers/platform/nintendo3ds/Kconfig: removed CTR_TIME")
-
-mk = kd / "drivers/platform/nintendo3ds/Makefile"
-lines = mk.read_text().splitlines(keepends=True)
-kept = [ln for ln in lines if "ctr_time.o" not in ln and "CTR_TIME" not in ln]
-if len(kept) != len(lines):
-    mk.write_text("".join(kept))
-    print("    drivers/platform/nintendo3ds/Makefile: removed ctr_time.o")
-
-try:
-    (kd / "drivers/platform/nintendo3ds/ctr_time.c").unlink()
-    print("    drivers/platform/nintendo3ds/ctr_time.c: removed")
-except FileNotFoundError:
-    pass
-PY
+python3 "$PORT/scripts/fix-ctr-time-cleanup.py" "$KD"
 
 # ---------------------------------------------------------------------------
-# 12/12 oops PC/LR summary at the end of the dump
-#
 step "kernel: print the oops PC/LR again at the end of the dump"
 # ---------------------------------------------------------------------------
-# The top screen is the only console and it scrolls: an ARM dump is ~60 lines
-# while the screen holds ~40, so "Internal error", "PC is at" and the register
-# block are gone long before the panic line is printed.  Repeat the two
-# registers that name the fault (and the faulting address) right before the
-# dump ends, where they are still on screen.
-python3 - "$KD" <<'PY'
-import sys, pathlib
-kd = pathlib.Path(sys.argv[1])
-
-tr = kd / "arch/arm/kernel/traps.c"
-s = tr.read_text()
-if "OOPS-SUM" not in s:
-    old = '\tif (in_interrupt())\n\t\tpanic("Fatal exception in interrupt");'
-    new = (
-        '\t/* Port: no serial and no adb here - the console has already\n'
-        '\t * scrolled the head of this dump off the top screen, so print the\n'
-        '\t * faulting pair once more at the bottom. */\n'
-        '\tif (regs)\n'
-        '\t\tpr_emerg("OOPS-SUM: pc=%08lx lr=%08lx sp=%08lx addr=%08lx comm=%s pid=%d\\n",\n'
-        '\t\t\t regs->ARM_pc, regs->ARM_lr, regs->ARM_sp,\n'
-        '\t\t\t current->thread.address, current->comm,\n'
-        '\t\t\t task_pid_nr(current));\n'
-        + old)
-    assert old in s, "traps.c: oops_end panic block not found"
-    tr.write_text(s.replace(old, new, 1))
-    print("    arch/arm/kernel/traps.c: oops_end prints OOPS-SUM")
-
-# OOPS-SUM's addr is current->thread.address, but __do_kernel_fault never
-# sets it (only __do_user_fault does), so it would read 0 and the FAR
-# would be lost with the scrolled-off dump head.  Record it here, where
-# die() is about to run.
-fa = kd / "arch/arm/mm/fault.c"
-s = fa.read_text()
-if "3ds-far" not in s:
-    old = "\tif (fixup_exception(regs))\n\t\treturn;\n"
-    new = (old +
-           "\n\t/* 3ds-far: record the fault address for OOPS-SUM; kernel\n"
-           "\t * faults otherwise leave thread.address stale (zero). */\n"
-           "\tcurrent->thread.address = addr;\n"
-           "\tcurrent->thread.error_code = fsr;\n")
-    assert s.count(old) == 1, "fault.c: fixup_exception anchor not unique"
-    fa.write_text(s.replace(old, new, 1))
-    print("    arch/arm/mm/fault.c: __do_kernel_fault records FAR (3ds-far)")
-PY
+python3 "$PORT/scripts/add-oops-summary.py" "$KD"
 
 say "done - now run build-kernel.sh"

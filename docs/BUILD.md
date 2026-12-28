@@ -420,7 +420,7 @@ create the zips and write `SHA256SUMS`. It runs on path-filtered pushes to
 - **Publishing:** Actions artifacts only (14-day retention). No tag, rolling
   pre-release or dated release is created without explicit authorization.
 - **Local use:** after downloading CI artifacts, run
-  `bash port/scripts/build-release-zips.sh --version VER --artifacts DIR --src ~/p3ds/src`
+  `bash port/scripts/build-release-zips.sh --version VER --artifacts DIR --src <src-dir>`
   (see `--help` for `--kernel-dir`/`--cm7-dir`/`--cm6-dir`, `--note-file`,
   `--out` and `--force`). It stages into `<repo>/out` and verifies package
   checksums, `verify-system-img.py`, FIRM/initramfs equality, installer

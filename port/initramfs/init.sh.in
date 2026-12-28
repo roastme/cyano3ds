@@ -1743,69 +1743,11 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# EACCES ("Unable to open stack trace file '/data/anr/traces.txt'").
 		chmod 0777 /data/anr 2>/dev/null
 		rm -f /data/anr/traces.txt 2>/dev/null
-		# GBCoid's Game Boy gamepad bindings.  Its built-in defaults map Game Boy
-		# A/B to Android SEARCH/BACK (or, when it thinks a QWERTY keyboard is
-		# attached, to P/O), which do not match this port's codes; and BACK is
-		# also intercepted by EmulatorActivity.onKeyDown() for the quit dialog.
-		# So on an unmodified GBCoid only the D-pad works.  Seed the app's
-		# SharedPreferences with the bindings that match port/scripts/fix-buttons.py;
-		# an explicit pref overrides the built-in default regardless of the
-		# qwerty/non-qwerty branch the app takes.
-		GBC_DIR=/data/data/com.androidemu.gbc
-		GBC_PREFS="$GBC_DIR/shared_prefs/com.androidemu.gbc_preferences.xml"
-		seed_gbc_keys() {
-			mkdir -p "$GBC_DIR/shared_prefs" 2>/dev/null
-			cat > "$GBC_PREFS" <<'GBCXML'
-<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
-<map>
-    <int name="gamepad_A" value="23" />
-    <int name="gamepad_B" value="62" />
-    <int name="gamepad_select" value="61" />
-    <int name="gamepad_start" value="66" />
-    <int name="gamepad_A_turbo" value="71" />
-    <int name="gamepad_B_turbo" value="72" />
-</map>
-GBCXML
-			# keep the app's ownership so it can rewrite the file itself later
-			ref=$(stat -c '%u:%g' "$GBC_DIR" 2>/dev/null)
-			[ -n "$ref" ] && chown "$ref" "$GBC_PREFS" 2>/dev/null
-			chmod 0666 "$GBC_PREFS" 2>/dev/null
-		}
-		if [ -d "$GBC_DIR" ]; then
-			seed_gbc_keys
-			say "GBCoid: seeded Game Boy gamepad key bindings"
-		else
-			say "GBCoid: no data dir yet; will seed keys when it appears"
-		fi
-		# GBCoid's Emulator.java hardcodes its engine path as
-		# /data/data/<pkg>/lib/lib<engine>.so.  It is a *system* app here, so its
-		# native libraries live in /system/lib and the private lib dir is empty ->
-		# "Cannot load .../lib/libgbc.so" and the emulator dies with SIGSEGV when
-		# it then dereferences the NULL engine.  Wait for the framework to create
-		# the app's data dir (so its owner stays correct) and link the engine
-		# libraries into it.
-		if [ -f /system/lib/libgbc.so ]; then
-			(
-				i=0
-				while [ $i -lt 180 ]; do
-					d=/data/data/com.androidemu.gbc
-					if [ -d "$d" ]; then
-						mkdir -p "$d/lib" 2>/dev/null
-						for l in libgbc.so libemumedia.so libemu.so; do
-							[ -f "/system/lib/$l" ] && ln -sfn "/system/lib/$l" "$d/lib/$l"
-						done
-						chmod 0755 "$d/lib" 2>/dev/null
-						ls -l "$d/lib" > /mnt/probe/gbc-lib.log 2>&1
-						cp /mnt/probe/gbc-lib.log "$LOGDIR/gbc-lib.log" 2>/dev/null
-						seed_gbc_keys
-						say "GBCoid: engine libs linked and gamepad keys seeded"
-						break
-					fi
-					i=$((i+1))
-					sleep 5
-				done
-			) >/dev/null 2>&1 &
-			say "GBCoid: engine libs will be linked into /data/data/com.androidemu.gbc/lib"
+		# GBCoid gamepad bindings + engine library links (tracked helper).
+		# Run the library watcher in the background so boot is not delayed;
+		# it seeds the keys as soon as the framework creates the data dir.
+		if [ -x /bin/gbcoid-setup ]; then
+			LOGDIR="$LOGDIR" /bin/gbcoid-setup >/dev/null 2>&1 &
 		fi
 		if [ "$EXT4" = 1 ]; then
 			say "/data/dalvik-cache is on ext4 (persistent, no seeding)"
@@ -2034,22 +1976,19 @@ GBCXML
 			# button's event4 ("Permission denied" in the EventHub log).
 			chmod 0666 "/dev/input/event$i" 2>/dev/null
 		done
-		# The sensors HAL runs in system_server (uid system).  IIO's raw and
-		# scale attributes are world-readable, but the enable attribute is
-		# 0644 root, so system_server could not switch the accelerometer or
-		# gyroscope on.  ueventd would normally do this and the port has no
-		# ueventd, so open both enable attributes up here.
-		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
-			[ -e "$f" ] || continue
-			chmod 0666 "$f" 2>/dev/null
-		done
-		# The lights HAL runs in system_server (uid 1000) and writes the
-		# Settings brightness level to both kernel backlight class devices
-		# so the top console and the bottom Android screen stay equally
-		# bright.  Those class files are 0644 root and the port has no
-		# ueventd, so open both up here.
-		chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
-		chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
+		# The sensors and lights HALs run in system_server (uid 1000) and the
+		# port has no ueventd, so open up the IIO enable attributes and both
+		# backlight class brightness files (0644 root by default).  Done once
+		# here for every Android flavor (Froyo/CM6, GB/CM7).
+		chmod_hal_sysfs() {
+			for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
+				[ -e "$f" ] || continue
+				chmod 0666 "$f" 2>/dev/null
+			done
+			chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
+			chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
+		}
+		chmod_hal_sysfs
 		# The gyroscope does not read zero while sitting still (this unit
 		# shows about (-29, +10, -31) LSB, i.e. 2 deg/s), and Android would
 		# integrate that offset forever: a game's aim walks across the screen
@@ -2431,12 +2370,7 @@ GBCXML
 		# lights HAL cannot set the brightness.  The port has no ueventd, so
 		# open exactly those up here.  Both panels are controlled by the
 		# Settings slider, so both files are opened.
-		for f in /sys/bus/iio/devices/iio:device*/in_*_en; do
-			[ -e "$f" ] || continue
-			chmod 0666 "$f" 2>/dev/null
-		done
-		chmod 0666 /sys/class/backlight/ctr-bottom/brightness 2>/dev/null
-		chmod 0666 /sys/class/backlight/ctr-top/brightness 2>/dev/null
+		chmod_hal_sysfs
 		# --- late diagnostics ------------------------------------------------
 		# The system freezes hard right when the app processes start doing heavy
 		# SD I/O (loop-mounted /system reads + log writes).  Probe output goes

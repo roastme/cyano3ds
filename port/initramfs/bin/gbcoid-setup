@@ -1,0 +1,84 @@
+#!/bin/sh
+# GBCoid setup: seed Game Boy gamepad bindings and link the emulator's
+# engine libraries into its private data dir.
+#
+# GBCoid's built-in defaults map Game Boy A/B to Android SEARCH/BACK (or,
+# when it thinks a QWERTY keyboard is attached, to P/O), which do not match
+# this port's codes; and BACK is also intercepted by
+# EmulatorActivity.onKeyDown() for the quit dialog.  Seeding
+# SharedPreferences with explicit bindings that match port/scripts/fix-buttons.py
+# overrides the built-in default regardless of the qwerty/non-qwerty branch
+# the app takes.
+#
+# Emulator.java hardcodes its engine path as
+# /data/data/<pkg>/lib/lib<engine>.so.  GBCoid is a *system* app here, so its
+# native libraries live in /system/lib and the private lib dir is empty ->
+# "Cannot load .../lib/libgbc.so", and the emulator dies with SIGSEGV when it
+# then dereferences the NULL engine.  Wait for the framework to create the
+# app's data dir (so its owner stays correct) and link the engine libs into it.
+#
+# All paths/loop bounds are overridable for unit testing.
+GBC_DIR="${GBC_DIR:-/data/data/com.androidemu.gbc}"
+SYSTEM_LIB="${SYSTEM_LIB:-/system/lib}"
+LOGDIR="${LOGDIR:-/mnt/sd/CYANO3DS}"
+PROBE_DIR="${PROBE_DIR:-/mnt/probe}"
+GBC_MAX_TRIES="${GBC_MAX_TRIES:-180}"
+GBC_SLEEP="${GBC_SLEEP:-5}"
+GBC_PREFS="$GBC_DIR/shared_prefs/com.androidemu.gbc_preferences.xml"
+
+say() {
+	echo "GBCoid: $*"
+}
+
+seed_gbc_keys() {
+	mkdir -p "$GBC_DIR/shared_prefs" 2>/dev/null
+	cat > "$GBC_PREFS" <<'GBCXML'
+<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
+<map>
+    <int name="gamepad_A" value="23" />
+    <int name="gamepad_B" value="62" />
+    <int name="gamepad_select" value="61" />
+    <int name="gamepad_start" value="66" />
+    <int name="gamepad_A_turbo" value="71" />
+    <int name="gamepad_B_turbo" value="72" />
+</map>
+GBCXML
+	# Keep the app's ownership so it can rewrite the file itself later.
+	# If chown succeeded, the app owns the file and group/other need no
+	# write permission; only fall back to world-writable if chown failed.
+	ref=$(stat -c '%u:%g' "$GBC_DIR" 2>/dev/null)
+	if [ -n "$ref" ] && chown "$ref" "$GBC_PREFS" 2>/dev/null; then
+		chmod 0660 "$GBC_PREFS" 2>/dev/null
+	else
+		chmod 0666 "$GBC_PREFS" 2>/dev/null
+	fi
+}
+
+if [ -d "$GBC_DIR" ]; then
+	seed_gbc_keys
+	say "seeded Game Boy gamepad key bindings"
+else
+	say "no data dir yet; will seed keys when it appears"
+fi
+
+if [ -f "$SYSTEM_LIB/libgbc.so" ]; then
+	i=0
+	while [ "$i" -lt "$GBC_MAX_TRIES" ]; do
+		if [ -d "$GBC_DIR" ]; then
+			mkdir -p "$GBC_DIR/lib" 2>/dev/null
+			for l in libgbc.so libemumedia.so libemu.so; do
+				[ -f "$SYSTEM_LIB/$l" ] && ln -sfn "$SYSTEM_LIB/$l" "$GBC_DIR/lib/$l"
+			done
+			chmod 0755 "$GBC_DIR/lib" 2>/dev/null
+			ls -l "$GBC_DIR/lib" > "$PROBE_DIR/gbc-lib.log" 2>&1
+			cp "$PROBE_DIR/gbc-lib.log" "$LOGDIR/gbc-lib.log" 2>/dev/null
+			seed_gbc_keys
+			say "engine libs linked and gamepad keys seeded"
+			break
+		fi
+		i=$((i+1))
+		[ "$GBC_SLEEP" -gt 0 ] 2>/dev/null && sleep "$GBC_SLEEP"
+	done
+else
+	say "no $SYSTEM_LIB/libgbc.so; engine libs not linked"
+fi

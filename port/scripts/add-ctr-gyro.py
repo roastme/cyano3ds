@@ -14,15 +14,27 @@ adds the DT nodes under &i2c3 (0x68 on CTR, 0x69 on KTR).
 Idempotent: running it twice changes nothing.
 
 Usage: add-ctr-gyro.py [kernel-tree]
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 
+import os
 import pathlib
 import sys
 
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
 PORT = pathlib.Path(__file__).resolve().parent.parent      # <repo>/port
 DRV = PORT / "kernel/drivers/platform/nintendo3ds/ctr_gyro.c"
-KD = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else
-                  pathlib.Path.home() / "p3ds/src/linux-5.11.22")
+KD = kernel_tree()
 
 KCONFIG_ENTRY = """
 config CTR_GYRO

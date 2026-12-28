@@ -28,7 +28,8 @@
 # image patching.
 #
 # Usage:
-#   python3 port/scripts/fix-cm7-ime.py [CM7_DIR]   # default ~/p3ds/cm7
+# CM7 tree: pass as arg 1, or set $CM7_DIR / $CM_DIR, or run from the tree root (CWD).
+#   python3 port/scripts/fix-cm7-ime.py [CM7_DIR]   # or $CM7_DIR / $CM_DIR, or CWD
 #
 # Idempotent: safe to run repeatedly.
 
@@ -36,8 +37,17 @@ import os
 import pathlib
 import sys
 
-CM7_DIR = pathlib.Path(sys.argv[1] if len(sys.argv) > 1
-                       else os.path.expanduser("~/p3ds/cm7"))
+def cm7_dir() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('CM7_DIR', 'CM_DIR'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+CM7_DIR = cm7_dir()
 IMS = (CM7_DIR / "frameworks" / "base" / "core" / "java" / "android" /
        "inputmethodservice" / "InputMethodService.java")
 

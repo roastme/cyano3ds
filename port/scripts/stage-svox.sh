@@ -9,11 +9,18 @@
 # Run this AFTER repo sync and cleanup-cm7-tree.sh, and BEFORE the build.
 #
 # Usage:  bash port/scripts/stage-svox.sh [CM7_DIR]
-#         CM7_DIR=~/p3ds/cm7 bash port/scripts/stage-svox.sh
+#         CM7_DIR=/path/to/cm7 bash port/scripts/stage-svox.sh
+#         (or set CM7_DIR / CM_DIR; defaults to CWD)
 
 set -euo pipefail
 
-CM7_DIR="${1:-${CM7_DIR:-$HOME/p3ds/cm7}}"
+if [ "$#" -gt 0 ]; then
+	CM7_DIR="$1"
+elif [ -n "${CM7_DIR:-}" ]; then
+	:
+else
+	CM7_DIR="${CM_DIR:-.}"
+fi
 DEST="$CM7_DIR/external/svox"
 
 say() { printf '\n==> %s\n' "$*"; }

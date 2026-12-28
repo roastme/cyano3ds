@@ -10,7 +10,7 @@ For what does work, see the status tables in [README.md](../README.md) and
 - **CM7.2 (Android 2.3.7, API 10)** — New Nintendo 3DS, New 3DS XL and
   New 2DS XL only (`nintendo3ds_ktr.dtb`).
 - **CM6 (Android 2.2, API 8)** — the Old 3DS and 2DS (128 MB RAM, two ARM11
-  cores at 268 MHz, one brought up). Experimental. See [CM6.md](CM6.md).
+  cores at 268 MHz). Experimental. See [CM6.md](CM6.md).
 
 ## Hardware limits
 
@@ -22,23 +22,23 @@ For what does work, see the status tables in [README.md](../README.md) and
   single screen, so Android uses the bottom screen and the top screen stays
   the kernel console. Dual-screen apps would need framework work that does
   not exist.
-- **SMP is implemented but not yet hardware-verified.** The New 3DS has four
-  ARM11 MPCore cores (ARMv6K, no NEON) at up to 804 MHz and the Old 3DS has
-  two at 268 MHz. The current tree boots all cores by default: both known
-  blockers (the loader SGI EOI and bionic's shared kuser-slot TLS) are fixed
-  here, together with the hardware-TLS CM7/CM6 rebuild flags. The shipped
-  release still passes `maxcpus=1`; the all-core build needs its compile and
-  on-hardware verification before it replaces the release boot args.
-  `CYANO3DS_LEGACY_SINGLE_CORE=1` and the `*-maxcpus1.dtb` DTBs remain the
-  rollback; see [CM7.md](CM7.md#cpu-cores-and-smp). Code must be `armeabi`
-  (ARMv5) or `armv6`; `armeabi-v7a` will not run.
+- **SMP works on hardware; the shipped release still uses one core.** The New
+  3DS has four ARM11 MPCore cores (ARMv6K, no NEON) at up to 804 MHz and the
+  Old 3DS has two at 268 MHz. The current tree boots all cores by default
+  (loader CPU1 SGI EOI, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild
+  flags and SMP hardware/IPI fixes): 4-core New 3DS and 2-core Old 3DS boots
+  are confirmed on physical hardware (and in 3Beans). The shipped release
+  still passes `maxcpus=1`; `CYANO3DS_LEGACY_SINGLE_CORE=1` and the
+  `*-maxcpus1.dtb` DTBs remain the rollback; see
+  [CM7.md](CM7.md#cpu-cores-and-smp). Code must be `armeabi` (ARMv5) or
+  `armv6`; `armeabi-v7a` will not run.
 - **256 MiB RAM** on the New 3DS (128 MiB on the Old 3DS), shared with the
   kernel, framebuffer and DMA buffers.
-- **No safe whole-system suspend yet.** Closing the lid turns the screens off
-  and idles the CPU (light screen-off sleep, the default). The deeper
-  whole-system PDN sleep (`ctr_deep_sleep=1`) is off by default and unsafe on
-  hardware: it lacks the Kernel11 `PDN_FCRAM_CNT` FCRAM self-refresh step, so
-  RAM is corrupted after wake.
+- **No safe deep PDN sleep.** Closing the lid turns the screens off and
+  idles the CPU (light screen-off sleep, the default, hardware-verified). The
+  deeper whole-system PDN sleep (`ctr_deep_sleep=1`) is off by default and
+  unsafe on hardware: it lacks the Kernel11 `PDN_FCRAM_CNT` FCRAM
+  self-refresh step, so RAM is corrupted after wake (confirmed on hardware).
 
 ## Wireless limits
 

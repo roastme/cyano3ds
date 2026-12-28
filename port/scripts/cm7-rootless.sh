@@ -21,11 +21,11 @@
 #   package    build-cm7-source.sh (host)
 #
 # Locations (all overridable):
-#   CM7_DIR     CM7.2 source tree.  Default: $HOME/p3ds/cm7
+#   CM7_DIR     CM7.2 source tree.  Default: $CM7_DIR / $CM_DIR, or $PWD/cm7
 #   CM7_IMAGE   optional ext4 image that holds the source tree.  Set this when
 #               the source drive cannot hold a tree (FUSE mounts, NTFS: no exec
 #               bits, no chmod).  Mounted at CM7_MNT with fuse2fs -o fakeroot.
-#   CM7_MNT     mount point for CM7_IMAGE.  Default: $HOME/p3ds/cm7-mnt
+#   CM7_MNT     mount point for CM7_IMAGE.  Default: $CM7_MNT, or $PWD/cm7-mnt
 #   LOCAL       tools and chroot cache.  Default: $HOME/.cache/cm7-rootless
 #               (local disk: debootstrap refuses a FUSE target)
 #   JOBS        repo sync parallelism.  Default: 3 (GitHub rate-limits higher)
@@ -41,9 +41,9 @@ ROOTLESS_FLAVOR=cm7
 ROOTLESS_ARCH=amd64
 . "$PORT_SCRIPTS/lib/rootless-common.sh"
 
-CM7_DIR="${CM7_DIR:-$HOME/p3ds/cm7}"
+CM7_DIR="${CM7_DIR:-${CM_DIR:-$PWD/cm7}}"
 CM7_IMAGE="${CM7_IMAGE:-}"
-CM7_MNT="${CM7_MNT:-$HOME/p3ds/cm7-mnt}"
+CM7_MNT="${CM7_MNT:-$PWD/cm7-mnt}"
 LOCAL="${LOCAL:-$HOME/.cache/cm7-rootless}"
 TOOLS="$LOCAL/tools"
 CHROOT="$LOCAL/chroot"

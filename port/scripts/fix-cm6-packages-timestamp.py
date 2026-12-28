@@ -15,13 +15,24 @@
 #
 # Keep the timestamp string non-null at the setter, the single place all the
 # XML readers feed it.  Usage: fix-cm6-packages-timestamp.py [CM6_DIR]
+# CM6 tree: pass as arg 1, or set $CM6_DIR / $CM_DIR, or run from the tree root (CWD).
 # Idempotent.
 
 import os
 import pathlib
 import sys
 
-CM6_DIR = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/cm6"))
+def cm6_dir() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('CM6_DIR', 'CM_DIR'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+CM6_DIR = cm6_dir()
 SRC = CM6_DIR / "frameworks/base/services/java/com/android/server/PackageManagerService.java"
 
 OLD = """        public void setTimeStamp(long newStamp, String newStampStr) {

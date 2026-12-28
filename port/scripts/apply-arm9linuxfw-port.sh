@@ -2,7 +2,7 @@
 # apply-arm9linuxfw-port.sh - give Linux a writable SD card
 #
 # Usage: apply-arm9linuxfw-port.sh [arm9linuxfw-tree]
-#        (default: $HOME/p3ds/src/arm9linuxfw)
+#        (or set ARM9FW / SRC to the parent src dir; defaults to ./arm9linuxfw)
 #
 # Replaces source/vdev/sdcard.c with the port's version, which implements
 # VIRTIO_BLK_T_OUT (writes) and stops advertising VIRTIO_BLK_F_RO, so Linux
@@ -16,10 +16,19 @@
 
 set -euo pipefail
 
-FW="${1:-$HOME/p3ds/src/arm9linuxfw}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 
 die() { echo "error: $*" >&2; exit 1; }
+
+if [ "$#" -gt 0 ]; then
+	FW="$1"
+elif [ -n "${ARM9FW:-}" ]; then
+	FW="$ARM9FW"
+elif [ -n "${SRC:-}" ]; then
+	FW="$SRC/arm9linuxfw"
+else
+	FW="./arm9linuxfw"
+fi
 
 [ -f "$FW/source/vdev/sdcard.c" ] || die "no arm9linuxfw tree at $FW"
 [ -f "$PORT/arm9linuxfw/sdcard.c" ] || die "missing $PORT/arm9linuxfw/sdcard.c"

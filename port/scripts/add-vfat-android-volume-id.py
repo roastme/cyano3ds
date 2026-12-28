@@ -16,12 +16,24 @@ android.process.media crashes as soon as Android sees a mounted card.
 This adds the Android ioctl next to the mainline one in fat_generic_ioctl()
 (files and directories; MediaProvider opens the mount point).  0x12 is unused
 in the 'r' range.  Idempotent.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import os
 import pathlib
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 f = kd / "fs/fat/file.c"
 s = f.read_text()
 MARK = "VFAT_IOCTL_GET_VOLUME_ID"

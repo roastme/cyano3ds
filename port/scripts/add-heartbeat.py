@@ -19,12 +19,24 @@ exists.  r7/r8 (saved machine-id / atags) and r9 (saved CPSR) are preserved, so
 the boot parameters are untouched.
 
 Idempotent: re-running does nothing if the patch is already present.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import pathlib
 import os
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 p = kd / "arch/arm/boot/compressed/head.S"
 s = p.read_text()
 

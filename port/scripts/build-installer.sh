@@ -2,7 +2,7 @@
 # build-installer.sh - build the one-shot SD-card installer for Cyano3DS
 #
 # Usage: build-installer.sh [src-dir] [out-dir]
-#        defaults: $HOME/p3ds/src  <repo>/out
+#        src-dir: set $SRC (or $ARM9FW) or pass as arg 1; out-dir defaults to <repo>/out
 #
 # Produces <out>/installer/:
 #   initramfs.cpio.gz                 the installer /init + busybox + helpers
@@ -36,7 +36,8 @@
 
 set -euo pipefail
 
-SRC="${1:-$HOME/p3ds/src}"
+SRC="${1:-${SRC:-${ARM9FW:-}}}"
+[ -n "$SRC" ] || { echo "error: set SRC or pass src-dir as arg 1" >&2; exit 1; }
 OUT="${2:-$(cd "$(dirname "$0")/../.." && pwd)/out}"
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$PORT/.." && pwd)"

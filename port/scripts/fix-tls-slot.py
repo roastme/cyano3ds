@@ -18,12 +18,24 @@ Set CYANO3DS_LEGACY_KUSER_TLS=1 (apply-kernel-port.sh passes the env
 through) only for a maxcpus=1 rollback kernel booting a pre-TLS-rebuild
 Android image.  This script is idempotent in both directions: it strips any
 mirror a previous run inserted, then re-inserts it only in legacy mode.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import os
 import pathlib
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 legacy = os.environ.get("CYANO3DS_LEGACY_KUSER_TLS") == "1"
 p = kd / "arch/arm/include/asm/tls.h"
 s = p.read_text()

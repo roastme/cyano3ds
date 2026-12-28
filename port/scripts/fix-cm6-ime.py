@@ -17,6 +17,7 @@
 #
 # Usage:
 #   python3 port/scripts/fix-cm6-ime.py [CM6_DIR]
+# CM6 tree: pass as arg 1, or set $CM6_DIR / $CM_DIR, or run from the tree root (CWD).
 #
 # Idempotent: safe to run repeatedly.
 
@@ -24,8 +25,17 @@ import os
 import pathlib
 import sys
 
-CM6_DIR = pathlib.Path(sys.argv[1] if len(sys.argv) > 1
-                       else os.path.expanduser("~/p3ds/cm6/src"))
+def cm6_dir() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('CM6_DIR', 'CM_DIR'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+CM6_DIR = cm6_dir()
 IMS = (CM6_DIR / "frameworks" / "base" / "core" / "java" / "android" /
        "inputmethodservice" / "InputMethodService.java")
 
@@ -38,6 +48,7 @@ ORIGINAL = """\
         }
         return true;
 """
+
 
 PATCHED = """\
         if (mInputEditorInfo != null

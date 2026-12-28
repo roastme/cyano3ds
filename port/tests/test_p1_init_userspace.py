@@ -20,6 +20,7 @@ dataflush = read(INITRAMFS_SRC / "bin/dataflush.in")
 presuspend = read(INITRAMFS_SRC / "bin/presuspend")
 pre_shutdown = read(INITRAMFS_SRC / "bin/pre-shutdown")
 shutdown = read(INITRAMFS_SRC / "bin/shutdown")
+gbcoid = read(INITRAMFS_SRC / "bin/gbcoid-setup")
 mkinit = read(SCRIPTS / "mkinitramfs.sh")
 
 runner = ["busybox", "sh"] if have("busybox") else ["sh"]
@@ -35,12 +36,13 @@ for name, text in [("init.sh.in", init), ("memguard", memguard), ("heartbeat", h
                    ("lateprobe", lateprobe), ("appwatch", appwatch),
                    ("dhcpcd_wlan0.sh", wrapper), ("dhcpcd-hook.sh", hook),
                    ("dataflush.in", dataflush), ("presuspend", presuspend),
-                   ("pre-shutdown", pre_shutdown), ("shutdown", shutdown)]:
+                   ("pre-shutdown", pre_shutdown), ("shutdown", shutdown),
+                   ("gbcoid-setup", gbcoid)]:
     sh_n(text, name)
 
-# The four boot-time helpers are tracked files, not heredocs in /init, and are
+# The boot-time helpers are tracked files, not heredocs in /init, and are
 # installed into the initramfs by mkinitramfs.sh.
-for name in ("dataflush.in", "presuspend", "pre-shutdown", "shutdown"):
+for name in ("dataflush.in", "presuspend", "pre-shutdown", "shutdown", "gbcoid-setup"):
     check((INITRAMFS_SRC / "bin" / name).is_file(), f"missing tracked bin/{name}")
     check(f'"$PORT/initramfs/bin/{name}"' in mkinit,
           f"mkinitramfs.sh does not install bin/{name}")
@@ -52,6 +54,8 @@ check('s/@@DATATAR@@/$DATATAR/g' in mkinit and '"$ROOT/bin/dataflush"' in mkinit
 check("cat > /bin/dataflush" not in init and "cat > /bin/presuspend" not in init and
       "cat > /bin/pre-shutdown" not in init and "cat > /bin/shutdown" not in init,
       "init.sh.in still defines boot-time heredocs for the data-saver scripts")
+check("<<'GBCXML'" not in init and "/bin/gbcoid-setup" in init,
+      "init.sh.in still defines the GBCoid setup inline or does not call /bin/gbcoid-setup")
 
 # --- numeric card flags are validated ----------------------------------------
 
@@ -158,5 +162,47 @@ echo "list=$(valid_list 10.0.0.1 bogus 8.8.8.8 999.1.1.1)"
                  "hip[1.2.3]=rejected", "hip[1.2.3.4.5]=rejected", "hip[1.2.3.]=rejected",
                  "list=10.0.0.1 8.8.8.8"]:
         check(want in out, f"DHCP hook validator: missing {want!r} in:\n{out}{r.stderr}")
+
+# --- gbcoid-setup: seeded preferences, engine lib links, log copy ------------
+
+with tempfile.TemporaryDirectory() as td:
+    td = pathlib.Path(td)
+    gbc_dir = td / "data" / "com.androidemu.gbc"
+    system_lib = td / "system" / "lib"
+    probe_dir = td / "probe"
+    logdir = td / "CYANO3DS"
+    for d in (gbc_dir, system_lib, probe_dir, logdir):
+        d.mkdir(parents=True)
+    for lib in ("libgbc.so", "libemumedia.so", "libemu.so"):
+        (system_lib / lib).write_text("fake")
+
+    env = dict(os.environ, GBC_DIR=str(gbc_dir), SYSTEM_LIB=str(system_lib),
+               PROBE_DIR=str(probe_dir), LOGDIR=str(logdir),
+               GBC_MAX_TRIES="1", GBC_SLEEP="0")
+    r = run([str(INITRAMFS_SRC / "bin" / "gbcoid-setup")], env=env)
+    check(r.returncode == 0, f"gbcoid-setup failed: {r.stderr}")
+
+    prefs = gbc_dir / "shared_prefs" / "com.androidemu.gbc_preferences.xml"
+    check(prefs.is_file(), "gbcoid-setup did not create GBCoid preferences")
+    if prefs.is_file():
+        xml = prefs.read_text()
+        for want in ('<int name="gamepad_A" value="23" />',
+                     '<int name="gamepad_B" value="62" />',
+                     '<int name="gamepad_select" value="61" />',
+                     '<int name="gamepad_start" value="66" />',
+                     '<int name="gamepad_A_turbo" value="71" />',
+                     '<int name="gamepad_B_turbo" value="72" />'):
+            check(want in xml, f"GBCoid preferences missing {want!r}:\n{xml}")
+        mode = prefs.stat().st_mode & 0o777
+        check(mode in (0o660, 0o666), f"GBCoid preferences mode {mode:04o} not 0660/0666")
+
+    for lib in ("libgbc.so", "libemumedia.so", "libemu.so"):
+        link = gbc_dir / "lib" / lib
+        check(link.is_symlink() and link.readlink() == system_lib / lib,
+              f"GBCoid engine lib link missing/wrong: {link}")
+    check((probe_dir / "gbc-lib.log").is_file(), "gbcoid-setup did not write probe gbc-lib.log")
+    check((logdir / "gbc-lib.log").read_text() == (probe_dir / "gbc-lib.log").read_text()
+          and "libgbc.so" in (logdir / "gbc-lib.log").read_text(),
+          "gbcoid-setup did not copy gbc-lib.log to LOGDIR")
 
 done()

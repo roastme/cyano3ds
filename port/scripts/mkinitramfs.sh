@@ -493,6 +493,7 @@ sed -i "s/@@DATATAR@@/$DATATAR/g" "$ROOT/bin/dataflush"
 install -m 755 "$PORT/initramfs/bin/presuspend" "$ROOT/bin/presuspend"
 install -m 755 "$PORT/initramfs/bin/pre-shutdown" "$ROOT/bin/pre-shutdown"
 install -m 755 "$PORT/initramfs/bin/shutdown" "$ROOT/bin/shutdown"
+install -m 755 "$PORT/initramfs/bin/gbcoid-setup" "$ROOT/bin/gbcoid-setup"
 
 # /init is a tracked template (port/initramfs/init.sh.in), not a heredoc, so
 # the boot-time shell variables stay literal at build time.  The userspace

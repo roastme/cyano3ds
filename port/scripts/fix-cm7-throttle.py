@@ -15,6 +15,7 @@
 # There is no post-build jar or image patching.
 #
 # Usage:
+# CM7 tree: pass as arg 1, or set $CM7_DIR / $CM_DIR, or run from the tree root (CWD).
 #   python3 port/scripts/fix-cm7-throttle.py [CM7_DIR]
 #
 # Idempotent: safe to run repeatedly.
@@ -23,7 +24,17 @@ import os
 import pathlib
 import sys
 
-CM7_DIR = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/cm7"))
+def cm7_dir() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('CM7_DIR', 'CM_DIR'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+CM7_DIR = cm7_dir()
 THROTTLE = (CM7_DIR / "frameworks" / "base" / "services" / "java" /
             "com" / "android" / "server" / "ThrottleService.java")
 

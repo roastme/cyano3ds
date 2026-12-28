@@ -7,12 +7,24 @@ ARM32 SMP IPI path through __ipi_send_mask()) and gic_send_sgi(), and after a
 secondary core's CPU-interface init in gic_cpu_init(), so the SGI / interface
 enable is ordered before anything waits on it.  Cheap insurance on an MPCore
 whose IPI path carries every TLB flush.  Idempotent.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import pathlib
 import os
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 p = kd / "drivers/irqchip/irq-gic.c"
 s = p.read_text()
 

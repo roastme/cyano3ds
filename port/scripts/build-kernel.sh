@@ -2,7 +2,7 @@
 # build-kernel.sh - configure and build the Cyano3DS (CM7.2) capable 3DS kernel
 #
 # Usage: build-kernel.sh [kernel-tree] [dist-dir]
-#        defaults: $HOME/p3ds/src/linux-5.11.22  <repo>/out
+#        kernel-tree: pass as arg 1 or set $KERNEL_TREE / $KD; dist-dir defaults to <repo>/out
 #
 # Produces (in dist/):
 #   zImage                    - Linux kernel, loaded by firm_linux_loader
@@ -15,7 +15,15 @@ set -euo pipefail
 
 PORT="$(cd "$(dirname "$0")/.." && pwd)"
 REPO="$(cd "$PORT/.." && pwd)"
-KD="${1:-${KD:-$HOME/p3ds/src/linux-5.11.22}}"
+if [ "$#" -gt 0 ]; then
+	KD="$1"
+elif [ -n "${KERNEL_TREE:-}" ]; then
+	KD="$KERNEL_TREE"
+elif [ -n "${KD:-}" ]; then
+	:
+else
+	KD="."
+fi
 OUT="${2:-${OUT:-$REPO/out}}"
 DEF=nintendo3ds_android_defconfig
 

@@ -19,12 +19,24 @@ The userspace side (Android's power menu -> /bin/pre-shutdown, or the legacy
 /bin/shutdown helper) calls reboot(RB_POWER_OFF)/poweroff -f.
 
 Idempotent.  Applies to the linux-3ds tree.
+
+Kernel tree: pass as arg 1, or set $KERNEL_TREE / $KD, or run from the tree root (CWD).
 """
 import pathlib
 import os
 import sys
 
-kd = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/p3ds/src/linux-5.11.22"))
+def kernel_tree() -> pathlib.Path:
+    if len(sys.argv) > 1:
+        return pathlib.Path(sys.argv[1])
+    for var in ('KERNEL_TREE', 'KD'):
+        if os.environ.get(var):
+            return pathlib.Path(os.environ[var])
+    return pathlib.Path.cwd()
+
+
+
+kd = kernel_tree()
 reg = kd / "drivers/platform/nintendo3ds/mcu/regulator.c"
 dtsi = kd / "arch/arm/boot/dts/nintendo3ds.dtsi"
 

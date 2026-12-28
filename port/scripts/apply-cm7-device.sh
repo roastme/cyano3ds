@@ -9,12 +9,21 @@
 #
 # Usage:
 #   bash port/scripts/apply-cm7-device.sh [CM7_DIR]
-#   CM7_DIR=~/p3ds/cm7 bash port/scripts/apply-cm7-device.sh
+#   CM7_DIR=/path/to/cm7 bash port/scripts/apply-cm7-device.sh
+#   (or set CM7_DIR / CM_DIR; defaults to CWD)
 
 set -euo pipefail
 
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-CM7_DIR="${1:-${CM7_DIR:-$HOME/p3ds/cm7}}"
+if [ "$#" -gt 0 ]; then
+	CM7_DIR="$1"
+elif [ -n "${CM7_DIR:-}" ]; then
+	:
+elif [ -n "${CM_DIR:-}" ]; then
+	CM7_DIR="$CM_DIR"
+else
+	CM7_DIR="."
+fi
 
 say() { printf '\n==> %s\n' "$*"; }
 

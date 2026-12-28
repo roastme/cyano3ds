@@ -22,7 +22,7 @@
 #   --cm7-dir DIR       cm7-package artifact dir (overrides discovery)
 #   --cm6-dir DIR       cm6-package artifact dir (overrides discovery)
 #   --src DIR           loader source tree for build-installer.sh; default
-#                       $SRC or $HOME/p3ds/src (must contain firm_linux_loader,
+#                       $SRC (set it or pass --src; must contain firm_linux_loader,
 #                       firm_linux_loader-old3ds and .venv-firmtool/bin/firmtool)
 #   --out DIR           where the final zips, sidecars, SHA256SUMS and
 #                       RELEASE-INFO.txt are written (default <repo>/out)
@@ -56,7 +56,7 @@ ART_ROOT=""
 ARTK=""
 ART7=""
 ART6=""
-SRC="${SRC:-$HOME/p3ds/src}"
+SRC="${SRC:-}"
 OUT=""
 NOTE=""
 NOTE_FILE=""
@@ -128,6 +128,9 @@ if [ -n "$NOTE_FILE" ]; then
 fi
 
 # ---------------------------------------------------------------------------
+if [ -z "$SRC" ]; then
+	die "set SRC or pass --src DIR (loader source tree for build-installer.sh)"
+fi
 say "artifact dirs"
 printf '  kernel: %s\n  cm7:    %s\n  cm6:    %s\n' "$ARTK" "$ART7" "$ART6"
 
