@@ -70,6 +70,7 @@ with tempfile.TemporaryDirectory() as td:
     check(min(pos_install, pos_verify, pos_verify_files, pos_part) >= 0,
           "installer init.sh lost its confirmation/verification/partition steps")
     if min(pos_install, pos_verify, pos_verify_files, pos_part) >= 0:
+        check(pos_verify < pos_install, "checksum option is not before final install confirmation")
         check(pos_install < pos_part, "install confirmation is not before ctr-part")
         check(pos_verify < pos_part, "checksum prompt is not before ctr-part")
         check(pos_verify_files < pos_part, "checksum verification is not before ctr-part")
@@ -160,6 +161,8 @@ with tempfile.TemporaryDirectory() as td:
     def harness(commands, name="h.sh"):
         path = td / name
         path.write_text("#!/bin/sh\n"
+                        'cls() { :; }\n'
+                        'log_only() { [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         'die() { echo "DIE: $*" >&2; exit 99; }\n'
                         'say() { echo "say: $*"; [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         + block + "\n" + commands)
@@ -200,13 +203,17 @@ with tempfile.TemporaryDirectory() as td:
     menu = td / "install-menu"
     for args, want in (
         (["--ask-mode"], "install"),
-        (["--ask-verify"], "verify"),
+        (["--ask-mode", "--update", "--info", "Card: 2048 MiB"], "install"),
+        (["--ask-verify", "--info", "Target: 384 MiB"], "verify"),
         (["--partmgr"], "exit"),
+        (["--partmgr", "--from-main"], "exit"),
         (["--ask-install", "512"], "cancel"),
+        (["--ask-install", "512", "--skip-verify"], "cancel"),
         (["--ask-refresh"], "cancel"),
         (["--ask-wipe", "512"], "cancel"),
         (["--ask-recreate", "512"], "cancel"),
         (["--ask-delete"], "cancel"),
+        (["--pause"], "ok"),
     ):
         r = run([str(menu), "--timeout", "1"] + args)
         check(r.returncode == 0 and r.stdout.strip() == want,
@@ -225,6 +232,7 @@ with tempfile.TemporaryDirectory() as td:
         ["--ask-wipe"],
         ["--ask-recreate"],
         ["--ask-install"],
+        ["--info"],
         ["--timeout", "0", "--ask-mode"],
         ["--timeout", "abc", "--ask-mode"],
         ["--timeout"],
@@ -555,11 +563,17 @@ with tempfile.TemporaryDirectory() as td:
     pm_bin = write_stub("stub-partmgr",
                         'case "$1" in\n'
                         '  info)\n'
+                        '    echo "card: 2048.0 MiB (4194304 sectors)"\n'
                         '    echo "MBR 1: FAT32 LBA 2048, 511.0 MiB (type 0c)"\n'
-                        '    [ "${PM_NO_EXT4:-}" = 1 ] || {\n'
+                        '    echo "FAT32 free: 1770.2 MiB (3625408 free clusters, highest used 100)"\n'
+                        '    if [ "${PM_NO_EXT4:-}" = 1 ]; then\n'
+                        '      echo "ext4: none"\n'
+                        '    else\n'
                         '      echo "MBR 2: ext4 LBA ${MBR_START}, ${MBR_MIB}.0 MiB (type 83)"\n'
                         '      echo "EXT4-GEOM LBA ${MBR_START} SECTORS ${MBR_SECTORS}"\n'
-                        '    }\n'
+                        '      echo "ext4: ${MBR_MIB}.0 MiB, 78.1 MiB used, 177.9 MiB free, label \'CYANO3DS\'"\n'
+                        '      echo "ext4 check: clean"\n'
+                        '    fi\n'
                         '    ;;\n'
                         '  delete) echo "PM-DELETE: $*" >> "$CALLLOG"; [ "${CTR_VERBOSE:-0}" = 1 ] && echo "PM-DELETE: $*" ;;\n'
                         'esac\n')
@@ -581,6 +595,8 @@ with tempfile.TemporaryDirectory() as td:
     def pm_harness(commands, name="pm.sh", extra_env=None, mounts=""):
         path = td / name
         path.write_text("#!/bin/sh\n"
+                        'cls() { :; }\n'
+                        'log_only() { [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         'die() { echo "DIE: $*" >&2; exit 99; }\n'
                         'say() { echo "say: $*"; [ -n "$LOG" ] && echo "say: $*" >> "$LOG" 2>/dev/null; return 0; }\n'
                         'step() { say "step: $*"; }\n'
@@ -948,5 +964,27 @@ with tempfile.TemporaryDirectory() as td:
                    {"PM_NO_EXT4": "1"})
     check(r.returncode == 99 and "no ext4 partition" in r.stderr,
           "pm_prep_image accepted a card with no ext4 in the MBR: " + r.stderr)
+
+    # refresh_card_status builds compact <=48-char status lines for both
+    # fresh and installed cards.
+    r = pm_harness('refresh_card_status; echo "L1=$CARD_INFO_1"; echo "L2=$CARD_INFO_2"\n',
+                   "status-ext4.sh")
+    check(r.returncode == 0 and
+          "L1=Card: 2048 MiB  FAT free: 1770 MiB" in r.stdout and
+          "L2=ext4: 256 MiB (78 used, clean)" in r.stdout,
+          "refresh_card_status failed for installed card: " + r.stdout + r.stderr)
+    r = pm_harness('refresh_card_status; echo "L1=$CARD_INFO_1"; echo "L2=$CARD_INFO_2"\n',
+                   "status-fresh.sh", {"PM_NO_EXT4": "1"})
+    check(r.returncode == 0 and
+          "L1=Card: 2048 MiB  FAT free: 1770 MiB" in r.stdout and
+          "L2=ext4: none" in r.stdout,
+          "refresh_card_status failed for fresh card: " + r.stdout + r.stderr)
+
+    # pm_action_recreate cancels cleanly (rc=2) when B (back) is pressed at size picker.
+    r = pm_harness('pm_action_recreate; echo RC=$?\n', "recreate-back.sh",
+                   {"MENU_SIZE": "back"})
+    check(r.returncode == 0 and "RC=2" in r.stdout and
+          "CTR-PART:" not in (pmroot / "calls.log").read_text(),
+          "pm_action_recreate did not cancel on back: " + r.stdout + r.stderr)
 
 done()

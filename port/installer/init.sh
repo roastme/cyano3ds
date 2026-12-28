@@ -5,12 +5,14 @@
 # port/scripts/build-installer.sh).  It runs from the 3DS before Android:
 #
 #   1. find the FAT32 partition that carries installer/ext4-<size>.img.gz;
-#   2. ask which ext4 size to use (CYANO3DS/install-size skips the menu), then
-#      ask whether to install at all (A installs, B or no key cancels with the
-#      card unchanged; CYANO3DS/install-yes skips the question), then ask
-#      whether to verify installer/SHA256SUMS (A checks, B skips, no key
-#      checks); a mismatch means a corrupt copy or a card mixed from two
-#      releases, and stops before anything is written;
+#   2. present a unified full-screen menu (A = select, B = back) with a
+#      persistent compact card-status header: Install/Update Android,
+#      Partition manager, or Power off.  The install wizard chooses the ext4
+#      size (fresh installs only; CYANO3DS/install-size skips), chooses
+#      whether to verify installer/SHA256SUMS (CYANO3DS/install-skip-verify
+#      skips), and then asks for final confirmation (CYANO3DS/install-yes
+#      skips).  Verification runs before anything is written; a mismatch
+#      stops before the card is touched;
 #   3. shrink the FAT32 partition and append a Linux (0x83) partition of the
 #      chosen size with ctr-part, without moving any file (FAT stays first, so
 #      the 3DS and fastboot3DS keep seeing it);
@@ -31,16 +33,16 @@
 #   CYANO3DS/install-skip-verify do not check SHA256SUMS (bring-up only)
 #   CYANO3DS/install-full-write  write every byte of the image, not just
 #                                the non-zero blocks
-#   CYANO3DS/partition-manager   enter partition-manager mode directly (B at
-#                                the boot mode prompt selects it interactively)
+#   CYANO3DS/partition-manager   enter partition-manager mode directly (or
+#                                choose Partition manager from the main menu)
 #
-# Partition-manager mode (B at the boot prompt, or the marker above) shares the
-# card with the install flow but never falls through to it.  It prints a card
-# status report (card size, MBR entries, FAT free, ext4 usage, read-only ext4
-# check) and offers: verify checksums, refresh /system keeping /data, check
-# ext4 read-only, wipe/reformat ext4, delete/recreate ext4 at a chosen size,
-# delete ext4, and power off.  Every destructive action requires an explicit A
-# confirmation and times out to "cancel".  Its log is CYANO3DS/partmgr.log.
+# Partition-manager mode shares the card with the install flow and never falls
+# through to it.  It shows a persistent compact card-status header (card size,
+# FAT32 free, ext4 size/usage/check) and logs the full report to
+# CYANO3DS/partmgr.log.  Actions: verify checksums, refresh /system keeping
+# /data, check ext4 read-only, wipe/reformat ext4, delete/recreate ext4 at a
+# chosen size, delete ext4, and power off.  Every destructive action requires
+# an explicit A confirmation and times out to "cancel".
 
 PATH=/bin:/sbin:/usr/bin:/usr/sbin
 export PATH
@@ -64,11 +66,24 @@ EXT4_DEFAULT=$EXT4_MIB
 EXT4_SECTORS=0
 IMG_BYTES=0
 IMG=""
+CARD_INFO_1=""
+CARD_INFO_2=""
+
+cls()
+{
+	printf '\033[H\033[J' > /dev/tty0 2>/dev/null || true
+}
 
 say()
 {
 	echo "cyano3ds-install: $*"
-	echo "cyano3ds-install: $*" > /dev/kmsg 2>/dev/null
+	echo "<6>cyano3ds-install: $*" > /dev/kmsg 2>/dev/null
+	[ -n "$LOG" ] && echo "cyano3ds-install: $*" >> "$LOG" 2>/dev/null
+	return 0
+}
+
+log_only()
+{
 	[ -n "$LOG" ] && echo "cyano3ds-install: $*" >> "$LOG" 2>/dev/null
 	return 0
 }
@@ -254,7 +269,7 @@ remount_sd_flush_log()
 	LOG=""
 	if ! mount_sd; then
 		echo "cyano3ds-install: ERROR: failed to remount $SDDEV after repartition; buffered log:"
-		echo "cyano3ds-install: ERROR: failed to remount $SDDEV after repartition" > /dev/kmsg 2>/dev/null
+		echo "<6>cyano3ds-install: ERROR: failed to remount $SDDEV after repartition" > /dev/kmsg 2>/dev/null
 		cat /tmp/repart.log 2>/dev/null
 		cat /tmp/repart.log > /dev/kmsg 2>/dev/null
 		rm -f /tmp/repart.log
@@ -567,14 +582,69 @@ install_prod_initramfs()
 		|| die "cannot replace linux/initramfs.cpio.gz"
 }
 
+do_poweroff()
+{
+	say "powering off"
+	sync
+	unmount_ext4
+	unmount_sd
+	sync
+	poweroff -f 2>/dev/null
+	while :; do sleep 3600; done
+}
+
+# Build a compact two-line card-status summary (each <= 48 chars for the
+# 50-col top screen) from `partmgr info` and record the full report in $LOG.
+refresh_card_status()
+{
+	CARD_INFO_1="Card: $WHOLE  FAT: $SDDEV"
+	CARD_INFO_2="ext4: unknown"
+	_info=$(/bin/partmgr info "$WHOLE" 2>/dev/null) || return 0
+	log_only "--- card status ---"
+	printf '%s\n' "$_info" | while IFS= read -r _line; do
+		log_only "$_line"
+	done
+	_parsed=$(printf '%s\n' "$_info" | awk '
+		/^card:/ { card = int($2 + 0.5) }
+		/^FAT32 free:/ { fatf = int($3 + 0.5) }
+		/^ext4: none$/ { ext = "none" }
+		/^ext4: no valid/ { ext = "invalid superblock" }
+		/^ext4: [0-9]/ {
+			sz = int($2 + 0.5)
+			used = int($4 + 0.5)
+			has_ext = 1
+		}
+		/^ext4 check: clean$/ { clean = 1 }
+		END {
+			if (card > 0)
+				printf "Card: %d MiB  FAT free: %d MiB\n", card, fatf
+			else
+				printf "Card: unknown\n"
+			if (ext != "")
+				printf "ext4: %s\n", ext
+			else if (has_ext)
+				printf "ext4: %d MiB (%d used, %s)\n", sz, used, (clean ? "clean" : "check!")
+			else
+				printf "ext4: none\n"
+		}
+	')
+	_l1=$(printf '%s\n' "$_parsed" | sed -n '1p')
+	_l2=$(printf '%s\n' "$_parsed" | sed -n '2p')
+	[ -n "$_l1" ] && CARD_INFO_1="$_l1"
+	[ -n "$_l2" ] && CARD_INFO_2="$_l2"
+	return 0
+}
+
 # ---------------------------------------------------------------------------
 # Partition-manager actions.  Each runs in a subshell so die() returns to the
 # menu; every destructive action has already passed its A/B confirmation.
 # ---------------------------------------------------------------------------
 pm_action_refresh()
 {
-	ANS=$(/bin/install-menu --ask-refresh --timeout 30)
-	[ "$ANS" = refresh ] || { say "cancelled; the card was not changed"; return 0; }
+	ANS=$(/bin/install-menu --ask-refresh \
+		--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+	[ "$ANS" = refresh ] || { log_only "refresh cancelled; the card was not changed"; return 2; }
+	cls
 	/bin/partmgr check "$WHOLE" || \
 		die "ext4 check failed; refusing to refresh /system"
 	IMG=""
@@ -587,8 +657,10 @@ pm_action_refresh()
 pm_action_wipe()
 {
 	pm_prep_image
-	ANS=$(/bin/install-menu --ask-wipe "$EXT4_MIB" --timeout 30)
-	[ "$ANS" = wipe ] || { say "cancelled; the card was not changed"; return 0; }
+	ANS=$(/bin/install-menu --ask-wipe "$EXT4_MIB" \
+		--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+	[ "$ANS" = wipe ] || { log_only "wipe cancelled; the card was not changed"; return 2; }
+	cls
 	verify_write_inputs
 	unmount_ext4 || die "$PART2 is still mounted; refusing to wipe ext4"
 	write_ext4_image
@@ -604,10 +676,20 @@ pm_action_recreate()
 		[ -f "/mnt/sd/installer/ext4-$s.img.gz" ] && SHIPPED="$SHIPPED $s"
 	done
 	[ -n "$SHIPPED" ] || die "installer/ ships no ext4 images"
-	SIZE=$(/bin/install-menu --default "$EXT4_DEFAULT" --timeout 30 $SHIPPED)
-	[ -n "$SIZE" ] || SIZE=$EXT4_DEFAULT
-	ANS=$(/bin/install-menu --ask-recreate "$SIZE" --timeout 30)
-	[ "$ANS" = recreate ] || { say "cancelled; the card was not changed"; return 0; }
+	while :; do
+		SIZE=$(/bin/install-menu --default "$EXT4_DEFAULT" \
+			--info "$CARD_INFO_1" --info "$CARD_INFO_2" \
+			--timeout 30 $SHIPPED)
+		[ "$SIZE" = back ] && { log_only "recreate cancelled; the card was not changed"; return 2; }
+		[ -n "$SIZE" ] || SIZE=$EXT4_DEFAULT
+		ANS=$(/bin/install-menu --ask-recreate "$SIZE" \
+			--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+		[ "$ANS" = back ] && continue
+		[ "$ANS" = recreate ] && break
+		log_only "recreate cancelled; the card was not changed"
+		return 2
+	done
+	cls
 
 	IMG="/mnt/sd/installer/ext4-$SIZE.img.gz"
 	EXT4_MIB=$SIZE
@@ -637,8 +719,10 @@ pm_action_recreate()
 
 pm_action_delete()
 {
-	ANS=$(/bin/install-menu --ask-delete --timeout 30)
-	[ "$ANS" = delete ] || { say "cancelled; the card was not changed"; return 0; }
+	ANS=$(/bin/install-menu --ask-delete \
+		--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+	[ "$ANS" = delete ] || { log_only "delete cancelled; the card was not changed"; return 2; }
+	cls
 	assert_unmounted_for_repartition
 	/bin/partmgr delete --yes "$WHOLE" > /tmp/repart.log 2>&1
 	RC=$?
@@ -651,8 +735,12 @@ pm_action_delete()
 	say "ext4 data is unreachable; run the installer to recreate ext4"
 }
 
+# run_partmgr [direct]: direct=1 when entered via CYANO3DS/partition-manager
+# (never returns to main menu); direct=0 when entered from the main menu
+# (B returns to the main menu).
 run_partmgr()
 {
+	PM_DIRECT=${1:-1}
 	PM_MODE=1
 	mkdir -p /mnt/sd/CYANO3DS
 	LOG=/mnt/sd/CYANO3DS/partmgr.log
@@ -660,37 +748,70 @@ run_partmgr()
 		echo
 		echo "=== Cyano3DS partition manager $(date 2>/dev/null) ==="
 	} >> "$LOG"
-	say "partition manager mode; FAT: $SDDEV, ext4: $PART2"
+	log_only "partition manager mode; FAT: $SDDEV, ext4: $PART2"
 
 	while :; do
 		unmount_ext4
 		mnt_sd_mounted || mount_sd || die "cannot mount $SDDEV"
 		LOG=/mnt/sd/CYANO3DS/partmgr.log
-		say "--- card status ---"
-		/bin/partmgr info "$WHOLE" | while IFS= read -r line; do
-			say "$line"
-		done
-		ACT=$(/bin/install-menu --partmgr --timeout 60)
+		refresh_card_status
+		if [ "$PM_DIRECT" = 0 ]; then
+			ACT=$(/bin/install-menu --partmgr --from-main \
+				--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 60)
+		else
+			ACT=$(/bin/install-menu --partmgr \
+				--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 60)
+		fi
 		case "$ACT" in
 		verify)
+			cls
 			( pm_verify ) || say "verification failed (rc=$?); card unchanged"
+			/bin/install-menu --pause --timeout 30 >/dev/null
 			;;
 		check)
+			cls
 			( /bin/partmgr check "$WHOLE" ) || \
 				say "ext4 check reported problems (rc=$?); nothing written"
+			/bin/install-menu --pause --timeout 30 >/dev/null
 			;;
-		refresh) ( pm_action_refresh ) || say "refresh failed (rc=$?)" ;;
-		wipe)    ( pm_action_wipe )    || say "wipe failed (rc=$?)" ;;
-		recreate) ( pm_action_recreate ) || say "recreate failed (rc=$?)" ;;
-		delete)  ( pm_action_delete )  || say "delete failed (rc=$?)" ;;
+		refresh)
+			( pm_action_refresh ); RC=$?
+			if [ "$RC" -ne 2 ]; then
+				[ "$RC" -eq 0 ] || say "refresh failed (rc=$RC)"
+				/bin/install-menu --pause --timeout 30 >/dev/null
+			fi
+			;;
+		wipe)
+			( pm_action_wipe ); RC=$?
+			if [ "$RC" -ne 2 ]; then
+				[ "$RC" -eq 0 ] || say "wipe failed (rc=$RC)"
+				/bin/install-menu --pause --timeout 30 >/dev/null
+			fi
+			;;
+		recreate)
+			( pm_action_recreate ); RC=$?
+			if [ "$RC" -ne 2 ]; then
+				[ "$RC" -eq 0 ] || say "recreate failed (rc=$RC)"
+				/bin/install-menu --pause --timeout 30 >/dev/null
+			fi
+			;;
+		delete)
+			( pm_action_delete ); RC=$?
+			if [ "$RC" -ne 2 ]; then
+				[ "$RC" -eq 0 ] || say "delete failed (rc=$RC)"
+				/bin/install-menu --pause --timeout 30 >/dev/null
+			fi
+			;;
+		back)
+			if [ "$PM_DIRECT" = 0 ]; then
+				PM_MODE=0
+				LOG=/mnt/sd/CYANO3DS/install.log
+				return 0
+			fi
+			do_poweroff
+			;;
 		*)
-			say "powering off"
-			sync
-			unmount_ext4
-			unmount_sd
-			sync
-			poweroff -f 2>/dev/null
-			while :; do sleep 3600; done
+			do_poweroff
 			;;
 		esac
 	done
@@ -702,6 +823,9 @@ mkdir -p /proc /sys /dev /tmp /mnt/sd /mnt/ext4 /mnt/system /mnt/data
 mount -t proc proc /proc 2>/dev/null
 mount -t sysfs sysfs /sys 2>/dev/null
 mount -t devtmpfs devtmpfs /dev 2>/dev/null
+# Silence non-emergency kernel printk on tty0 so driver messages do not
+# interleave into menus and /dev/kmsg writes are not duplicated on screen.
+echo "1 4 1 7" > /proc/sys/kernel/printk 2>/dev/null
 [ -e /dev/console ] || mknod /dev/console c 5 1
 [ -e /dev/tty0 ]    || mknod /dev/tty0    c 4 0
 chmod 0666 /dev/console /dev/tty0 2>/dev/null
@@ -773,122 +897,202 @@ esac
 [ -b "$WHOLE" ] || die "whole-disk device $WHOLE is missing"
 
 # --------------------------------------------------------------------------
-# Boot mode.  B at this prompt (or CYANO3DS/partition-manager) enters the
-# partition manager; A or a timeout keeps the original install/update flow.
-# run_partmgr never falls through to the installer.
+# Direct partition-manager marker bypasses the main menu and never falls
+# through to the installer.
 # --------------------------------------------------------------------------
-PM=0
 if [ -e /mnt/sd/CYANO3DS/partition-manager ]; then
-	PM=1
 	say "CYANO3DS/partition-manager present; entering partition manager"
-else
-	ANS=$(/bin/install-menu --ask-mode --timeout 30)
-	[ "$ANS" = partmgr ] && PM=1
-fi
-if [ "$PM" = 1 ]; then
-	run_partmgr
-	poweroff -f 2>/dev/null
-	while :; do sleep 3600; done
+	run_partmgr 1
+	do_poweroff
 fi
 
 # --------------------------------------------------------------------------
-# Choose the partition size before touching the card.  A card that already has
-# the partition keeps it (and its /data), so only a fresh install asks; the
-# answer is also the name of the image to write, which is why this happens
-# before the checksum pass.
+# Unified interactive menu wizard: Main menu -> Size (fresh) -> Verify
+# option -> Final confirmation.  B always steps back; timeout on the final
+# confirmation cancels safely.  Card marker files (install-yes, install-size,
+# install-skip-verify) skip their respective prompts for automation.
 # --------------------------------------------------------------------------
 FRESH=0
-if [ ! -b "$PART2" ]; then
-	FRESH=1
+VERIFY=1
+AUTO_SIZE=0
+AUTO_VERIFY=0
 
-	# Only offer sizes this installer directory really ships (newer release
-	# directories have ext4-<size>.img.gz; an older one only ext4.img.gz).
-	SHIPPED=""
-	for s in $EXT4_SIZES; do
-		[ -f "/mnt/sd/installer/ext4-$s.img.gz" ] && SHIPPED="$SHIPPED $s"
-	done
-
-	SIZE=""
-	if [ -f /mnt/sd/CYANO3DS/install-size ]; then
-		SIZE=$(tr -dc '0-9' < /mnt/sd/CYANO3DS/install-size)
-		[ -n "$SIZE" ] || die "CYANO3DS/install-size has no number"
-		say "size from CYANO3DS/install-size: ${SIZE} MiB"
-	elif [ -n "$SHIPPED" ]; then
-		SIZE=$(/bin/install-menu --default "$EXT4_MIB" --timeout 30 $SHIPPED)
-	fi
-	[ -n "$SIZE" ] || SIZE=$EXT4_MIB
-
-	if [ -f "/mnt/sd/installer/ext4-$SIZE.img.gz" ]; then
-		IMG="/mnt/sd/installer/ext4-$SIZE.img.gz"
-	elif [ "$SIZE" = "$EXT4_MIB" ] && \
-	     [ -f /mnt/sd/installer/ext4.img.gz ]; then
-		IMG=/mnt/sd/installer/ext4.img.gz
-	else
-		die "no ext4 image for ${SIZE} MiB (installer/ ships:${SHIPPED:- $EXT4_MIB})"
-	fi
-	EXT4_MIB=$SIZE
-else
+# Helper to prepare existing ext4 geometry when updating.
+prep_existing_ext4()
+{
 	mbr_ext4_geom || die "no ext4 partition in the MBR of $WHOLE"
 	EXT4_START=$MBR_START
 	EXT4_SECTORS=$MBR_SECTORS
 	sys_geom_matches "$EXT4_START" "$EXT4_SECTORS" || \
 		die "$PART2 does not match the MBR ext4 geometry (LBA $EXT4_START, $EXT4_SECTORS sectors); reboot before running the installer"
 	EXT4_MIB=$((EXT4_SECTORS / 2048))
-	say "existing ext4 partition $PART2: ${EXT4_MIB} MiB; keeping its /data"
+	IMG=""
 	[ -f "/mnt/sd/installer/ext4-$EXT4_MIB.img.gz" ] && \
 		IMG="/mnt/sd/installer/ext4-$EXT4_MIB.img.gz"
-fi
-EXT4_SECTORS=$((EXT4_MIB * 2048))
-IMG_BYTES=$((EXT4_MIB * 1048576))
+	EXT4_SECTORS=$((EXT4_MIB * 2048))
+	IMG_BYTES=$((EXT4_MIB * 1048576))
+}
 
-# --------------------------------------------------------------------------
-# Confirm before anything is written.  The size menu only chooses a number and
-# the checksum question only decides how carefully the card is read; until
-# now both answers (and even no answer at all) went straight on to
-# repartitioning the card.  This prompt is the commit point: A installs, B
-# cancels, and a timeout cancels too, so an installer FIRM booted by accident
-# cannot change the card while nobody is looking.  CYANO3DS/install-yes is the
-# escape hatch for automation.
-# --------------------------------------------------------------------------
 if [ -e /mnt/sd/CYANO3DS/install-yes ]; then
-	say "CYANO3DS/install-yes present; not asking for confirmation"
-else
-	if [ "$FRESH" = 1 ]; then
-		ANS=$(/bin/install-menu --ask-install "$EXT4_MIB" --timeout 30)
+	refresh_card_status
+	if [ -b "$PART2" ]; then
+		FRESH=0
+		prep_existing_ext4
+		STATE=verify
 	else
-		ANS=$(/bin/install-menu --ask-install "$EXT4_MIB" --update --timeout 30)
+		FRESH=1
+		STATE=size
 	fi
-	if [ "$ANS" != install ]; then
-		say "cancelled at the confirmation; the card was not changed"
-		say "powering off in 10 s"
-		for i in 10 9 8 7 6 5 4 3 2 1; do
-			/bin/install-progress countdown "$i"
-			sleep 1
+else
+	STATE=main
+fi
+
+while [ "$STATE" != go ]; do
+	case "$STATE" in
+	main)
+		refresh_card_status
+		if [ -b "$PART2" ]; then
+			FRESH=0
+			ANS=$(/bin/install-menu --ask-mode --update \
+				--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+		else
+			FRESH=1
+			ANS=$(/bin/install-menu --ask-mode \
+				--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+		fi
+		case "$ANS" in
+		partmgr)
+			run_partmgr 0
+			STATE=main
+			;;
+		poweroff)
+			do_poweroff
+			;;
+		install)
+			if [ "$FRESH" = 1 ]; then
+				STATE=size
+			else
+				prep_existing_ext4
+				STATE=verify
+			fi
+			;;
+		*)
+			do_poweroff
+			;;
+		esac
+		;;
+
+	size)
+		SHIPPED=""
+		for s in $EXT4_SIZES; do
+			[ -f "/mnt/sd/installer/ext4-$s.img.gz" ] && SHIPPED="$SHIPPED $s"
 		done
-		sync
-		unmount_sd
-		sync
-		poweroff -f 2>/dev/null
-		while :; do sleep 3600; done
-	fi
+		SIZE=""
+		AUTO_SIZE=0
+		if [ -f /mnt/sd/CYANO3DS/install-size ]; then
+			SIZE=$(tr -dc '0-9' < /mnt/sd/CYANO3DS/install-size)
+			[ -n "$SIZE" ] || die "CYANO3DS/install-size has no number"
+			say "size from CYANO3DS/install-size: ${SIZE} MiB"
+			AUTO_SIZE=1
+		elif [ -n "$SHIPPED" ]; then
+			SIZE=$(/bin/install-menu --default "$EXT4_DEFAULT" \
+				--info "$CARD_INFO_1" --info "$CARD_INFO_2" \
+				--timeout 30 $SHIPPED)
+			if [ "$SIZE" = back ]; then
+				STATE=main
+				continue
+			fi
+		fi
+		[ -n "$SIZE" ] || SIZE=$EXT4_DEFAULT
+
+		if [ -f "/mnt/sd/installer/ext4-$SIZE.img.gz" ]; then
+			IMG="/mnt/sd/installer/ext4-$SIZE.img.gz"
+		elif [ "$SIZE" = "$EXT4_DEFAULT" ] && \
+		     [ -f /mnt/sd/installer/ext4.img.gz ]; then
+			IMG=/mnt/sd/installer/ext4.img.gz
+		else
+			die "no ext4 image for ${SIZE} MiB (installer/ ships:${SHIPPED:- $EXT4_DEFAULT})"
+		fi
+		EXT4_MIB=$SIZE
+		EXT4_SECTORS=$((EXT4_MIB * 2048))
+		IMG_BYTES=$((EXT4_MIB * 1048576))
+		STATE=verify
+		;;
+
+	verify)
+		VERIFY=1
+		AUTO_VERIFY=0
+		if [ -e /mnt/sd/CYANO3DS/install-skip-verify ]; then
+			VERIFY=0
+			AUTO_VERIFY=1
+			say "WARNING: CYANO3DS/install-skip-verify present; not checking SHA256SUMS"
+		else
+			if [ "$FRESH" = 1 ]; then
+				TARGET_INFO="Target: ${EXT4_MIB} MiB ext4 (fresh install)"
+			else
+				TARGET_INFO="Target: ${EXT4_MIB} MiB ext4 (update /system)"
+			fi
+			ANS=$(/bin/install-menu --ask-verify \
+				--info "$CARD_INFO_1" --info "$CARD_INFO_2" \
+				--info "$TARGET_INFO" --timeout 30)
+			if [ "$ANS" = back ]; then
+				if [ "$FRESH" = 1 ] && [ "$AUTO_SIZE" = 0 ]; then
+					STATE=size
+				else
+					STATE=main
+				fi
+				continue
+			fi
+			[ "$ANS" = skip ] && VERIFY=0
+		fi
+		STATE=confirm
+		;;
+
+	confirm)
+		if [ -e /mnt/sd/CYANO3DS/install-yes ]; then
+			say "CYANO3DS/install-yes present; not asking for confirmation"
+			STATE=go
+			continue
+		fi
+		CONFIRM_ARGS="--ask-install $EXT4_MIB"
+		[ "$FRESH" = 0 ] && CONFIRM_ARGS="$CONFIRM_ARGS --update"
+		[ "$VERIFY" = 0 ] && CONFIRM_ARGS="$CONFIRM_ARGS --skip-verify"
+		ANS=$(/bin/install-menu $CONFIRM_ARGS \
+			--info "$CARD_INFO_1" --info "$CARD_INFO_2" --timeout 30)
+		if [ "$ANS" = install ]; then
+			STATE=go
+		elif [ "$ANS" = back ]; then
+			if [ "$AUTO_VERIFY" = 0 ]; then
+				STATE=verify
+			elif [ "$FRESH" = 1 ] && [ "$AUTO_SIZE" = 0 ]; then
+				STATE=size
+			else
+				STATE=main
+			fi
+		else
+			cls
+			say "cancelled at the confirmation; the card was not changed"
+			say "powering off in 10 s"
+			for i in 10 9 8 7 6 5 4 3 2 1; do
+				/bin/install-progress countdown "$i"
+				sleep 1
+			done
+			do_poweroff
+		fi
+		;;
+	esac
+done
+
+cls
+if [ "$FRESH" = 0 ]; then
+	say "existing ext4 partition $PART2: ${EXT4_MIB} MiB; keeping its /data"
 fi
 
 # --------------------------------------------------------------------------
-# Verify before the partition table (or anything else) is written.  The
-# checksum pass reads every byte of system.img on a 268 MHz CPU, so it asks
-# first (A = check, B = skip, no key = check).  Required: the production
-# initramfs, the system tree and - on a fresh card - the image that will be
-# written.  The zImage, device tree and data.img are checked when present, so
-# a card mixed from two releases is caught too.
+# Verify before the partition table (or anything else) is written.  When full
+# verification is skipped, still verify the tiny (~2 KiB) .idx sidecar so
+# parallel blocked-gzip decompression remains trusted and enabled.
 # --------------------------------------------------------------------------
-VERIFY=1
-if [ -e /mnt/sd/CYANO3DS/install-skip-verify ]; then
-	VERIFY=0
-	say "WARNING: CYANO3DS/install-skip-verify present; not checking SHA256SUMS"
-else
-	ANS=$(/bin/install-menu --ask-verify --timeout 30)
-	[ "$ANS" = skip ] && VERIFY=0
-fi
 if [ "$VERIFY" = 1 ]; then
 	say "verifying images against installer/SHA256SUMS"
 	verify_rel installer/production-initramfs.cpio.gz || \
@@ -914,6 +1118,9 @@ if [ "$VERIFY" = 1 ]; then
 else
 	say "WARNING: checksum check skipped; a corrupt copy or a card"
 	say "         assembled from two releases will not be noticed"
+	if [ -n "$IMG" ] && [ -f "$IMG.idx" ]; then
+		verify_rel "installer/${IMG##*/}.idx" || true
+	fi
 fi
 
 # --------------------------------------------------------------------------
@@ -1001,10 +1208,4 @@ for i in 3 2 1; do
 	/bin/install-progress countdown "$i"
 	sleep 1
 done
-say "powering off"
-sync
-unmount_ext4
-unmount_sd
-sync
-poweroff -f 2>/dev/null
-while :; do sleep 3600; done
+do_poweroff

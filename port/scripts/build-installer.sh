@@ -304,52 +304,46 @@ kernel log).  The normal linux/*.dtb used by Cyano3DS.firm are not changed
 by the installer.  The ext4 images are parallel-decompressed member by
 member on those cores.
 
-Before anything on the card is touched, the installer lists the ext4 sizes it
-ships (${EXT4_SIZES} MiB; default ${EXT4_MIB}) and asks which one to use:
+Every menu uses the same full-screen D-pad controls with a compact card-status
+header at the top (card size, FAT32 free space, and ext4 status):
 
-  UP/DOWN   choose a size     (D-pad; LEFT/RIGHT work too)
-  A         use the highlighted size
-  B         use the default (${EXT4_MIB} MiB)
-  no key    the default after 30 seconds
+  UP/DOWN   move highlight    (D-pad; LEFT/RIGHT work too)
+  A         select the highlighted item
+  B         go back to the previous screen
 
-It then shows the chosen size and asks whether to install at all:
+On boot, the main menu offers:
+  * Install Android (or Update Android if ext4 already exists)
+  * Partition manager
+  * Power off
 
-  A         install (repartition the card)
-  B         cancel - nothing on the card is changed
-  no key    also cancels after 30 seconds
+Choosing Install Android walks through three steps before touching the card:
+  1. Choose ext4 partition size (${EXT4_SIZES} MiB; default ${EXT4_MIB};
+     fresh installs only).  CYANO3DS/install-size skips this menu.
+  2. Choose whether to verify installer/SHA256SUMS (recommended) or skip
+     (faster; bring-up cards only).  CYANO3DS/install-skip-verify skips this
+     menu.
+  3. Final confirmation showing the chosen size and verification setting.
+     Select "Start install" to begin, or press B to go back and change
+     options.  A timeout cancels safely without touching the card.
+     CYANO3DS/install-yes skips the main menu and confirmation for automation.
 
-Choose with care: A on that question is the only step that repartitions the
-card, and a timeout deliberately does not go ahead.  A re-run (ext4 partition
-already present) asks "Update Android on this card?" and says that /system is
-refreshed while /data is kept.  Automation can skip the question with a file
-CYANO3DS/install-yes.
-
-Smaller leaves more FAT32 space for games and photos and less room for apps
-and settings; larger is the other way round.  To skip the size prompt
-(automation, or a fixed-size card) put the number in CYANO3DS/install-size,
-e.g. "512".
+Smaller ext4 leaves more FAT32 space for games and photos and less room for
+apps and settings; larger is the other way round.
 
 The top screen shows numbered steps (5 on a fresh card, 4 when re-running an
 installed one) and a live line for the two long steps
 (\`ext4 42% 161M/${EXT4_MIB}M 8M/s eta 2m10s\`, then \`system 61% 37/61M eta 12s\`), so a
-silent screen means
-a real hang, and the eta is measured from the average rate.  The whole thing
-takes a few minutes, not half an hour.
+silent screen means a real hang, and the eta is measured from the average rate.
+The whole thing takes a few minutes, not half an hour.
 
-Before partitioning, the installer asks whether to check the card against
-installer/SHA256SUMS (A = check, B = skip, no key = check):
-
-  A         verify the release files
-  B         skip (faster; bring-up cards only)
-
-The check reads the chosen ext4 image, production-initramfs.cpio.gz,
-android/system.img and, when the release has them, android/data.img,
-linux/zImage and the device tree.  On the 268 MHz ARM11 hashing system.img
-alone is the slowest step, hence the question.  A mismatch stops the install
-before the card is changed, which usually means the card was put together from
-two different releases.  The checksums detect a bad copy, not tampering.  A
-card that must not ask (automation, deliberately modified bring-up images) can
-skip the check with a file CYANO3DS/install-skip-verify.
+Checksum verification reads the chosen ext4 image,
+production-initramfs.cpio.gz, android/system.img and, when the release has
+them, android/data.img, linux/zImage and the device tree.  On the 268 MHz
+ARM11 hashing system.img alone is the slowest step, hence the option to skip
+it.  A mismatch stops the install before the card is changed, which usually
+means the card was put together from two different releases.  The checksums
+detect a bad copy, not tampering.  Even when full verification is skipped, the
+tiny .idx sidecar is still checked so parallel decompression remains enabled.
 
 The installer:
   * shrinks the FAT32 partition in place (it never moves file data) and adds
@@ -374,24 +368,26 @@ A re-run keeps /data and refreshes /system.  The installer refuses to shrink
 if a file lives in the part that would be cut off, or if less than 512 MiB
 would remain free on FAT; free space and run it again.
 
-Partition manager: press B at the first prompt ("Boot which mode?") or put an
+Partition manager: choose "Partition manager" from the main menu, or put an
 empty CYANO3DS/partition-manager file on the card to enter it directly.  It
-prints the card size, MBR entries, FAT32 free space, ext4 size/usage and the
-read-only ext4 check result, then offers:
+shows a persistent card-status header (card size, FAT32 free space, ext4
+size/usage and read-only check) and logs the full report to
+CYANO3DS/partmgr.log.  Actions:
 
   Verify card checksums       check every file in installer/SHA256SUMS
   Refresh /system             update /system, keep /data (the normal update path)
   Check ext4 (read-only)      superblock + group descriptors; nothing written
   Wipe / reformat ext4        erase /system and /data, reinstall both
   Recreate ext4 at size       choose a shipped size, delete + recreate ext4
-  Delete ext4 partition      remove ext4 and restore FAT32 to the full card
+  Delete ext4 partition       remove ext4 and restore FAT32 to the full card
   Power off
 
-UP/DOWN choose, A runs the highlighted action, B or a timeout exits.  Every
-destructive action asks for its own A confirmation and times out to "cancel".
-Data-preserving ext4 grow/shrink is not supported: wipe, recreate and delete
-lose /data.  The on-device check is read-only; for a full e2fsck -fn / -fy,
-copy the card or partition 2 to a PC.  Log: CYANO3DS/partmgr.log.
+UP/DOWN move, A selects, B goes back to the main menu (or exits when entered
+via CYANO3DS/partition-manager).  Every destructive action asks for its own
+confirmation and times out to "cancel".  Data-preserving ext4 grow/shrink is
+not supported: wipe, recreate and delete lose /data.  The on-device check is
+read-only; for a full e2fsck -fn / -fy, copy the card or partition 2 to a PC.
+Log: CYANO3DS/partmgr.log.
 
 Log: CYANO3DS/install.log on the FAT partition.
 TXT

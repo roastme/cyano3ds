@@ -1,60 +1,41 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * install-menu.c - console prompts for the Cyano3DS installer
+ * install-menu.c - full-screen console menus for the Cyano3DS installer
  *
- * The installer ships one ext4 image per offered size
- * (ext4-<MiB>.img.gz); this tool asks which one to use before anything
- * on the card is touched (free space, console model and user choice
- * all differ).
+ * The top screen is the kernel console (fbcon, rotated: 50 columns x 30 rows
+ * with VGA8x8), so every screen is drawn directly to /dev/tty0 with a unified
+ * full-screen D-pad menu model:
  *
- * The top screen is the kernel console (fbcon, rotated: about 30 columns and
- * 25 rows), so the prompts are plain text written straight to /dev/tty0.
- * The size list is redrawn on every key press by homing the cursor and
- * clearing the screen (ESC[H, ESC[J), with the selected row in reverse
- * video, like a normal console menu.  Anchoring the redraw with cursor-up
- * does not work: the pad driver prints a kernel line on every key event, and
- * a console message between two draws moves the cursor and leaves a duplicate
- * copy of the list.  Keys come from /dev/input/event* directly, because the
- * installer runs long before Android:
- *
- *   D-pad up/left     previous size
- *   D-pad down/right  next size
- *   A                 accept (also Start/Enter)
- *   B                 accept the default (also Esc/Select)
+ *   D-pad up/left     previous item
+ *   D-pad down/right  next item
+ *   A                 select highlighted item (also Enter)
+ *   B                 go back (also Esc/Back)
  *
  * The port maps A to DPAD_CENTER (232) and B to BACK (158) in the device tree
  * (fix-buttons.py), so those are accepted next to BTN_A/BTN_B and Enter/Esc.
  *
- * Nothing is printed to stdout except the answer, so /init can do
- * `SIZE=$(/bin/install-menu ...)`.  If no input device answers within the
- * timeout the default is used, which keeps unattended (emulator/CI) installs
- * working.  The exception is --ask-install: changing the card is destructive,
- * so its timeout answer is "cancel".
+ * Every menu clears the screen (\033[H\033[J) on draw so stale prompts never
+ * stack and kernel messages cannot shift a cursor-up anchor.  An optional set
+ * of --info lines displays a persistent compact card-status header at the top
+ * of every screen.
+ *
+ * Nothing is printed to stdout except the answer token, so /init can do
+ * `ANS=$(/bin/install-menu ...)`.  Only non-destructive prompts have a positive
+ * timeout default (keeping unattended/CI boots working); every destructive
+ * confirmation times out to "cancel".
  *
  * Usage:
- *   install-menu [--default MIB] [--timeout SEC] MIB...
- *   install-menu --ask-verify [--timeout SEC]
- *   install-menu --ask-install MIB [--update] [--timeout SEC]
- *   install-menu --ask-mode [--timeout SEC]
- *   install-menu --partmgr [--timeout SEC]
- *   install-menu --ask-refresh [--timeout SEC]
- *   install-menu --ask-wipe MIB [--timeout SEC]
- *   install-menu --ask-recreate MIB [--timeout SEC]
- *   install-menu --ask-delete [--timeout SEC]
- *
- * --ask-verify prints "verify" (A/Enter, or timeout) or "skip" (B/Esc) so the
- * installer can ask before hashing a few hundred MiB on the slow ARM11.
- *
- * --ask-install is the commit point: it prints "install" only for A/Enter,
- * and "cancel" for B/Esc or a timeout.  --update describes a re-run, which
- * refreshes /system and keeps /data.
- *
- * --ask-mode prints "install" (A/Enter or timeout) or "partmgr" (B/Esc) at
- * boot.  --partmgr draws the partition-manager action list and prints the
- * chosen action name, or "exit" on B/Esc/timeout.  The --ask-* confirmation
- * prompts for partition-manager actions print their action word only for
- * A/Enter, and "cancel" for B/Esc/timeout: no destructive action can proceed
- * without an explicit key press.
+ *   install-menu [--default MIB] [--info LINE]... [--timeout SEC] MIB...
+ *   install-menu --ask-mode [--update] [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-verify [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-install MIB [--update] [--skip-verify]
+ *                [--info LINE]... [--timeout SEC]
+ *   install-menu --partmgr [--from-main] [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-refresh [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-wipe MIB [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-recreate MIB [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-delete [--info LINE]... [--timeout SEC]
+ *   install-menu --pause [--timeout SEC]
  */
 
 #define _GNU_SOURCE
@@ -74,9 +55,14 @@
 
 #define MAXSRC		8
 #define MAXSIZES	16
+#define MAXINFO		8
+#define MAXBODY		6
+#define MAXITEMS	16
 
 static int src[MAXSRC], nsrc;
 static int tty = -1;
+static const char *info_lines[MAXINFO];
+static int ninfo;
 
 /* Raw console output: no newline appended, so escape sequences can be mixed
  * with text in one write. */
@@ -119,11 +105,7 @@ static void con(const char *fmt, ...)
 	(void)!write(tty, buf, (size_t)n);
 }
 
-/* The VT keyboard layer also sees the pad's D-pad keys (ctr_extrapad feeds
- * EV_KEY), so it queues ESC [ A up-arrow sequences to the console tty on
- * every press.  With the default echo on those were printed as literal
- * "^[[A" lines right inside the menu; echo off leaves the console output we
- * write ourselves untouched. */
+/* Disable console echo so D-pad EV_KEY events do not print "^[[A" into menus. */
 static void quiet_echo(int fd)
 {
 	struct termios t;
@@ -156,38 +138,6 @@ static void open_devices(void)
 		if (fd >= 0)
 			src[nsrc++] = fd;
 	}
-}
-
-/* Draw the size list, redrawing it in place on every call.  Appending one
- * line per key press ("> 256 MiB" under the list) turned the menu into a
- * growing transcript and pushed the log off the 25-line console, so the
- * screen is cleared and the block drawn again at the top: that is what makes
- * it behave like a normal menu.
- *
- * A redraw anchored with "cursor up N lines" is not reliable here: the pad
- * driver prints a kernel line on every key event (and a console message
- * arriving between two draws moves the cursor and scrolls), which shifted
- * the anchor and left a duplicate copy of the list on screen.  Homing the
- * cursor and erasing gives a fixed anchor that printk cannot move. */
-static void draw(const int *size, int n, int sel, int def)
-{
-	int i;
-
-	con_raw("\033[H\033[J");
-	con("Cyano3DS installer");
-	con("ext4 size for Android:");
-	for (i = 0; i < n; i++) {
-		if (i == sel)
-			con("\033[7m> %4d MiB%s\033[0m", size[i],
-			    size[i] == def ? " (default)" : "");
-		else
-			con("  %4d MiB%s", size[i],
-			    size[i] == def ? " (default)" : "");
-	}
-	con("More space = more apps.");
-	con("The rest of the card stays FAT32.");
-	con("UP/DOWN choose");
-	con("A = use this size   B = default");
 }
 
 /* Wait for the next key press.  Returns its code, or 0 when the deadline
@@ -239,265 +189,292 @@ static int is_b(int key)
 	return key == KEY_BACK || key == KEY_ESC || key == BTN_B;
 }
 
-/* The checksum pass hashes android/system.img (192 MiB on CM6, 256 MiB on
- * CM7) on the 268 MHz ARM11, which is minutes on a real card and much longer
- * in the emulator.  Ask first; CYANO3DS/install-skip-verify still bypasses
- * the question for scripted bring-up. */
-static int ask_verify(int timeout)
-{
-	double deadline = now_s() + timeout;
-
-	con("");
-	con("Cyano3DS installer");
-	con("Check the card against SHA256SUMS?");
-	con("A = check (recommended)");
-	con("B = skip (faster, bring-up only)");
-	con("Checking catches a corrupt copy or");
-	con("a card mixed from two releases.");
-	if (!nsrc)
-		con("(no input device: check in %ds)", timeout);
-
-	for (;;) {
-		int key = next_key(deadline);
-
-		if (!key) {
-			con("no key: checking");
-			printf("verify\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_a(key)) {
-			con("checking the card");
-			printf("verify\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_b(key)) {
-			con("skipping the check");
-			printf("skip\n");
-			fflush(stdout);
-			return 0;
-		}
-	}
-}
-
-/* The commit point.  Choosing a size and deciding whether to verify only set
- * up the run; this is the only prompt that changes the card, so it must be
- * possible to say no.  A/Enter installs, B/Esc cancels, and - because a
- * hands-off boot must not repartition the card by itself - a timeout cancels
- * as well.  CYANO3DS/install-yes lets automation skip this prompt. */
-static int ask_install(int mib, int update, int timeout)
-{
-	double deadline = now_s() + timeout;
-
-	con("");
-	con("Cyano3DS installer");
-	if (update) {
-		con("Update Android on this card?");
-		con("%d MiB ext4 partition: kept", mib);
-		con("/system: refreshed");
-		con("/data:   kept");
-	} else {
-		con("Install Android on this card?");
-		con("The card gets a %d MiB ext4", mib);
-		con("partition after the FAT32 one.");
-		con("FAT files are not moved.");
-	}
-	con("A = install   B = cancel");
-	if (!nsrc)
-		con("(no input device: cancel in %ds)", timeout);
-
-	for (;;) {
-		int key = next_key(deadline);
-
-		if (!key) {
-			con("no key: cancelled, card unchanged");
-			printf("cancel\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_a(key)) {
-			con("installing");
-			printf("install\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_b(key)) {
-			con("cancelled, card unchanged");
-			printf("cancel\n");
-			fflush(stdout);
-			return 0;
-		}
-	}
-}
-
-/* Boot mode: A (or timeout) keeps the original installer/update flow;
- * B enters the partition manager. */
-static int ask_mode(int timeout)
-{
-	double deadline = now_s() + timeout;
-
-	con("");
-	con("Cyano3DS installer");
-	con("Boot which mode?");
-	con("A = install / update");
-	con("B = partition manager");
-	con("no key: install in %ds", timeout);
-	if (!nsrc)
-		con("(no input device)");
-
-	for (;;) {
-		int key = next_key(deadline);
-
-		if (!key) {
-			con("no key: install mode");
-			printf("install\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_a(key)) {
-			con("install mode");
-			printf("install\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_b(key)) {
-			con("partition manager");
-			printf("partmgr\n");
-			fflush(stdout);
-			return 0;
-		}
-	}
-}
-
-static const char *const pm_actions[] = {
-	"verify", "refresh", "check", "wipe", "recreate", "delete", "poweroff"
+struct menu_spec {
+	const char *title;
+	const char *body[MAXBODY];
+	int nbody;
+	const char *labels[MAXITEMS];
+	const char *values[MAXITEMS];
+	int nitems;
+	int initial_sel;
+	const char *on_b;		/* NULL = B is ignored (root menu) */
+	const char *on_timeout;
+	const char *footer;
+	const char *timeout_hint;	/* optional extra footer line */
 };
-static const char *const pm_labels[] = {
-	"Verify card checksums",
-	"Refresh /system",
-	"Check ext4 (read-only)",
-	"Wipe / reformat ext4",
-	"Recreate ext4 at size",
-	"Delete ext4 partition",
-	"Power off"
-};
-#define NPMACT ((int)(sizeof(pm_actions) / sizeof(pm_actions[0])))
 
-static void draw_actions(int sel)
+static void draw_menu(const struct menu_spec *m, int sel)
 {
 	int i;
 
 	con_raw("\033[H\033[J");
-	con("Cyano3DS partition manager");
-	for (i = 0; i < NPMACT; i++) {
+	con("=== %s ===", m->title);
+	for (i = 0; i < ninfo; i++)
+		con("%s", info_lines[i]);
+	con("----------------------------------------------");
+	for (i = 0; i < m->nbody; i++)
+		con("%s", m->body[i]);
+	if (m->nbody > 0)
+		con("");
+	for (i = 0; i < m->nitems; i++) {
 		if (i == sel)
-			con("\033[7m> %s\033[0m", pm_labels[i]);
+			con("\033[7m> %-42s\033[0m", m->labels[i]);
 		else
-			con("  %s", pm_labels[i]);
+			con("  %s", m->labels[i]);
 	}
-	con("UP/DOWN choose");
-	con("A = run   B = exit");
+	con("");
+	con("%s", m->footer);
+	if (m->timeout_hint)
+		con("%s", m->timeout_hint);
 }
 
-static int ask_partmgr(int timeout)
+static int run_menu(const struct menu_spec *m, int timeout)
 {
 	double deadline = now_s() + timeout;
-	int sel = 0;
+	int sel = m->initial_sel;
 
-	draw_actions(sel);
+	if (sel < 0 || sel >= m->nitems)
+		sel = 0;
+	draw_menu(m, sel);
 	if (!nsrc)
-		con("(no input device: exit in %ds)", timeout);
+		con("(no input device: auto in %ds)", timeout);
+
 	for (;;) {
 		int key = next_key(deadline);
 
 		if (!key) {
-			con("no key: exiting");
-			printf("exit\n");
+			printf("%s\n", m->on_timeout);
 			fflush(stdout);
 			return 0;
 		}
 		if (key == KEY_UP || key == KEY_LEFT) {
-			sel = (sel + NPMACT - 1) % NPMACT;
-			draw_actions(sel);
+			sel = (sel + m->nitems - 1) % m->nitems;
+			draw_menu(m, sel);
 		} else if (key == KEY_DOWN || key == KEY_RIGHT) {
-			sel = (sel + 1) % NPMACT;
-			draw_actions(sel);
+			sel = (sel + 1) % m->nitems;
+			draw_menu(m, sel);
 		} else if (is_a(key)) {
-			con("running %s", pm_labels[sel]);
-			printf("%s\n", pm_actions[sel]);
+			printf("%s\n", m->values[sel]);
 			fflush(stdout);
 			return 0;
-		} else if (is_b(key)) {
-			con("exiting");
-			printf("exit\n");
+		} else if (is_b(key) && m->on_b) {
+			printf("%s\n", m->on_b);
 			fflush(stdout);
 			return 0;
 		}
 	}
+}
+
+static int ask_mode(int update, int timeout)
+{
+	struct menu_spec m;
+	char hint[64];
+
+	memset(&m, 0, sizeof(m));
+	m.title = "Cyano3DS installer";
+	m.labels[0] = update ? "Update Android (/system)" : "Install Android";
+	m.values[0] = "install";
+	m.labels[1] = "Partition manager";
+	m.values[1] = "partmgr";
+	m.labels[2] = "Power off";
+	m.values[2] = "poweroff";
+	m.nitems = 3;
+	m.on_b = NULL;
+	m.on_timeout = "install";
+	m.footer = "UP/DOWN move  A=select";
+	snprintf(hint, sizeof(hint), "No key: %s in %ds",
+		 update ? "update" : "install", timeout);
+	m.timeout_hint = hint;
+	return run_menu(&m, timeout);
+}
+
+static int ask_size(const int *size, int n, int def, int timeout)
+{
+	struct menu_spec m;
+	char lbl[MAXSIZES][32];
+	char val[MAXSIZES][16];
+	char def_str[16];
+	int i, def_ok = 0, sel = 0;
+
+	memset(&m, 0, sizeof(m));
+	for (i = 0; i < n; i++) {
+		if (size[i] == def) {
+			sel = i;
+			def_ok = 1;
+		}
+	}
+	if (!def_ok)
+		def = size[0];
+
+	m.title = "Choose ext4 partition size";
+	m.body[0] = "More space = more apps. Rest stays FAT32.";
+	m.nbody = 1;
+	for (i = 0; i < n; i++) {
+		snprintf(lbl[i], sizeof(lbl[i]), "%4d MiB%s", size[i],
+			 size[i] == def ? " (default)" : "");
+		snprintf(val[i], sizeof(val[i]), "%d", size[i]);
+		m.labels[i] = lbl[i];
+		m.values[i] = val[i];
+	}
+	snprintf(def_str, sizeof(def_str), "%d", def);
+	m.nitems = n;
+	m.initial_sel = sel;
+	m.on_b = "back";
+	m.on_timeout = def_str;
+	m.footer = "UP/DOWN move  A=select  B=back";
+	return run_menu(&m, timeout);
+}
+
+static int ask_verify(int timeout)
+{
+	struct menu_spec m;
+
+	memset(&m, 0, sizeof(m));
+	m.title = "Verify release files?";
+	m.body[0] = "Checks SHA256SUMS against the SD card.";
+	m.body[1] = "Catches corrupt copies or mixed releases.";
+	m.nbody = 2;
+	m.labels[0] = "Verify SHA256SUMS (recommended)";
+	m.values[0] = "verify";
+	m.labels[1] = "Skip verification (faster)";
+	m.values[1] = "skip";
+	m.nitems = 2;
+	m.on_b = "back";
+	m.on_timeout = "verify";
+	m.footer = "UP/DOWN move  A=select  B=back";
+	return run_menu(&m, timeout);
+}
+
+static int ask_install(int mib, int update, int skip_verify, int timeout)
+{
+	struct menu_spec m;
+	char line0[64], line1[64], line2[64];
+
+	memset(&m, 0, sizeof(m));
+	m.title = update ? "Confirm update" : "Confirm install";
+	if (update) {
+		snprintf(line0, sizeof(line0),
+			 "Keep %d MiB ext4 & /data, refresh /system.", mib);
+		m.body[m.nbody++] = line0;
+	} else {
+		snprintf(line0, sizeof(line0),
+			 "Create %d MiB ext4 after FAT32.", mib);
+		snprintf(line1, sizeof(line1),
+			 "FAT32 files are not moved.");
+		m.body[m.nbody++] = line0;
+		m.body[m.nbody++] = line1;
+	}
+	snprintf(line2, sizeof(line2), "Checksums: %s",
+		 skip_verify ? "SKIPPED" : "verify SHA256SUMS");
+	m.body[m.nbody++] = line2;
+
+	m.labels[0] = update ? "Start update" : "Start install";
+	m.values[0] = "install";
+	m.labels[1] = "Back";
+	m.values[1] = "back";
+	m.nitems = 2;
+	m.on_b = "back";
+	m.on_timeout = "cancel";
+	m.footer = "UP/DOWN move  A=select  B=back";
+	return run_menu(&m, timeout);
+}
+
+static int ask_partmgr(int from_main, int timeout)
+{
+	struct menu_spec m;
+
+	memset(&m, 0, sizeof(m));
+	m.title = "Cyano3DS partition manager";
+	m.labels[0] = "Verify card checksums";
+	m.values[0] = "verify";
+	m.labels[1] = "Refresh /system";
+	m.values[1] = "refresh";
+	m.labels[2] = "Check ext4 (read-only)";
+	m.values[2] = "check";
+	m.labels[3] = "Wipe / reformat ext4";
+	m.values[3] = "wipe";
+	m.labels[4] = "Recreate ext4 at size";
+	m.values[4] = "recreate";
+	m.labels[5] = "Delete ext4 partition";
+	m.values[5] = "delete";
+	m.labels[6] = "Power off";
+	m.values[6] = "poweroff";
+	m.nitems = 7;
+	m.on_b = from_main ? "back" : "exit";
+	m.on_timeout = "exit";
+	m.footer = from_main ? "UP/DOWN move  A=select  B=back"
+			     : "UP/DOWN move  A=select  B=exit";
+	return run_menu(&m, timeout);
 }
 
 enum { C_REFRESH, C_WIPE, C_RECREATE, C_DELETE };
 
 /* Every destructive partition-manager action goes through this prompt.  A
- * timeout (or B/Esc) always cancels; only A/Enter returns the action word. */
+ * timeout always cancels; only selecting the action with A confirms. */
 static int ask_confirm(int kind, int mib, int timeout)
 {
-	double deadline = now_s() + timeout;
-	const char *yes;
+	struct menu_spec m;
+	char line0[64];
 
-	con("");
-	con("Cyano3DS partition manager");
+	memset(&m, 0, sizeof(m));
 	switch (kind) {
 	case C_REFRESH:
-		yes = "refresh";
-		con("Refresh /system (keep /data)?");
-		con("The ext4 partition is kept.");
-		con("A = refresh  B = cancel");
+		m.title = "Confirm refresh /system";
+		m.body[m.nbody++] = "Refreshes /system; keeps ext4 and /data.";
+		m.labels[0] = "Refresh /system";
+		m.values[0] = "refresh";
+		m.on_b = "cancel";
 		break;
 	case C_WIPE:
-		yes = "wipe";
-		con("Wipe ext4 and reinstall?");
-		con("%d MiB ext4: ALL /data LOST", mib);
-		con("/system is refreshed.");
-		con("A = wipe     B = cancel");
+		m.title = "Confirm wipe ext4";
+		snprintf(line0, sizeof(line0),
+			 "Reformat %d MiB ext4 and reinstall.", mib);
+		m.body[m.nbody++] = line0;
+		m.body[m.nbody++] = "WARNING: ALL /data WILL BE LOST!";
+		m.labels[0] = "Wipe ext4";
+		m.values[0] = "wipe";
+		m.on_b = "cancel";
 		break;
 	case C_RECREATE:
-		yes = "recreate";
-		con("Delete and recreate ext4?");
-		con("New ext4 size: %d MiB", mib);
-		con("ALL /data IS LOST!");
-		con("A = recreate B = cancel");
+		m.title = "Confirm recreate ext4";
+		snprintf(line0, sizeof(line0),
+			 "Delete ext4 and create %d MiB ext4.", mib);
+		m.body[m.nbody++] = line0;
+		m.body[m.nbody++] = "WARNING: ALL /data WILL BE LOST!";
+		m.labels[0] = "Recreate ext4";
+		m.values[0] = "recreate";
+		m.on_b = "back";
 		break;
 	default:
-		yes = "delete";
-		con("Delete the ext4 partition?");
-		con("FAT32 grows to full card.");
-		con("ALL /data IS LOST!");
-		con("A = delete   B = cancel");
+		m.title = "Confirm delete ext4";
+		m.body[m.nbody++] = "Remove ext4; FAT32 grows to full card.";
+		m.body[m.nbody++] = "WARNING: ALL /data WILL BE LOST!";
+		m.labels[0] = "Delete ext4";
+		m.values[0] = "delete";
+		m.on_b = "cancel";
 		break;
 	}
-	if (!nsrc)
-		con("(no input device: cancel in %ds)", timeout);
+	m.labels[1] = "Back";
+	m.values[1] = m.on_b;
+	m.nitems = 2;
+	m.on_timeout = "cancel";
+	m.footer = "UP/DOWN move  A=select  B=back";
+	return run_menu(&m, timeout);
+}
 
+/* Wait for a button press without clearing the screen, so the user can read
+ * action output before returning to a menu. */
+static int ask_pause(int timeout)
+{
+	double deadline = now_s() + timeout;
+
+	con("");
+	con("Press A or B to continue...");
 	for (;;) {
 		int key = next_key(deadline);
 
-		if (!key) {
-			con("no key: cancelled");
-			printf("cancel\n");
-			fflush(stdout);
-			return 0;
-		}
-		if (is_a(key)) {
-			con("confirmed");
-			printf("%s\n", yes);
-			fflush(stdout);
-			return 0;
-		}
-		if (is_b(key)) {
-			con("cancelled");
-			printf("cancel\n");
+		if (!key || is_a(key) || is_b(key)) {
+			printf("ok\n");
 			fflush(stdout);
 			return 0;
 		}
@@ -522,27 +499,33 @@ static int parse_pos_int(const char *s)
 
 static int usage(void)
 {
-	fprintf(stderr, "usage: install-menu [--default MIB] "
+	fprintf(stderr, "usage: install-menu [--default MIB] [--info LINE]... "
 		"[--timeout SEC] MIB...\n"
-		"       install-menu --ask-verify [--timeout SEC]\n"
-		"       install-menu --ask-install MIB [--update] "
+		"       install-menu --ask-mode [--update] [--info LINE]... "
 		"[--timeout SEC]\n"
-		"       install-menu --ask-mode|--partmgr|--ask-refresh|"
-		"--ask-delete [--timeout SEC]\n"
+		"       install-menu --ask-verify [--info LINE]... "
+		"[--timeout SEC]\n"
+		"       install-menu --ask-install MIB [--update] "
+		"[--skip-verify] [--info LINE]... [--timeout SEC]\n"
+		"       install-menu --partmgr [--from-main] [--info LINE]... "
+		"[--timeout SEC]\n"
+		"       install-menu --ask-refresh|--ask-delete "
+		"[--info LINE]... [--timeout SEC]\n"
 		"       install-menu --ask-wipe|--ask-recreate MIB "
-		"[--timeout SEC]\n");
+		"[--info LINE]... [--timeout SEC]\n"
+		"       install-menu --pause [--timeout SEC]\n");
 	return 2;
 }
 
 int main(int argc, char **argv)
 {
-	int size[MAXSIZES], n = 0, sel = 0, def = 0, def_ok = 0;
-	int i, a, timeout = 30, mode = 0, ask_install_mib = 0, update = 0;
+	int size[MAXSIZES], n = 0, def = 0;
+	int a, timeout = 30, mode = 0, ask_install_mib = 0;
+	int update = 0, skip_verify = 0, from_main = 0;
 	int confirm_mib = 0, confirm_kind = C_REFRESH;
-	double deadline;
 
 	/* mode: 0 = size list, 1 = ask-verify, 2 = ask-install, 3 = ask-mode,
-	 *       4 = partmgr actions, 5 = destructive confirmation. */
+	 *       4 = partmgr actions, 5 = destructive confirmation, 6 = pause. */
 	for (a = 1; a < argc; a++) {
 		if (!strcmp(argv[a], "--ask-verify")) {
 			mode = 1;
@@ -576,8 +559,18 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[a], "--ask-delete")) {
 			mode = 5;
 			confirm_kind = C_DELETE;
+		} else if (!strcmp(argv[a], "--pause")) {
+			mode = 6;
 		} else if (!strcmp(argv[a], "--update")) {
 			update = 1;
+		} else if (!strcmp(argv[a], "--skip-verify")) {
+			skip_verify = 1;
+		} else if (!strcmp(argv[a], "--from-main")) {
+			from_main = 1;
+		} else if (!strcmp(argv[a], "--info")) {
+			if (a + 1 >= argc || ninfo >= MAXINFO)
+				return usage();
+			info_lines[ninfo++] = argv[++a];
 		} else if (!strcmp(argv[a], "--default")) {
 			if (a + 1 >= argc ||
 			    (def = parse_pos_int(argv[a + 1])) < 0)
@@ -608,55 +601,15 @@ int main(int argc, char **argv)
 	if (mode == 1)
 		return ask_verify(timeout);
 	if (mode == 2)
-		return ask_install(ask_install_mib, update, timeout);
+		return ask_install(ask_install_mib, update, skip_verify, timeout);
 	if (mode == 3)
-		return ask_mode(timeout);
+		return ask_mode(update, timeout);
 	if (mode == 4)
-		return ask_partmgr(timeout);
+		return ask_partmgr(from_main, timeout);
 	if (mode == 5)
 		return ask_confirm(confirm_kind, confirm_mib, timeout);
+	if (mode == 6)
+		return ask_pause(timeout);
 
-	for (i = 0; i < n; i++) {
-		if (size[i] == def) {
-			sel = i;
-			def_ok = 1;
-		}
-	}
-	/* A default that is not offered (a release built without its own image)
-	 * still has to produce a valid answer. */
-	if (!def_ok)
-		def = size[0];
-
-	draw(size, n, sel, def);
-	if (!nsrc)
-		con("(no input device: default in %ds)", timeout);
-
-	deadline = now_s() + timeout;
-	for (;;) {
-		int key = next_key(deadline);
-
-		if (!key) {
-			con("no key: using the default, %d MiB", def);
-			printf("%d\n", def);
-			fflush(stdout);
-			return 0;
-		}
-		if (key == KEY_UP || key == KEY_LEFT) {
-			sel = (sel + n - 1) % n;
-			draw(size, n, sel, def);
-		} else if (key == KEY_DOWN || key == KEY_RIGHT) {
-			sel = (sel + 1) % n;
-			draw(size, n, sel, def);
-		} else if (is_a(key)) {
-			con("selected %d MiB", size[sel]);
-			printf("%d\n", size[sel]);
-			fflush(stdout);
-			return 0;
-		} else if (is_b(key)) {
-			con("selected the default, %d MiB", def);
-			printf("%d\n", def);
-			fflush(stdout);
-			return 0;
-		}
-	}
+	return ask_size(size, n, def, timeout);
 }
