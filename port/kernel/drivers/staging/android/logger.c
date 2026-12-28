@@ -178,7 +178,7 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	reclen = hdrlen + payload;
 	/* Constant, not log->size: that field is read here without the
 	 * lock and may be the corrupt one (see logger_ring_check). */
-	if (reclen + sizeof(u32) > LOGGER_BUFFER_SIZE)
+	if (reclen + sizeof(u32) >= LOGGER_BUFFER_SIZE)
 		return -EINVAL;
 
 	p = kmalloc(reclen, GFP_KERNEL);
@@ -246,15 +246,20 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			kfree(p);
 			return -EIO;
 		}
-		if (len + sizeof(u32) > log->size) {
+		if (len + sizeof(u32) >= log->size) {
 			log->head = 0;
 			log->tail = 0;
 		}
 	}
 
-	if (log->tail + sizeof(u32) + reclen > log->size) {
-		/* wrap: readers see the gap as the end of the buffer */
-		if (log->head <= log->tail && log->head != 0) {
+	if (log->tail + sizeof(u32) + reclen >= log->size) {
+		/* wrap: readers see the gap as the end of the buffer.
+		 * tail==size is invalid (logger_ring_check requires tail<size),
+		 * and head==tail means an empty ring whose head may still point
+		 * at stale bytes: rewind it to 0 before rewinding tail. */
+		if (log->head == log->tail)
+			log->head = 0;
+		if (log->head < log->tail && log->head != 0) {
 			/* reader is behind us in the buffer: make room by
 			 * dropping the oldest entries */
 			while (log->head != 0 && log->head != log->tail) {
@@ -269,7 +274,7 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					kfree(p);
 					return -EIO;
 				}
-				if (len + sizeof(u32) > log->size)
+				if (len + sizeof(u32) >= log->size)
 					break;
 				log->head += sizeof(u32) + len;
 				if (log->head >= log->size)

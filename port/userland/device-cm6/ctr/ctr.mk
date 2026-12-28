@@ -100,3 +100,9 @@ PRODUCT_BRAND        := nintendo
 PRODUCT_MODEL        := Nintendo 3DS
 PRODUCT_MANUFACTURER := Nintendo
 PRODUCT_LOCALES      := en_US
+
+# CM6 Camera's GLRootView checks R.bool.softwareGLOnly: when false it asks
+# for a 4-bit stencil EGL config, which libGLES_android.so (libagl) does not
+# provide, crashing on GLThread with "No configs match configSpec".
+# The overlay sets softwareGLOnly=true so Camera requests stencil=0.
+DEVICE_PACKAGE_OVERLAYS += device/nintendo/ctr/overlay

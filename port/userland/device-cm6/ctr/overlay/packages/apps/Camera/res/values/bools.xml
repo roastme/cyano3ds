@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- CM6 Camera's GLRootView asks for an EGL config with 4 bits of
+         stencil unless softwareGLOnly is true.  libGLES_android.so (libagl,
+         the software GL driver on this port) has no stencil config, so
+         GLSurfaceView$BaseConfigChooser.chooseConfig() fails with
+         "No configs match configSpec" and com.android.camera crashes on
+         launch.  With softwareGLOnly=true Camera requests 0 bits of stencil
+         instead, which libagl can satisfy. -->
+    <bool name="softwareGLOnly">true</bool>
+</resources>

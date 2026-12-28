@@ -19,7 +19,7 @@
  * final) with a single volume, sdcard at /mnt/sdcard, in state 4 (Mounted):
  *
  *   volume list           110 sdcard /mnt/sdcard 4 ... 200
- *   share status ums      212 ums unavailable           (no USB storage)
+ *   share status ums      210 ums unavailable           (no USB storage)
  *   asec list             111 <id> per container ... 200
  *   asec create/finalize/mount/unmount/destroy/rename   (below)
  *   asec path             211 /mnt/asec/<id>   (alone, no 200 follows)
@@ -1403,7 +1403,7 @@ static int handle(int fd, char *cmd)
 		return reply(fd, "200 Volumes listed.");
 	}
 	if (!strncmp(cmd, "share status", 12))
-		return reply(fd, "212 ums unavailable");
+		return reply(fd, "210 ums unavailable");
 	if (!strncmp(cmd, "asec ", 5) || !strcmp(cmd, "asec"))
 		return handle_asec(fd, cmd);
 	if (!strncmp(cmd, "storage users", 13))

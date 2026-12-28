@@ -31,7 +31,12 @@ if grep -q '^#define VIRTIO_BLK_F_RO' "$FW/source/vdev/sdcard.c"; then
 	install -m 644 "$PORT/arm9linuxfw/sdcard.c" "$FW/source/vdev/sdcard.c"
 	echo "    sdcard.c: replaced (writes enabled, VIRTIO_BLK_F_RO removed)"
 elif grep -q "no VIRTIO_BLK_F_RO" "$FW/source/vdev/sdcard.c"; then
-	echo "    sdcard.c: already patched"
+	if cmp -s "$PORT/arm9linuxfw/sdcard.c" "$FW/source/vdev/sdcard.c"; then
+		echo "    sdcard.c: already patched"
+	else
+		install -m 644 "$PORT/arm9linuxfw/sdcard.c" "$FW/source/vdev/sdcard.c"
+		echo "    sdcard.c: updated from port/arm9linuxfw/sdcard.c"
+	fi
 else
 	die "$FW/source/vdev/sdcard.c is neither upstream nor the patched version"
 fi

@@ -124,4 +124,37 @@ with tempfile.TemporaryDirectory() as td:
           and "/* [3ds] stop_machine: rcu_momentary_dyntick_idle after IRQ disable */" in stop,
           "stop_machine fix did not restrict rcu_momentary_dyntick_idle()")
 
+# Android logger ring: tail==size must wrap (>=), and an empty ring's head
+# must be rewound before tail wraps so no stale bytes are read as an entry.
+logger = read(PORT / "kernel/drivers/staging/android/logger.c")
+check("if (reclen + sizeof(u32) >= LOGGER_BUFFER_SIZE)" in logger,
+      "logger.c: record size guard does not reject an exact-size record")
+check(logger.count("if (log->tail + sizeof(u32) + reclen >= log->size)") == 1
+      and "if (log->tail + sizeof(u32) + reclen > log->size)" not in logger,
+      "logger.c: tail wrap check must use >=")
+check(logger.count("if (len + sizeof(u32) >= log->size)") == 2
+      and "if (len + sizeof(u32) > log->size)" not in logger,
+      "logger.c: both entry length guards must use >=")
+check("if (log->head == log->tail)" in logger
+      and "log->head = 0;" in logger
+      and "if (log->head < log->tail && log->head != 0) {" in logger,
+      "logger.c: wrap does not reset head on an empty ring")
+
+# GPIO IRQ storm: level-triggered consumers must be accepted and the irq
+# domain must use handle_level_irq so IRQF_ONESHOT threaded handlers mask it.
+gpio = read(PORT / "kernel/drivers/platform/nintendo3ds/ctr_gpio.c")
+check("girq->handler = handle_level_irq;" in gpio
+      and "girq->handler = handle_simple_irq;" not in gpio,
+      "ctr_gpio.c: irq domain must use handle_level_irq")
+for trig in ("IRQ_TYPE_EDGE_RISING", "IRQ_TYPE_EDGE_FALLING",
+             "IRQ_TYPE_LEVEL_HIGH", "IRQ_TYPE_LEVEL_LOW"):
+    check(f"type != {trig}" in gpio,
+          f"ctr_gpio.c: irq_set_type does not accept {trig}")
+
+# apply-kernel-port.sh installs the fixed ctr_gpio.c into the kernel tree.
+install_line = ('install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_gpio.c"')
+check(install_line in apply
+      and '"$KD/drivers/platform/nintendo3ds/ctr_gpio.c"' in apply,
+      "apply-kernel-port.sh does not install ctr_gpio.c")
+
 done()

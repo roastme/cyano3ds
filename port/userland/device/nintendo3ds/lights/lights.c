@@ -71,8 +71,6 @@
 #ifndef CYANO3DS_BRIGHTNESS_USER_PROP
 #define CYANO3DS_BRIGHTNESS_USER_PROP "sys.cyano3ds.brightness_user"
 #endif
-#define STR(x) #x
-#define XSTR(x) STR(x)
 
 /*
  * Both LCD panels.  The top screen is the kernel console, but it is still a
@@ -80,8 +78,8 @@
  * together with the bottom screen instead of leaving it at Luma's boot value.
  */
 static const char *const LCD_FILES[] = {
-	XSTR(CTR_BACKLIGHT_DIR) "/ctr-bottom/brightness",
-	XSTR(CTR_BACKLIGHT_DIR) "/ctr-top/brightness",
+	CTR_BACKLIGHT_DIR "/ctr-bottom/brightness",
+	CTR_BACKLIGHT_DIR "/ctr-top/brightness",
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;

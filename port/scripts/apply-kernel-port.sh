@@ -129,6 +129,12 @@ say "2/3  3DS bottom-screen LCD framebuffer driver"
 install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_lcd_fb.c" \
 	"$KD/drivers/platform/nintendo3ds/ctr_lcd_fb.c"
 
+# The GPIO controller's irq_set_type() accepts level triggers (needed by
+# IRQF_ONESHOT threaded consumers such as sc16is750) and its irq domain uses
+# handle_level_irq so a level-low source is masked while its thread runs.
+install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_gpio.c" \
+	"$KD/drivers/platform/nintendo3ds/ctr_gpio.c"
+
 python3 - "$KD" <<'PY'
 import sys, pathlib
 kd = pathlib.Path(sys.argv[1])

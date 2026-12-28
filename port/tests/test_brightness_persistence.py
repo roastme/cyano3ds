@@ -139,6 +139,22 @@ int main(int argc, char **argv)
 }
 '''
 
+LCD_FILES_C = r'''
+#include "lights.c"
+#include <stdio.h>
+
+int main(void)
+{
+    struct hw_device_t *dev = NULL;
+    if (open_lights(&HAL_MODULE_INFO_SYM, LIGHT_ID_BACKLIGHT, &dev) != 0
+        || !dev)
+        return 2;
+    printf("%s\n%s\n", LCD_FILES[0], LCD_FILES[1]);
+    dev->close(dev);
+    return 0;
+}
+'''
+
 
 def compile_hal(td):
     stubs = td / "stubs"
@@ -164,7 +180,7 @@ def compile_hal(td):
     binary = td / "lights_test"
     cmd = [COMPILER, "-std=gnu99", "-Wall", "-Werror", "-pthread",
            "-I" + str(stubs), "-I" + str(HAL_SRC.parent),
-           "-DCTR_BACKLIGHT_DIR=" + str(bl),
+           '-DCTR_BACKLIGHT_DIR="%s"' % str(bl),
            '-DCYANO3DS_BOOT_BRIGHTNESS_FILE="' + str(state_file) + '"',
            '-DCYANO3DS_BRIGHTNESS_USER_PROP="test.cyano3ds.brightness_user"',
            str(stubs / "prop.c"), str(stubs / "driver.c"),
@@ -175,6 +191,34 @@ def compile_hal(td):
     if r.returncode != 0:
         return None
     return binary, bl, state_file, prop_file
+
+
+def check_default_lcd_files(td):
+    """Compile lights.c with no -DCTR_BACKLIGHT_DIR (the real CM6/CM7 build)
+    and verify LCD_FILES has no embedded quote characters."""
+    td = pathlib.Path(td)
+    stubs = td / "stubs"
+    src = stubs / "lcd_files.c"
+    src.write_text(LCD_FILES_C)
+    binary = stubs / "lcd_files_test"
+    cmd = [COMPILER, "-std=gnu99", "-Wall", "-Werror", "-pthread",
+           "-I" + str(stubs), "-I" + str(HAL_SRC.parent),
+           str(src), str(stubs / "prop.c"), "-o", str(binary)]
+    r = run(cmd)
+    check(r.returncode == 0,
+          "host build of lights.c with default CTR_BACKLIGHT_DIR failed: %s\n%s"
+          % (" ".join(cmd), r.stderr))
+    if r.returncode != 0:
+        return
+    r = run([str(binary)])
+    check(r.returncode == 0, "lcd_files_test failed: %s" % r.stderr)
+    paths = r.stdout.splitlines()
+    expected = ["/sys/class/backlight/ctr-bottom/brightness",
+                "/sys/class/backlight/ctr-top/brightness"]
+    check(paths == expected,
+          "default LCD_FILES = %r, want %r (no embedded quotes)" % (paths, expected))
+    check(all('"' not in p for p in paths),
+          "default LCD_FILES contains a literal quote: %r" % (paths,))
 
 
 def hal_scenario(binary, bl, state_file, prop_file, state, prop, requests):
@@ -204,6 +248,7 @@ if COMPILER:
         built = compile_hal(pathlib.Path(td))
         if built:
             binary, bl, state_file, prop_file = built
+            check_default_lcd_files(pathlib.Path(td))
 
             # Top panel set to 1, bottom follows CM7: boot's 102 must NOT
             # brighten top; screen off and wake must keep the top override.

@@ -98,8 +98,8 @@ typedef struct {
 } PACKED blk_config;
 
 typedef struct {
-	u32 resv;
 	u32 type;
+	u32 ioprio;
 	u64 sector_offset;
 } PACKED vblk_t;
 

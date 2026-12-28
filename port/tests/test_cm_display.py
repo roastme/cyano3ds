@@ -11,6 +11,7 @@ default.  Property names are capped at 31 chars by Android's property service.
 import pathlib
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 
 from t3ds import *
 
@@ -170,6 +171,32 @@ check(len("persist.cyano3ds.rotmap") <= 31,
       "persist.cyano3ds.rotmap exceeds Android's 31-char property name limit")
 check(len(f"{SONIC}=reversePortrait") <= 91,
       "default rotmap value exceeds Android's 91-char property value limit")
+
+# CM6 Camera resource overlay: libagl has no stencil config, so Camera's
+# GLRootView must take the softwareGLOnly=true branch (stencil=0) instead of
+# requesting stencil=4 and crashing GLSurfaceView$BaseConfigChooser.
+CTR_ROOT = REPO / "port/userland/device-cm6/ctr"
+BOOLS = CTR_ROOT / "overlay/packages/apps/Camera/res/values/bools.xml"
+check(BOOLS.is_file(), "CM6 Camera softwareGLOnly overlay bools.xml is missing")
+if BOOLS.is_file():
+    bools_text = read(BOOLS)
+    check(bools_text.lstrip().startswith('<?xml version="1.0" encoding="utf-8"?>'),
+          "CM6 Camera bools.xml lacks the utf-8 XML declaration")
+    check("libagl" in bools_text and "stencil" in bools_text,
+          "CM6 Camera bools.xml lacks the libagl/no-stencil explanation")
+    try:
+        root = ET.fromstring(bools_text)
+        val = root.findtext("bool[@name='softwareGLOnly']")
+        check(root.tag == "resources" and val == "true",
+              f"CM6 Camera softwareGLOnly overlay must be true (got {val!r})")
+    except ET.ParseError as e:
+        check(False, f"CM6 Camera bools.xml is invalid XML: {e}")
+ctr_mk = read(CTR_ROOT / "ctr.mk")
+check(any(line.strip() == "DEVICE_PACKAGE_OVERLAYS += device/nintendo/ctr/overlay"
+          for line in ctr_mk.splitlines()),
+      "CM6 ctr.mk does not register device/nintendo/ctr/overlay")
+check('cp -a "$REPO/port/userland/device-cm6/ctr/."' in read(SCRIPTS / "apply-cm6-device.sh"),
+      "apply-cm6-device.sh no longer copies device-cm6/ctr/ recursively")
 
 # Source scan fails fast when patchers were not applied.
 for flavor in ("cm6", "cm7"):
