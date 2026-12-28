@@ -45,7 +45,7 @@ Nothing is written to the NAND. Everything loads from the SD card.
 | Version | Branch | Contents |
 | --- | --- | --- |
 | v0.2.0 | `main` | CM7.2 for New 3DS and CM6 for Old 3DS; FAT card only |
-| v0.3.0-beta1 | `patch` | the same two images, plus the ext4 partition installer (required to boot Android) |
+| v0.3.0-beta5 | `patch` | the same two images, plus the ext4 partition installer (required to boot Android) |
 
 Download a release zip from the
 [releases page](https://github.com/roastme/cyano3ds/releases) and unzip it
@@ -64,7 +64,7 @@ into the root of the SD card.
 | Battery / RTC | MCU (`BAT0`/`ADP0`) |
 | CPU | 804 MHz, **one core** on the New 3DS in the shipped release build (`maxcpus=1` in the release boot args). Multi-core (4 on New 3DS, 2 on Old 3DS) is implemented in this tree — loader SGI-EOI fix, TPIDRURO-only kernel TLS, hardware-TLS CM7/CM6 rebuild flags — and awaits its build + hardware verification; see [docs/CM7.md](docs/CM7.md#cpu-cores-and-smp) |
 | Wi-Fi | AR6014G driver (pre-mainline staging AR6K) + Nintendo NWM firmware. WPA2 association and DHCP work; long-term link stability on hardware is unverified |
-| Sleep | Android owns the screen and keyguard, but automatic screen-off/lock and lid close sleep are **off by default** (`screen_off_timeout=-1`); opt in with **Settings → Cyano3DS** or `CYANO3DS/` card flags. Once enabled, a timeout, short POWER press or lid close blanks both panels and shows the stock slide lock screen; POWER, HOME and lid open wake it (touch does not). A held wakelock keeps the CPU up while the panels stay dark. Light screen-off sleep is the only safe suspend mode; deep PDN sleep is disabled (no FCRAM self-refresh) |
+| Sleep | **Legacy 3DS** mode is the default (`cyano3ds_power_mode=legacy`, overridable with `CYANO3DS/power-mode` or Settings → Cyano3DS): short POWER is a clean shutdown (`/bin/powerkey`), kernel-direct lid-close sleep is on by default (`sleep_on_close=1`, no lock screen, instant wake, unless disabled via `CYANO3DS/lid-sleep=0` or Settings), and the screen stays on (`-1` unless `CYANO3DS/screen-timeout` is set). **Android** mode is opt-in: Android owns POWER (short press sleeps/wakes to the stock lock screen, long press opens the power menu), automatic screen timeout, the stock lock screen, and opt-in `SW_LID` lid sleep; opening the lid wakes it, touch does not. A held wakelock keeps the CPU up while the panels stay dark. Light screen-off sleep is the only safe suspend mode; deep PDN sleep is disabled (no FCRAM self-refresh) and corrupts RAM |
 | Camera | the MT9V113 kernel driver plus a real HAL. A source-built CM7 image builds the HAL in-tree as part of the product, so a freshly installed card has a working camera; the optional `CYANO3DS/libcameraservice.so` card file is a test override only and is not in the release zip (it is not needed). See [docs/CM7.md](docs/CM7.md#camera) |
 
 ## What does not work
@@ -106,8 +106,6 @@ The platform limits behind most of this are collected in
 | ZL / ZR (New 3DS) | Volume down / up |
 | HOME | Home |
 
-POWER is Android's: a short press sleeps/wakes to the stock lock screen, a
-long press opens the power menu. Automatic screen timeout is off by default,
 Power & sleep mode defaults to **Legacy 3DS** (`cyano3ds_power_mode=legacy`,
 overridable with `CYANO3DS/power-mode`): `/bin/powerkey` grabs `KEY_POWER` for
 short-press clean shutdown (`/bin/shutdown`), closing the lid uses kernel-direct
@@ -115,7 +113,8 @@ short-press clean shutdown (`/bin/shutdown`), closing the lid uses kernel-direct
 via `CYANO3DS/lid-sleep=0` or Settings), and the screen stays on (`-1` unless
 `CYANO3DS/screen-timeout` is set). Switching to **Android** mode stops
 `powerkey` before Android starts and hands `KEY_POWER`, screen timeout, the
-stock lock screen, and opt-in `SW_LID` lid sleep back to Android;
+stock lock screen, and opt-in `SW_LID` lid sleep back to Android (short POWER
+press sleeps/wakes to the lock screen, long press opens the power menu);
 when enabled, opening the lid wakes it. Touch does not wake (stock behaviour).
 See [docs/INSTALL.md](docs/INSTALL.md#8-sleep-screen-timeout-and-diagnostics).
 

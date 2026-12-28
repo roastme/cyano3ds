@@ -14,11 +14,11 @@
  *   device         : misc device, so devtmpfs (and Android's init coldboot)
  *                    create /dev/log/{main,events,radio} automatically
  *   write()/writev(): the caller (liblog) sends
- *                        struct logger_entry header  (20 bytes)
- *                        followed by the payload (tag + message)
- *                    The header the caller wrote is *ignored*: the driver
- *                    rebuilds it with the real pid/tid/timestamp and the real
- *                    payload length, exactly like the original driver did.
+ *                        [priority][tag NUL][text] (the payload only; no
+ *                        struct logger_entry header)
+ *                    The driver rebuilds the logger_entry header with the
+ *                    real pid/tid/timestamp and the real payload length,
+ *                    exactly like the original driver did.
  *   read()         : returns exactly one entry per call:
  *                        struct logger_entry { u16 len; u16 __pad; s32 pid;
  *                                              s32 tid; s32 sec; s32 nsec;
@@ -123,6 +123,8 @@ static bool logger_ring_realloc(struct logger_log *log)
 
 	if (!buf)
 		return false;
+	/* No vfree() of log->buffer: it may be corrupted (or its mapping gone),
+	 * so freeing it could fault in the very path that is trying to recover. */
 	log->buffer = buf;
 	log->size = LOGGER_BUFFER_SIZE;
 	log->head = 0;
@@ -286,9 +288,17 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 			 * region and start fresh at offset 0. */
 			log->head = log->tail = log->end = 0;
 		} else {
-			/* logger_ring_check guarantees head <= end whenever
-			 * tail < head, so head < old_tail here.  Trim the oldest
-			 * records until the new entry fits in [head .. old_tail). */
+			if (log->tail < log->head) {
+				/* Already wrapped: discard the remaining upper
+				 * [head .. end) records, then trim the lower
+				 * [0 .. old_tail) records from 0 until the new
+				 * entry fits without overwriting them.  Newer
+				 * entries in [entry_sz .. old_tail) survive. */
+				log->head = 0;
+				log->end = 0;
+			}
+			/* Trim the oldest records until the new entry fits in
+			 * [head .. old_tail). */
 			while (log->head < old_tail && log->head <= entry_sz) {
 				u32 len;
 
@@ -425,18 +435,20 @@ static ssize_t logger_read(struct file *file, char __user *buf, size_t count,
 	}
 
 	record = log->buffer + log->head + sizeof(u32);
-	if (copy_to_user(buf, record, len))
+	if (copy_to_user(buf, record, len)) {
+		/* Keep head unchanged on a failed user copy so the reader
+		 * can retry and get the same entry. */
 		ret = -EFAULT;
-	else
+	} else {
 		ret = len;
-
-	log->head += sizeof(u32) + len;
-	if (log->tail < log->head && log->head >= log->end) {
-		log->head = 0;
-		log->end = 0;
+		log->head += sizeof(u32) + len;
+		if (log->tail < log->head && log->head >= log->end) {
+			log->head = 0;
+			log->end = 0;
+		}
+		if (log->head == log->tail)
+			log->head = log->tail = log->end = 0;
 	}
-	if (log->head == log->tail)
-		log->head = log->tail = log->end = 0;
 
 	mutex_unlock(&log->lock);
 	return ret;
@@ -470,21 +482,22 @@ static long logger_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		mutex_unlock(&log->lock);
 		return put_user(len, (u32 __user *)arg) ? -EFAULT : 0;
 	case LOGGER_GET_NEXT_ENTRY_LEN:
-		if (log->head == log->tail)
-			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
-		/* Lockless (as before), so validate fields and read
-		 * nofault rather than dereferencing a possibly corrupt
-		 * ring; a bad ring simply reports "no entry". */
-		if (!log->buffer || log->size != LOGGER_BUFFER_SIZE ||
-		    ((unsigned long)log->buffer & (PAGE_SIZE - 1)) ||
-		    !is_vmalloc_addr(log->buffer) ||
-		    log->head >= log->size)
-			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
-		if (log->head + sizeof(u32) > log->size)
-			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
-		if (copy_from_kernel_nofault(&len, log->buffer + log->head,
-					     sizeof(len)))
-			return put_user(0, (u32 __user *)arg) ? -EFAULT : 0;
+		mutex_lock(&log->lock);
+		if (unlikely(!logger_ring_check(log))) {
+			mutex_unlock(&log->lock);
+			return -EIO;
+		}
+		if (log->tail < log->head && log->head >= log->end) {
+			log->head = 0;
+			log->end = 0;
+		}
+		if (log->head == log->tail) {
+			len = 0;
+		} else if (log->head + sizeof(u32) > log->size ||
+			   !logger_read_len(log, log->head, &len)) {
+			len = 0;
+		}
+		mutex_unlock(&log->lock);
 		return put_user(len, (u32 __user *)arg) ? -EFAULT : 0;
 	case LOGGER_FLUSH_LOG:
 		mutex_lock(&log->lock);

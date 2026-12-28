@@ -4,8 +4,7 @@ exits non-zero with a list of them, so run-tests.sh can run them all.
 
 Environment:
   KERNEL_TREE  the linux-5.11.22 tree the port is applied to
-               (default: <repo>/../scratch/p3ds/src/linux-5.11.22 if present,
-               else CWD; tests that need it skip without it).
+               (default: CWD; tests that need it skip without it).
   INITRAMFS    a built initramfs.cpio.gz to inspect (optional).
 """
 import os
@@ -19,10 +18,7 @@ REPO = PORT.parent
 SCRIPTS = PORT / "scripts"
 USERLAND = PORT / "userland"
 INITRAMFS_SRC = PORT / "initramfs"
-_local_kernel = REPO.parent / "scratch/p3ds/src/linux-5.11.22"
-KERNEL_TREE = pathlib.Path(os.environ.get("KERNEL_TREE") or
-                           (_local_kernel if (_local_kernel / "Makefile").is_file()
-                            else pathlib.Path("")))
+KERNEL_TREE = pathlib.Path(os.environ.get("KERNEL_TREE") or "")
 
 _failures = []
 _name = pathlib.Path(sys.argv[0]).stem

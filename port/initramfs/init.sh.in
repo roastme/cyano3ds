@@ -655,7 +655,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				[ "$sz" -gt "$LOG_CAP" ] 2>/dev/null || return 0
 				tmp="${1%/*}/.${1##*/}.cap"
 				tail -c "$LOG_CAP" "$1" > "$tmp" 2>/dev/null && \
-					mv -f "$tmp" "$1" 2>/dev/null && return 0
+					cat "$tmp" > "$1" 2>/dev/null
 				rm -f "$tmp" 2>/dev/null
 				return 0
 			}
@@ -710,114 +710,6 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# corruption seen during bring-up.
 		if mount -o loop,ro -t ext4 /mnt/sd/android/system.img /system 2>/dev/null; then
 			say "android/system.img -> /system (loop,ro)  ok"
-			[ -x /system/bin/app_process ] && ANDROID=1
-			[ "$ANDROID" = 1 ] || say "  but /system/bin/app_process is missing"
-		elif false; then
-			if mount -t tmpfs none /system 2>/dev/null; then
-				say "copying android/system.img -> tmpfs /system (RAM) ..."
-				if cp -a /mnt/system-img/. /system/ 2>/dev/null; then
-					say "android/system.img -> tmpfs /system  ok"
-				else
-					say "  cp into tmpfs /system FAILED (system may be incomplete)"
-				fi
-				umount /mnt/system-img 2>/dev/null
-				# tmpfs roots default to 1777; Android only needs to traverse it.
-				chmod 0755 /system 2>/dev/null
-				# The 3DS Y button is mapped to Linux scancode 15 (KEY_TAB), but
-				# the SDK's qwerty.kl has no `key 15 TAB` line, so EventHub maps
-				# the scancode to keycode 0 and Android drops the key.  Add it
-				# to the tmpfs /system copy.
-				if [ -f /system/usr/keylayout/qwerty.kl ]; then
-					grep -q '^key 15 ' /system/usr/keylayout/qwerty.kl 2>/dev/null || \
-						echo 'key 15 TAB' >> /system/usr/keylayout/qwerty.kl
-					say "  qwerty.kl: 'key 15 TAB' present (Y button)"
-				fi
-				# NOTE: do NOT try to "un-prelink" SDK libraries by stripping the
-				# trailing "PRE " tag.  The prelink tool pre-applies the relocations
-				# and removes the relocation tables, so a prelinked library loaded
-				# at a different address has no relocations and crashes the linker:
-				# mediaserver SIGSEGV'd at 0xacf0b050 while the linker loaded
-				# libpixelflinger.so at 0x80000000.  (The games' EGL failure needs
-				# a different fix: load the prelinked libagl.so before the game's
-				# own mappings take 0xacc00000.)
-				# Optional APKs (Angry Birds, ...): copy every
-				# CYANO3DS/*.apk into /system/app so PackageManager installs
-				# it and the root pre-dexopt below optimizes it.  (Boot keeps the
-				# card's .apk files; only *.log/*.txt/*.bin are rotated away.)
-				for apk in /mnt/sd/CYANO3DS/*.[aA][pP][kK]; do
-					[ -f "$apk" ] || continue
-					bn=$(basename "$apk"); bn=${bn%.*}.apk	# PackageManager scans *.apk only
-					sz=$(stat -c %s "$apk" 2>/dev/null || echo 0)
-					# /system is a tmpfs whose default limit is half of RAM
-					# (~120 MiB) and the base image already uses ~60 MiB, so
-					# a 45 MiB game cannot be copied in.  Bind-mount the
-					# card's file at /system/app/NAME.apk instead: the path
-					# PackageManager and dexopt see is unchanged (so the
-					# system@app@NAME.apk@classes.dex cache name matches),
-					# but the APK data stays on the card and costs no RAM.
-					if [ "$sz" -gt 4000000 ] 2>/dev/null; then
-						: > "/system/app/$bn" 2>/dev/null
-						if mount --bind "$apk" "/system/app/$bn" 2>/dev/null; then
-							say "  $bn -> /system/app (bind mount, $((sz / 1048576)) MiB)"
-						else
-							say "  $bn bind mount FAILED; copying"
-							cp -f "$apk" /system/app/ \
-								&& say "  $bn -> /system/app"
-						fi
-					else
-						cp -f "$apk" /system/app/ \
-							&& say "  $bn -> /system/app"
-					fi
-				done
-				# Native libs for those apps: Android does not extract
-				# lib/<abi>/*.so from a system APK, so a game's .so has to live in
-				# /system/lib or it dies with UnsatisfiedLinkError.
-				#
-				# This also carries an optional patched libEGL.so (built
-				# outside this tree) whose only change is a DT_NEEDED
-				# on libagl.so.  Copying it here makes zygote map libagl (and
-				# libpixelflinger) at their prelinked addresses before an app's own
-				# library can take them - which is what lets the software-GLES games
-				# (Bejeweled 2, Chuzzle, ...) initialise EGL.  Delete the card file to
-				# go back to the stock library with no rebuild.
-				for so in /mnt/sd/CYANO3DS/*.so; do
-					[ -f "$so" ] || continue
-					cp -f "$so" /system/lib/ \
-						&& chmod 0644 "/system/lib/$(basename "$so")" \
-						&& say "  $(basename "$so") -> /system/lib"
-				done
-				# Optional `services.jar` overlay (card opt-in).
-				#
-				# The Android notification shade is a touch-modal
-				# TYPE_STATUS_BAR_PANEL window that swallows every pointer event
-				# while it is visible, and it keeps key focus, so dialogs cannot
-				# be tapped and HOME goes nowhere.  The card may carry a
-				# smali-rebuilt services.jar whose StatusBarService
-				# .makeExpandedVisible() is a no-op; copy it in when present.
-				#
-				# services.jar is on the Dalvik boot classpath, so replacing it
-				# invalidates the dependency signature recorded in every
-				# already-optimized cache, and with stale app caches installd's
-				# `dexopt` SIGSEGVs (status=0x000b) and system_server
-				# boot-loops.  The root pre-dexopt
-				# below does not SIGSEGV, so delete the app caches here and let
-				# it rebuild them against the new signature.
-				if [ -f /mnt/sd/CYANO3DS/services.jar ]; then
-					if cp -f /mnt/sd/CYANO3DS/services.jar \
-							/system/framework/services.jar; then
-						say "services.jar overlay applied (shade disabled)"
-						OVERLAY_SERVICES=1
-					else
-						say "  services.jar overlay copy FAILED"
-					fi
-				fi
-			else
-				say "tmpfs /system mount FAILED; falling back to loop image"
-				umount /mnt/system-img 2>/dev/null
-				mount -o loop,ro -t ext4 /mnt/sd/android/system.img /system 2>/dev/null \
-					&& say "android/system.img -> /system (loop,ro)  ok" \
-					|| say "  loop mount also FAILED"
-			fi
 			[ -x /system/bin/app_process ] && ANDROID=1
 			[ "$ANDROID" = 1 ] || say "  but /system/bin/app_process is missing"
 		else
@@ -1066,22 +958,48 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				db_sql "$SETTINGS_DB" \
 					"SELECT value FROM system WHERE name='$1' LIMIT 1;" 2>/dev/null
 		}
-		UI_SCREEN_TIMEOUT=$(settings_get cyano3ds_screen_timeout)
-		UI_ANIM_SCALE=$(settings_get cyano3ds_animation_scale)
-		UI_JIT=$(settings_get cyano3ds_jit)
-		UI_BRIGHTNESS=$(settings_get cyano3ds_brightness)
-		UI_BRIGHTNESS_TOP=$(settings_get cyano3ds_brightness_top)
-		UI_CONSOLE_LOG=$(settings_get cyano3ds_console_log)
-		UI_DIAG=$(settings_get cyano3ds_diag)
-		UI_SELFTEST=$(settings_get cyano3ds_selftest)
-		UI_LID_SLEEP_LEGACY=$(settings_get cyano3ds_lid_sleep_legacy)
-		UI_LID_SLEEP_ANDROID=$(settings_get cyano3ds_lid_sleep_android)
-		UI_LID_SLEEP_SHARED=$(settings_get cyano3ds_lid_sleep)
-		UI_CALIBRATE=$(settings_get cyano3ds_calibrate)
-		UI_INPUTTEST=$(settings_get cyano3ds_inputtest)
-		UI_SUSPEND_MODE=$(settings_get cyano3ds_suspend_mode)
-		UI_POWER_MODE=$(settings_get cyano3ds_power_mode)
+		UI_SCREEN_TIMEOUT=""
+		UI_ANIM_SCALE=""
+		UI_JIT=""
+		UI_BRIGHTNESS=""
+		UI_BRIGHTNESS_TOP=""
+		UI_CONSOLE_LOG=""
+		UI_DIAG=""
+		UI_SELFTEST=""
+		UI_LID_SLEEP_LEGACY=""
+		UI_LID_SLEEP_ANDROID=""
+		UI_LID_SLEEP_SHARED=""
+		UI_CALIBRATE=""
+		UI_INPUTTEST=""
+		UI_SUSPEND_MODE=""
+		UI_POWER_MODE=""
 		if [ -f "$SETTINGS_DB" ] && [ -x /system/xbin/sqlite3 ]; then
+			# One query instead of 15 sqlite3 forks; sqlite3 prints '|'-separated rows.
+			# Redirect via a temp file (not a pipe) so the assignments survive in
+			# POSIX sh, where the right side of a pipe runs in a subshell.
+			ui_tmp=/mnt/probe/ui-settings.tmp
+			db_sql "$SETTINGS_DB" \
+				"SELECT name, value FROM system WHERE name LIKE 'cyano3ds_%';" 2>/dev/null > "$ui_tmp"
+			while IFS='|' read -r _k _v; do
+				case "$_k" in
+					cyano3ds_screen_timeout) UI_SCREEN_TIMEOUT=$_v ;;
+					cyano3ds_animation_scale) UI_ANIM_SCALE=$_v ;;
+					cyano3ds_jit) UI_JIT=$_v ;;
+					cyano3ds_brightness) UI_BRIGHTNESS=$_v ;;
+					cyano3ds_brightness_top) UI_BRIGHTNESS_TOP=$_v ;;
+					cyano3ds_console_log) UI_CONSOLE_LOG=$_v ;;
+					cyano3ds_diag) UI_DIAG=$_v ;;
+					cyano3ds_selftest) UI_SELFTEST=$_v ;;
+					cyano3ds_lid_sleep_legacy) UI_LID_SLEEP_LEGACY=$_v ;;
+					cyano3ds_lid_sleep_android) UI_LID_SLEEP_ANDROID=$_v ;;
+					cyano3ds_lid_sleep) UI_LID_SLEEP_SHARED=$_v ;;
+					cyano3ds_calibrate) UI_CALIBRATE=$_v ;;
+					cyano3ds_inputtest) UI_INPUTTEST=$_v ;;
+					cyano3ds_suspend_mode) UI_SUSPEND_MODE=$_v ;;
+					cyano3ds_power_mode) UI_POWER_MODE=$_v ;;
+				esac
+			done < "$ui_tmp"
+			rm -f "$ui_tmp"
 			say "Settings.System cyano3ds_* keys read from settings.db"
 		else
 			say "Settings.System cyano3ds_* keys unavailable (no settings.db or sqlite3 yet; card flags only)"
@@ -1412,14 +1330,12 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		#   setgroups({AID_INET=3003, AID_SHELL=2000}); setgid(AID_DHCP);
 		#   setuid(AID_DHCP);
 		# so it writes its pid/lease files as uid/gid **1014** and has no group
-		# in common with 1000, and cannot write to a system-owned directory.
-		# AOSP's own mode here is 0770 dhcp:dhcp
+		# in common with 1000.  AOSP's own mode here is 0770 dhcp:dhcp
 		# (private/android_filesystem_config.h); this device's init.rc never
-		# creates the directory.  0777 rather than
-		# 0770: the supplementary groups are 3003/2000, not 1014, so a 0770
-		# dhcp:dhcp directory is only usable if the gid happens to match.
+		# creates the directory.  With primary GID 1014 now set correctly below,
+		# 0770 suffices and keeps other uids out.
 		chown 1014:1014 /data/misc/dhcp 2>/dev/null
-		chmod 0777 /data/misc/dhcp 2>/dev/null
+		chmod 0770 /data/misc/dhcp 2>/dev/null
 		ls -ld /data/misc/dhcp 2>/dev/null | sed "s/^/  dhcp dir: /"
 		# dalvik-cache is always seeded from the read-only data.img.  Do NOT
 		# restore a saved dalvik.tar: if a broken boot ever saves its caches the
@@ -1437,14 +1353,6 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 					say "data.img ro mount failed; dexopt will have to run"
 				fi
 			fi
-		fi
-		# The seed above restored the app caches that were built against the
-		# *original* services.jar.  When the overlay is active they are stale;
-		# remove them so the root pre-dexopt rebuilds them (installd's dexopt
-		# SIGSEGVs on them and boot-loops system_server).
-		if [ "${OVERLAY_SERVICES:-0}" = 1 ]; then
-			rm -f /data/dalvik-cache/system@app@*.apk@classes.dex
-			say "  stale app dexopt caches removed (services.jar changed)"
 		fi
 		# /bin/dataflush [periodic|lid-close|shutdown|manual]: save /data.
 		#
@@ -2340,30 +2248,32 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 			say "  --- output ---"
 			cat "$LOGDIR/servicemanager.log" 2>/dev/null | tee -a "$LOGF"
 		fi
-		# Write a file to /data, flush, drop the caches and read it back, to
-		# check the card's write path really persists what the kernel wrote
-		# (loop image on the FAT card, or the ext4 partition when installed).
-		say ""
-		if [ "$EXT4" = 1 ]; then
-			say "=== /data write/verify test ($EXT4DEV ext4 partition) ==="
-		else
-			say "=== /data write/verify test (tmpfs /data, loop image on the SD card) ==="
+		if [ -n "$DIAG" ]; then
+			# Write a file to /data, flush, drop the caches and read it back, to
+			# check the card's write path really persists what the kernel wrote
+			# (loop image on the FAT card, or the ext4 partition when installed).
+			say ""
+			if [ "$EXT4" = 1 ]; then
+				say "=== /data write/verify test ($EXT4DEV ext4 partition) ==="
+			else
+				say "=== /data write/verify test (tmpfs /data, loop image on the SD card) ==="
+			fi
+			# Bounded as one unit: write + sync + drop_caches are exactly the
+			# operations that wedge when the card write path hangs, and this
+			# is a diagnostic, not a gate - a hang here must not stop Android
+			# from starting.  The read-back goes to a tmpfs file first so the
+			# timeout covers it too.
+			wt_out=/mnt/probe/wtest.out
+			: > "$wt_out"
+			timeout 20 sh -c ': > /data/wtest; dd if=/dev/zero of=/data/wtest bs=4096 count=8 2>/dev/null; printf "HEADER!!" | dd of=/data/wtest bs=1 seek=0 conv=notrunc 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; hexdump -C -n 16 /data/wtest 2>/dev/null' \
+				> "$wt_out" 2>&1
+			wt_rc=$?
+			[ "$wt_rc" -ne 0 ] && \
+				say "  /data write test rc=$wt_rc (124 = timed out after 20 s; continuing)"
+			say "  first 16 bytes read back from the device:"
+			[ -s "$wt_out" ] && cat "$wt_out" | tee -a "$LOGF"
+			rm -f /data/wtest 2>/dev/null       # do not litter (ext4) /data
 		fi
-		# Bounded as one unit: write + sync + drop_caches are exactly the
-		# operations that wedge when the card write path hangs, and this
-		# is a diagnostic, not a gate - a hang here must not stop Android
-		# from starting.  The read-back goes to a tmpfs file first so the
-		# timeout covers it too.
-		wt_out=/mnt/probe/wtest.out
-		: > "$wt_out"
-		timeout 20 sh -c ': > /data/wtest; dd if=/dev/zero of=/data/wtest bs=4096 count=8 2>/dev/null; printf "HEADER!!" | dd of=/data/wtest bs=1 seek=0 conv=notrunc 2>/dev/null; sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null; hexdump -C -n 16 /data/wtest 2>/dev/null' \
-			> "$wt_out" 2>&1
-		wt_rc=$?
-		[ "$wt_rc" -ne 0 ] && \
-			say "  /data write test rc=$wt_rc (124 = timed out after 20 s; continuing)"
-		say "  first 16 bytes read back from the device:"
-		[ -s "$wt_out" ] && cat "$wt_out" | tee -a "$LOGF"
-		rm -f /data/wtest 2>/dev/null       # do not litter (ext4) /data
 		# The Froyo HALs run in system_server (uid system): the IIO enable
 		# attributes are 0644 root so it cannot switch the accelerometer or
 		# gyroscope on, and the backlight class files are root-only so the
@@ -2405,15 +2315,6 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 					sleep 30
 				done
 			) >> /mnt/probe/late-probe.log 2>&1 &
-			if [ -x /bin/appwatch ]; then
-				# Deliberately NOT at nice -20: on a single CPU
-				# the /proc scan that fires the moment an app
-				# forks could starve system_server/zygote,
-				# which looks exactly like a freeze.  Its
-				# steady state is cheap (one /proc/loadavg read
-				# and a sleep).
-				/bin/appwatch >/dev/null 2>&1 &
-			fi
 			say "late diagnostics armed (tmpfs-buffered, stack probe on app start)"
 		fi
 		# --- bring-up: pre-dexopt system packages as root ----------------
@@ -2679,7 +2580,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# says which addresses answer on which bus and which IIO devices
 		# exist, without waiting for the five-minute self-test.  Written
 		# once to a small file, so a wedged card cannot hang the boot.
-		if [ -x /bin/i2cdetect ]; then
+		if [ -n "$DIAG" ] && [ -x /bin/i2cdetect ]; then
 			(
 				echo "== i2c buses =="
 				for d in /dev/i2c-*; do
@@ -2705,11 +2606,6 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# Run Android's init as a CHILD instead of exec'ing it: as PID 1 a
 		# segfault panics the kernel ("Attempted to kill init!"). As a
 		# child we survive it, learn the signal, and keep the shell.
-		say ""
-		say "=== starting @@ANDROID_NAME@@ init (as a child, not PID 1) ==="
-		# Mute the (slow) top-screen console before the compositor takes off:
-		# see the matching note in the CM7 handover above.
-		echo 1 > /proc/sys/kernel/printk 2>/dev/null
 		# Run init directly: a syscall tracer adds overhead and the
 		# framework logs (android-log.txt) show init's own output.
 		# Stream the init's own stdout/stderr into *tmpfs*, not straight onto the

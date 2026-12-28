@@ -400,6 +400,10 @@ void ctr_cpu_die(unsigned int cpu)
 	if (ctr_scu_base)
 		scu_power_mode(ctr_scu_base, SCU_PM_DORMANT);
 
+	/* Clean dirty D-cache lines to memory before leaving SMP coherency
+	 * and turning the D-cache off, so parked-core writes stay visible. */
+	flush_cache_all();
+
 	/* invalidate the I-cache, leave SMP coherency, turn the D-cache off */
 	asm volatile(
 		"mcr	p15, 0, %1, c7, c5, 0\n"
@@ -421,15 +425,19 @@ void ctr_cpu_die(unsigned int cpu)
 		spurious++;
 	}
 
+	/* Discard stale D-cache lines before re-enabling CR_C and
+	 * ACTLR.SMP, then DSB so the invalidate completes first. */
 	asm volatile(
-		"mrc	p15, 0, %0, c1, c0, 0\n"
-	"	orr	%0, %0, %1\n"
+		"mcr	p15, 0, %1, c7, c6, 0\n"
+	"	mcr	p15, 0, %1, c7, c10, 4\n"
+	"	mrc	p15, 0, %0, c1, c0, 0\n"
+	"	orr	%0, %0, %2\n"
 	"	mcr	p15, 0, %0, c1, c0, 0\n"
 	"	mrc	p15, 0, %0, c1, c0, 1\n"
 	"	orr	%0, %0, #0x20\n"
 	"	mcr	p15, 0, %0, c1, c0, 1\n"
 	  : "=&r" (v)
-	  : "Ir" (CR_C)
+	  : "r" (0), "Ir" (CR_C)
 	  : "cc");
 
 	if (ctr_scu_base)
@@ -563,13 +571,14 @@ static struct {
 	size_t size;
 } ctr_vram[CTR_MAX_VRAM_SAVE];
 static int ctr_vram_count;
+static bool ctr_vram_inited;
 
-static void __init ctr_vram_add(phys_addr_t start, resource_size_t size)
+static void ctr_vram_add(phys_addr_t start, resource_size_t size)
 {
 	if (ctr_vram_count == CTR_MAX_VRAM_SAVE ||
 	    start < 0x18000000 || start + size > 0x18600000)
 		return;
-	ctr_vram[ctr_vram_count].io = ioremap(start, size);
+	ctr_vram[ctr_vram_count].io = ioremap_wc(start, size);
 	ctr_vram[ctr_vram_count].save = vmalloc(size);
 	if (!ctr_vram[ctr_vram_count].io || !ctr_vram[ctr_vram_count].save) {
 		if (ctr_vram[ctr_vram_count].io)
@@ -581,7 +590,7 @@ static void __init ctr_vram_add(phys_addr_t start, resource_size_t size)
 	ctr_vram[ctr_vram_count++].size = size;
 }
 
-static void __init ctr_vram_init(void)
+static void ctr_vram_init(void)
 {
 	struct device_node *np;
 	struct resource res;
@@ -592,6 +601,7 @@ static void __init ctr_vram_init(void)
 	for_each_compatible_node(np, NULL, "nintendo,3ds-lcd")
 		if (!of_address_to_resource(np, 1, &res))
 			ctr_vram_add(res.start, resource_size(&res));
+	ctr_vram_inited = true;
 }
 
 static void ctr_gfx_sleep(void)
@@ -729,6 +739,15 @@ static int ctr_pm_begin(suspend_state_t state)
 	return 0;
 }
 
+static int ctr_pm_prepare(void)
+{
+	/* VRAM save buffers are only needed for deep PDN sleep; set them up
+	 * lazily here in sleepable context rather than at late_initcall. */
+	if (ctr_deep_sleep && !ctr_vram_inited)
+		ctr_vram_init();
+	return 0;
+}
+
 static int ctr_pm_enter(suspend_state_t state)
 {
 	u32 wake_enable, wake_src, reason;
@@ -837,6 +856,7 @@ static int ctr_pm_enter(suspend_state_t state)
 static const struct platform_suspend_ops ctr_pm_ops = {
 	.valid	= suspend_valid_only_mem,
 	.begin	= ctr_pm_begin,
+	.prepare = ctr_pm_prepare,
 	.enter	= ctr_pm_enter,
 };
 
@@ -884,7 +904,8 @@ static int __init ctr_pm_init(void)
 		ctr_lcd = NULL;
 		return -ENOMEM;
 	}
-	ctr_vram_init();
+	if (ctr_deep_sleep)
+		ctr_vram_init();
 	ctr_suspend_retry_init();
 
 	if (register_pm_notifier(&ctr_pm_nb))

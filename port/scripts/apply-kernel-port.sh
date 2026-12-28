@@ -20,9 +20,6 @@
 set -euo pipefail
 
 KD="${1:-${KD:-${KERNEL_TREE:-}}}"
-if [ -z "$KD" ] && [ -d "$(dirname "$0")/../../../scratch/p3ds/src/linux-5.11.22" ]; then
-	KD="$(cd "$(dirname "$0")/../../../scratch/p3ds/src/linux-5.11.22" && pwd)"
-fi
 [ -n "$KD" ] || { printf 'error: usage: apply-kernel-port.sh [kernel-tree] (or set KERNEL_TREE / KD)\n' >&2; exit 1; }
 PORT="$(cd "$(dirname "$0")/.." && pwd)"   # <repo>/port
 SRC="$PORT/../src"                          # <repo>/src (created below if missing)

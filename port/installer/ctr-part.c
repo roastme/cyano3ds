@@ -66,6 +66,19 @@ static uint32_t le32(const uint8_t *p)
 	       ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+#define FAT_CHUNK_ENTRIES 65536u
+#define FAT_CHUNK_BYTES (FAT_CHUNK_ENTRIES * 4u)
+
+/* Check the three FAT32 FSInfo signatures.  A missing/invalid signature means
+ * the sector is not FSInfo; patching offsets 0x1e8/0x1ec in it would corrupt
+ * whatever actually lives there. */
+static int valid_fsinfo(const uint8_t *sec)
+{
+	return le32(sec + 0x000) == 0x41615252u &&
+	       le32(sec + 0x1e4) == 0x61417272u &&
+	       le32(sec + 0x1fc) == 0xaa550000u;
+}
+
 static void put32(uint8_t *p, uint32_t v)
 {
 	p[0] = v & 0xff;
@@ -114,6 +127,68 @@ static int write_at(int fd, uint64_t off, const void *buf, size_t len)
 		len -= (size_t)n;
 	}
 	return 0;
+}
+
+/* Stream a range of FAT entries [from_cl, to_cl] (cluster numbers, so entry
+ * index = cluster number) from the first FAT in bounded chunks.  Calls back
+ * once per entry with the masked FAT32 value.  Avoids allocating the entire
+ * FAT, which can be tens of MiB on a large card. */
+static int scan_fat(int fd, uint64_t p1_start, uint32_t reserved, uint32_t bps,
+		    uint64_t from_cl, uint64_t to_cl,
+		    void (*fn)(void *, uint64_t, uint32_t), void *ctx)
+{
+	uint8_t *buf;
+	uint64_t base = p1_start * SECTOR + (uint64_t)reserved * bps;
+	uint64_t cl = from_cl;
+
+	buf = malloc(FAT_CHUNK_BYTES);
+	if (!buf) {
+		errno = ENOMEM;
+		return -1;
+	}
+	while (cl <= to_cl) {
+		uint64_t n = to_cl - cl + 1;
+		uint64_t idx;
+
+		if (n > FAT_CHUNK_ENTRIES)
+			n = FAT_CHUNK_ENTRIES;
+		if (read_at(fd, base + cl * 4, buf, (size_t)(n * 4)) < 0) {
+			free(buf);
+			return -1;
+		}
+		for (idx = 0; idx < n; idx++)
+			fn(ctx, cl + idx, le32(buf + idx * 4) & 0x0fffffffu);
+		cl += n;
+	}
+	free(buf);
+	return 0;
+}
+
+struct fat_scan {
+	uint64_t free;
+	uint64_t max_used;
+	uint64_t next_free;
+};
+
+static void scan_count_free(void *ctx, uint64_t cl, uint32_t v)
+{
+	struct fat_scan *s = ctx;
+
+	if (v == 0)
+		s->free++;
+	else if (v != 0x0ffffff7u && cl > s->max_used)
+		s->max_used = cl;
+}
+
+static void scan_new_free(void *ctx, uint64_t cl, uint32_t v)
+{
+	struct fat_scan *s = ctx;
+
+	if (v == 0) {
+		s->free++;
+		if (s->next_free == 0xffffffffu)
+			s->next_free = cl;
+	}
 }
 
 /* Recreating with a larger FAT exposes FAT entries past the old BPB end.
@@ -204,8 +279,7 @@ static int parse_u64(const char *s, uint64_t *out)
 int main(int argc, char **argv)
 {
 	const char *disk;
-	uint8_t mbr[SECTOR], boot[SECTOR], sec[SECTOR];
-	uint8_t *fat = NULL;
+	uint8_t mbr[SECTOR], boot[SECTOR], sec[SECTOR], bsec[SECTOR];
 	uint64_t disk_bytes = 0, disk_sectors;
 	uint64_t p1_start, p1_new_start, p1_new_sectors, p1_new_tot;
 	uint64_t ext4_sectors, ext4_mib = 2048, keep_mib = 512;
@@ -214,6 +288,7 @@ int main(int argc, char **argv)
 	uint64_t min_free_clusters, restore_sectors, old_tot;
 	uint32_t bps, spc, reserved, nfats, fatsz, tot;
 	uint32_t free_old = 0;
+	struct fat_scan scan;
 	int fd, opt, dry = 0, recreate = 0, part = -1, npart = 0;
 	int bkboot, fsinfo;
 	char s1[64], s2[64], s3[64];
@@ -414,38 +489,25 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
-	/* Read the first FAT.  FAT32 entries are 4 bytes; the total is a few MiB
-	 * even on a large card, so one allocation is simpler than a second pass. */
-	if (clusters > (uint64_t)SIZE_MAX / 4 - 2) {
-		fprintf(stderr, "ctr-part: FAT too large\n");
-		return 1;
-	}
-	fat = malloc((size_t)(clusters + 2) * 4);
-	if (!fat) {
-		fprintf(stderr, "ctr-part: out of memory (%llu clusters)\n",
-			(unsigned long long)clusters);
-		return 1;
-	}
-	if (read_at(fd, p1_start * SECTOR + (uint64_t)reserved * bps,
-		    fat, (size_t)(clusters + 2) * 4) < 0) {
-		/* Reading one big chunk is fine on Linux, but a short read at EOF
-		 * should be reported clearly. */
+	/* Scan the first FAT in bounded chunks; a full-FAT allocation OOMs on a
+	 * 128 MiB Old 3DS with a 128 GB card. */
+	scan.free = 0;
+	scan.max_used = 0;
+	scan.next_free = 0xffffffffu;
+	if (scan_fat(fd, p1_start, reserved, bps, 2, clusters + 1,
+		     scan_count_free, &scan) < 0) {
 		fprintf(stderr, "ctr-part: cannot read FAT: %s\n", strerror(errno));
-		free(fat);
+		close(fd);
 		return 1;
 	}
-	for (i = 2; i < clusters + 2; i++) {
-		uint32_t v = le32(fat + i * 4) & 0x0fffffffu;
-		if (v == 0)
-			free_old++;
-		else if (v != 0x0ffffff7u && i > max_used)
-			max_used = i;
-	}
+	free_old = (uint32_t)scan.free;
+	max_used = scan.max_used;
 	if (max_used == 0) {
 		fprintf(stderr, "ctr-part: FAT has no allocated clusters; refusing\n");
-		free(fat);
+		close(fd);
 		return 1;
 	}
+
 
 	ext4_sectors = ext4_mib * (1024ULL * 1024ULL / SECTOR);
 	/* Keep both partition boundaries on 1 MiB (2048-sector) boundaries. */
@@ -453,7 +515,7 @@ int main(int argc, char **argv)
 	if (p2_end <= ext4_sectors + p1_start + 2048) {
 		fprintf(stderr, "ctr-part: card too small for a %llu MiB ext4 "
 			"partition\n", (unsigned long long)ext4_mib);
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	p2_start = align_down(p2_end - ext4_sectors, 2048);
@@ -463,12 +525,12 @@ int main(int argc, char **argv)
 	if (p1_new_tot > tot) {
 		fprintf(stderr, "ctr-part: new FAT would be larger than the "
 			"available card space\n");
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	if (p1_new_tot <= data_start) {
 		fprintf(stderr, "ctr-part: no room left for FAT metadata\n");
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	new_clusters = (p1_new_tot - data_start) / spc;
@@ -480,7 +542,7 @@ int main(int argc, char **argv)
 			"%llu clusters (FAT32 needs at least 65525).  Use a smaller "
 			"ext4 partition or a larger card.\n",
 			(unsigned long long)new_clusters);
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	if (max_used > new_clusters + 1) {
@@ -490,43 +552,50 @@ int main(int argc, char **argv)
 			"(copy everything off, format, copy back) and retry.\n",
 			(unsigned long long)max_used,
 			(unsigned long long)new_clusters);
-		free(fat);
+		close(fd);
 		return 1;
 	}
-	for (i = 2; i < new_clusters + 2; i++) {
-		/* In recreate mode the restored tail beyond the old FAT end has
-		 * no entries in `fat`: those clusters are all free. */
-		uint32_t v = (i < clusters + 2) ?
-			(le32(fat + i * 4) & 0x0fffffffu) : 0;
-
-		if (v == 0) {
-			free_new++;
-			if (next_free == 0xffffffffu)
-				next_free = i;
-		}
+	/* Pass 2: scan 2 .. min(clusters, new_clusters) + 1 for free_new and
+	 * next_free; in recreate mode any clusters past the old FAT end are free. */
+	scan.free = 0;
+	scan.next_free = 0xffffffffu;
+	if (scan_fat(fd, p1_start, reserved, bps, 2,
+		     (new_clusters < clusters ? new_clusters : clusters) + 1,
+		     scan_new_free, &scan) < 0) {
+		fprintf(stderr, "ctr-part: cannot read FAT: %s\n", strerror(errno));
+		close(fd);
+		return 1;
+	}
+	free_new = scan.free;
+	next_free = scan.next_free;
+	if (new_clusters > clusters) {
+		free_new += new_clusters - clusters;
+		if (next_free == 0xffffffffu)
+			next_free = clusters + 2;
 	}
 	if (recreate && new_clusters > clusters &&
 	    (new_clusters + 2) * 4 > (uint64_t)fatsz * bps) {
 		fprintf(stderr, "ctr-part: the FAT32 table is too small to "
 			"address the restored volume; refusing to recreate\n");
-		free(fat);
+		close(fd);
 		return 1;
 	}
-	min_free_clusters = (keep_mib * (1024ULL * 1024ULL / SECTOR)) / spc;
+	min_free_clusters = (keep_mib * 1024ULL * 1024ULL) /
+			    ((uint64_t)spc * bps);
 	if (free_new < min_free_clusters) {
 		fprintf(stderr,
 			"ctr-part: refusing to shrink: only %.1f MiB would be free "
 			"in the new FAT (want at least %llu MiB).  Delete files or "
 			"use a larger FAT.\n",
-			(double)free_new * spc * SECTOR / (1024.0 * 1024.0),
+			(double)free_new * spc * bps / (1024.0 * 1024.0),
 			(unsigned long long)keep_mib);
-		free(fat);
+		close(fd);
 		return 1;
 	}
 
 	mib(s1, sizeof(s1), p1_new_sectors);
 	mib(s2, sizeof(s2), ext4_sectors);
-	mib(s3, sizeof(s3), (uint64_t)free_old * spc);
+	mib(s3, sizeof(s3), (uint64_t)free_old * spc * bps / SECTOR);
 	printf("ctr-part: %s%s\n", disk, recreate ? " (recreate)" : "");
 	printf("  card:        %.1f MiB (%llu sectors)\n",
 	       (double)disk_sectors * SECTOR / (1024.0 * 1024.0),
@@ -539,7 +608,7 @@ int main(int argc, char **argv)
 	       (unsigned long long)free_old);
 	printf("  new FAT:     %llu clusters, %llu free (%llu MiB free)\n",
 	       (unsigned long long)new_clusters, (unsigned long long)free_new,
-	       (unsigned long long)(free_new * spc * SECTOR / (1024 * 1024)));
+	       (unsigned long long)(free_new * spc * bps / (1024 * 1024)));
 	printf("  ext4:        partition %d, LBA %llu, %s\n",
 	       part + 2, (unsigned long long)p2_start, s2);
 	printf("  free after ext4: %.1f MiB\n",
@@ -548,7 +617,6 @@ int main(int argc, char **argv)
 
 	if (dry) {
 		printf("ctr-part: dry run, nothing written\n");
-		free(fat);
 		close(fd);
 		return 0;
 	}
@@ -560,57 +628,66 @@ int main(int argc, char **argv)
 				       clusters, new_clusters) < 0) {
 		fprintf(stderr, "ctr-part: cannot clear FAT tail: %s\n",
 			strerror(errno));
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	put32(boot + 0x20, (uint32_t)p1_new_tot);
 	if (write_at(fd, p1_start * SECTOR, boot, sizeof(boot)) < 0) {
 		fprintf(stderr, "ctr-part: cannot write FAT boot sector: %s\n",
 			strerror(errno));
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	bkboot = le16(boot + 0x32);
 	if (bkboot > 0 && (uint32_t)bkboot < reserved) {
-		if (write_at(fd, (p1_start + (uint64_t)bkboot) * SECTOR,
+		if (write_at(fd, p1_start * SECTOR + (uint64_t)bkboot * bps,
 			     boot, sizeof(boot)) < 0) {
 			fprintf(stderr, "ctr-part: cannot write FAT backup boot "
 				"sector: %s\n", strerror(errno));
-			free(fat);
+			close(fd);
 			return 1;
 		}
 	}
 	fsinfo = le16(boot + 0x30);
 	if (fsinfo != 0 && fsinfo != 0xffff && (uint32_t)fsinfo < reserved) {
-		if (read_at(fd, (p1_start + (uint64_t)fsinfo) * SECTOR,
-			    sec, sizeof(sec)) < 0) {
+		uint64_t fsinfo_off = p1_start * SECTOR + (uint64_t)fsinfo * bps;
+
+		if (read_at(fd, fsinfo_off, sec, sizeof(sec)) < 0) {
 			fprintf(stderr, "ctr-part: cannot read FAT FSInfo: %s\n",
 				strerror(errno));
-			free(fat);
+			close(fd);
 			return 1;
 		}
-		put32(sec + 0x1e8, (uint32_t)free_new);
-		put32(sec + 0x1ec, (uint32_t)next_free);
-		if (write_at(fd, (p1_start + (uint64_t)fsinfo) * SECTOR,
-			     sec, sizeof(sec)) < 0) {
-			fprintf(stderr, "ctr-part: cannot write FAT FSInfo: %s\n",
-				strerror(errno));
-			free(fat);
-			return 1;
-		}
-		if (bkboot > 0 && (uint32_t)bkboot + 1 < reserved) {
-			if (read_at(fd, (p1_start + (uint64_t)bkboot + 1) * SECTOR,
-				    sec, sizeof(sec)) < 0)
-				memset(sec, 0, sizeof(sec));
+		if (!valid_fsinfo(sec)) {
+			fprintf(stderr, "ctr-part: invalid primary FSInfo "
+				"signatures; leaving FSInfo unchanged\n");
+		} else {
 			put32(sec + 0x1e8, (uint32_t)free_new);
 			put32(sec + 0x1ec, (uint32_t)next_free);
-			if (write_at(fd, (p1_start + (uint64_t)bkboot + 1) * SECTOR,
-				     sec, sizeof(sec)) < 0) {
-				fprintf(stderr, "ctr-part: cannot write FAT backup FSInfo: %s\n",
+			if (write_at(fd, fsinfo_off, sec, sizeof(sec)) < 0) {
+				fprintf(stderr, "ctr-part: cannot write FAT FSInfo: %s\n",
 					strerror(errno));
-				free(fat);
 				close(fd);
 				return 1;
+			}
+		}
+		if (bkboot > 0 && (uint32_t)bkboot + 1 < reserved) {
+			uint64_t bk_off = p1_start * SECTOR +
+					  ((uint64_t)bkboot + 1) * bps;
+
+			if (read_at(fd, bk_off, bsec, sizeof(bsec)) < 0 ||
+			    !valid_fsinfo(bsec)) {
+				fprintf(stderr, "ctr-part: invalid or unreadable "
+					"backup FSInfo; leaving it unchanged\n");
+			} else {
+				put32(bsec + 0x1e8, (uint32_t)free_new);
+				put32(bsec + 0x1ec, (uint32_t)next_free);
+				if (write_at(fd, bk_off, bsec, sizeof(bsec)) < 0) {
+					fprintf(stderr, "ctr-part: cannot write FAT "
+						"backup FSInfo: %s\n", strerror(errno));
+					close(fd);
+					return 1;
+				}
 			}
 		}
 	}
@@ -635,23 +712,20 @@ int main(int argc, char **argv)
 	}
 	if (write_at(fd, 0, mbr, sizeof(mbr)) < 0) {
 		fprintf(stderr, "ctr-part: cannot write MBR: %s\n", strerror(errno));
-		free(fat);
+		close(fd);
 		return 1;
 	}
 	if (fsync(fd) < 0) {
 		fprintf(stderr, "ctr-part: cannot sync disk: %s\n", strerror(errno));
-		free(fat);
 		close(fd);
 		return 1;
 	}
 
 	if (reread_parttable(fd) < 0) {
-		free(fat);
 		close(fd);
 		return 1;
 	}
 	printf("ctr-part: done; partition table updated\n");
-	free(fat);
 	close(fd);
 	return 0;
 }

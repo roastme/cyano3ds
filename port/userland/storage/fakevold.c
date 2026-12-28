@@ -110,7 +110,7 @@
 
 #define LOOP_MAX_SCAN	256	/* stock scans 4096; PMS caps containers at 250 */
 
-static char sec_asect_dir[256] = DEF_SEC_ASECDIR;
+static char sec_asec_dir[256] = DEF_SEC_ASECDIR;
 static char asec_dir[256] = DEF_ASECDIR;
 static char sdcard_dir[256] = DEF_SDCARD;
 static char newfs_path[256] = DEF_NEWFS;
@@ -196,7 +196,7 @@ static int valid_id(const char *id)
 
 static int asec_file(char *buf, size_t len, const char *id)
 {
-	int n = snprintf(buf, len, "%s/%s.asec", sec_asect_dir, id);
+	int n = snprintf(buf, len, "%s/%s.asec", sec_asec_dir, id);
 
 	if (n < 0 || (size_t)n >= len) {
 		errno = ENAMETOOLONG;
@@ -249,20 +249,20 @@ static void asec_setup(void)
 
 	snprintf(sdsecure, sizeof(sdsecure), "%s/.android_secure", sdcard_dir);
 	mkdir("/mnt/secure", 0700);
-	mkdir(sec_asect_dir, 0700);
+	mkdir(sec_asec_dir, 0700);
 	mkdir(asec_dir, 0755);
 	if (stat(sdcard_dir, &st) == 0)
 		mkdir(sdsecure, 0777);
 	if (custom_paths)
 		return;
-	if (is_mounted(sec_asect_dir)) {
+	if (is_mounted(sec_asec_dir)) {
 		bound = 1;
 	} else if (stat(sdsecure, &st) == 0 && S_ISDIR(st.st_mode) &&
-		   mount(sdsecure, sec_asect_dir, "", MS_BIND, NULL) == 0) {
+		   mount(sdsecure, sec_asec_dir, "", MS_BIND, NULL) == 0) {
 		bound = 1;
 	} else {
 		logmsg("asec: cannot bind %s on %s (%s); containers land on the "
-		     "root filesystem instead", sdsecure, sec_asect_dir,
+		     "root filesystem instead", sdsecure, sec_asec_dir,
 		     strerror(errno));
 		return;
 	}
@@ -521,6 +521,7 @@ static int dm_create(const char *name, const char *loopdev, const char *key,
 	rc = 0;
 	goto out;
 out_destroy:
+	dm_ioctl_init(io, 4096, name, 0);
 	ioctl(fd, DM_DEV_REMOVE, io);
 out:
 	close(fd);
@@ -1142,11 +1143,11 @@ static int handle_asec(int fd, char *cmd)
 		return reply(fd, "500 Missing Argument");
 	asec_setup();
 	if (!strcmp(argv[1], "list")) {
-		DIR *d = opendir(sec_asect_dir);
+		DIR *d = opendir(sec_asec_dir);
 		struct dirent *dent;
 
 		if (!d) {
-			logmsg("asec: list: cannot open %s: %s", sec_asect_dir,
+			logmsg("asec: list: cannot open %s: %s", sec_asec_dir,
 			     strerror(errno));
 			return reply(fd, "400 Failed to open asec dir");
 		}
@@ -1365,7 +1366,7 @@ int main(void)
 	int lfd;
 
 	signal(SIGPIPE, SIG_IGN);
-	take_env("FAKEVOLD_SECURE_DIR", sec_asect_dir, sizeof(sec_asect_dir));
+	take_env("FAKEVOLD_SECURE_DIR", sec_asec_dir, sizeof(sec_asec_dir));
 	take_env("FAKEVOLD_ASEC_DIR", asec_dir, sizeof(asec_dir));
 	take_env("FAKEVOLD_SDCARD_DIR", sdcard_dir, sizeof(sdcard_dir));
 	take_env("FAKEVOLD_NEWFS", newfs_path, sizeof(newfs_path));

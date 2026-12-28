@@ -445,7 +445,6 @@ static int ctr_fb_pan_display(struct fb_var_screeninfo *var,
 	}
 
 	next = 1 - f->lcd_idx;
-	src  = (const u16 *)f->fb_mem + idx * f->fb_size;
 	/* f->fb_mem is byte addressed */
 	src  = (const u16 *)((u8 *)f->fb_mem + idx * f->fb_size);
 	dst  = (u8 __iomem *)f->vram + next * f->scanout_size;
@@ -839,31 +838,34 @@ static void ctr_wd_text(struct fb_info *info, int x, int y, const char *s)
 
 /* Resolve an address the way /proc/<pid>/maps would: kernel addresses via
  * kallsyms, user addresses against the task's VMAs (library name + offset).
- * Called only from the one-shot watchdog dump, so the unlocked find_vma() read
- * is an acceptable trade against not being able to identify the spin at all. */
+ * Called from the timer-softirq heartbeat and the watchdog dump, so the VMA
+ * lookup must hold the mmap read lock; if a trylock fails, fall back to the
+ * raw address rather than racing a concurrent VMA teardown. */
 static void ctr_wd_sym(struct task_struct *p, unsigned long addr, char *buf, int n)
 {
 	if (addr >= TASK_SIZE) {
 		sprint_symbol(buf, addr);
 		return;
 	}
-	if (p->mm) {
+	if (p->mm && mmap_read_trylock(p->mm)) {
 		struct vm_area_struct *vma = find_vma(p->mm, addr);
 
 		/* find_vma() can return a VMA that starts *above* addr when
-		 * addr sits in a gap (the mmap_lock is not held here).  Do not
-		 * subtract in that case - it wraps and prints nonsense like
-		 * "app_process+0xffff8004". */
+		 * addr sits in a gap.  Do not subtract in that case - it wraps
+		 * and prints nonsense like "app_process+0xffff8004". */
 		if (vma && addr >= vma->vm_start && addr < vma->vm_end) {
 			if (vma->vm_file) {
 				snprintf(buf, n, "%s+0x%lx",
 					 vma->vm_file->f_path.dentry->d_name.name,
 					 addr - vma->vm_start);
+				mmap_read_unlock(p->mm);
 				return;
 			}
 			snprintf(buf, n, "[anon]+0x%lx", addr - vma->vm_start);
+			mmap_read_unlock(p->mm);
 			return;
 		}
+		mmap_read_unlock(p->mm);
 	}
 	snprintf(buf, n, "[%08lx]", addr);
 }
@@ -1024,6 +1026,7 @@ static void ctr_cap_setup_file(void)
 	struct inode *inode;
 	char *zeros;
 	loff_t pos;
+	sector_t part_start, phys_first;
 	u32 first = 0, run = 0, i;
 
 	if (ctr_cap_file_ready || !ctr_cap_page)
@@ -1076,6 +1079,15 @@ static void ctr_cap_setup_file(void)
 
 	inode = file_inode(f);
 
+	/* bmap() returns partition-relative blocks in s_blocksize units, while
+	 * the ARM9's sdmmc_sdcard_writesectors() takes whole-card 512-byte LBAs. */
+	if (!inode->i_sb->s_bdev || inode->i_sb->s_blocksize != 512) {
+		pr_err("ctr-cap: arm9cap.bin is not on a 512-byte-block block device; not publishing\n");
+		filp_close(f, NULL);
+		return;
+	}
+	part_start = inode->i_sb->s_bdev->bd_start_sect;
+
 	/* largest contiguous run of 512-byte blocks from the start of the file */
 	for (i = 0; i < total; i++) {
 		sector_t b = i;
@@ -1091,16 +1103,19 @@ static void ctr_cap_setup_file(void)
 			break;
 		}
 	}
+	phys_first = part_start + first;
 
 	/*
-	 * Never publish sector 0: if bmap found no block at offset 0 (or
-	 * no complete slot), `first` is still 0 and the ARM9 would be
-	 * handed the card's MBR sector to scribble capture frames over.
-	 * Leave file_ready false so a later attempt retries the setup.
+	 * Never publish physical sector 0: if bmap found no block at offset 0 (or
+	 * no complete slot), `phys_first` is still the partition start and the ARM9
+	 * could be handed the card's MBR to scribble capture frames over (or a
+	 * range outside the 32-bit LBA field).  Leave file_ready false so a later
+	 * attempt retries the setup.
 	 */
-	if (!run || run / (ARM9CAP_SIZE / 512u) == 0) {
-		pr_err("ctr-cap: no complete capture slot contiguously mapped (run=%u sectors, first=%u); not publishing\n",
-		       run, first);
+	if (!run || run / (ARM9CAP_SIZE / 512u) == 0 || phys_first == 0 ||
+	    phys_first + run > (sector_t)U32_MAX) {
+		pr_err("ctr-cap: no complete capture slot contiguously mapped (part_first=%u phys_first=%llu run=%u); not publishing\n",
+		       first, (unsigned long long)phys_first, run);
 		filp_close(f, NULL);
 		return;
 	}
@@ -1111,7 +1126,7 @@ static void ctr_cap_setup_file(void)
 	ctr_cap_page->seq = ++ctr_cap_seq;
 	ctr_cap_page->magic = ARM9CAP_MAGIC;
 	ctr_cap_page->version = ARM9CAP_VERSION;
-	ctr_cap_page->sector = first;
+	ctr_cap_page->sector = (u32)phys_first;
 	ctr_cap_page->slots = run / (ARM9CAP_SIZE / 512u);
 	ctr_cap_page->text_len = 0;
 	ctr_cap_page->text_off = 0;
@@ -1126,8 +1141,8 @@ static void ctr_cap_setup_file(void)
 			 (void *)((char *)&ctr_cap_page->seq + sizeof(u32)));
 	spin_unlock_bh(&ctr_cap_lock);
 
-	pr_info("ctr-cap: arm9cap.bin lba=%u run=%u sectors slots=%u\n",
-		first, run, ctr_cap_page->slots);
+	pr_info("ctr-cap: arm9cap.bin part_lba=%u phys_lba=%u run=%u sectors slots=%u\n",
+		first, (u32)phys_first, run, ctr_cap_page->slots);
 
 	filp_close(f, NULL);
 	ctr_cap_file_ready = true;
@@ -1251,8 +1266,11 @@ static void ctr_cap_append(const char *text, size_t len)
 	/* seqlock: odd = update in progress, even = consistent */
 	spin_lock_bh(&ctr_cap_lock);
 	ctr_cap_page->seq = ++ctr_cap_seq;
-	ctr_cap_ring(ctr_cap_page->text, ARM9CAP_DIAG_LEN, &ctr_cap_text_len,
-		     text, len);
+	/* ARM9CAP_DIAG_LEN is 0: text[] carries the Android log tail while this
+	 * path still drives setup/handshake/heartbeat, so skip an empty copy. */
+	if (len > 0)
+		ctr_cap_ring(ctr_cap_page->text, ARM9CAP_DIAG_LEN,
+			     &ctr_cap_text_len, text, len);
 	ctr_cap_page->text_len = ctr_cap_text_len;
 	ctr_cap_page->text_off = 0;
 	ctr_cap_page->heartbeat++;
@@ -1302,17 +1320,24 @@ static int ctr_diag_thread(void *unused)
 	return 0;
 }
 
+static DEFINE_SPINLOCK(ctr_wd_dump_lock);
+static char buf[80], sym[64];
+static char msg[1400];
+static unsigned long entries[24];
+
 static void ctr_wd_dump(struct task_struct *p, bool user)
 {
 	struct fb_info *info = registered_fb[0];
 	struct pt_regs *regs = task_pt_regs(p);
 	unsigned long pc = instruction_pointer(regs);
-	unsigned long flags;
-	char buf[80], sym[64];
-	char msg[1400];
+	unsigned long flags, wd_flags;
 	int off = 0;
 	struct stack_trace trace;
-	unsigned long entries[24];
+
+	/* Runs in softirq context with >1.6 KiB of scratch buffers, so keep
+	 * them off the stack and serialize against any concurrent dump. */
+	if (!spin_trylock_irqsave(&ctr_wd_dump_lock, wd_flags))
+		return;
 
 #define DIAG(...) do { \
 	if (off < (int)sizeof(msg) - 1) \
@@ -1472,6 +1497,7 @@ static void ctr_wd_dump(struct task_struct *p, bool user)
 	wake_up_interruptible(&ctr_diag_wq);
 
 #undef DIAG
+	spin_unlock_irqrestore(&ctr_wd_dump_lock, wd_flags);
 }
 
 static void ctr_wd_tick(struct timer_list *t)

@@ -8,7 +8,9 @@ port/kernel/drivers/staging/android/logger.c, provides minimal kernel shims,
 and drives them through a command protocol from Python.  Checks basic FIFO
 behaviour, both wrap paths, non-wrap overwrite, LOGGER_GET_LOG_LEN (including
 underflow when empty), header integrity, and a 3500-operation fuzz test
-against an independent ring model.
+against an independent ring model.  Also checks copy_to_user() failure
+leaving head intact, LOGGER_GET_NEXT_ENTRY_LEN across a wrap boundary,
+and wrap-preservation of newer entries in [0 .. old_tail).
 """
 import random
 import subprocess
@@ -130,14 +132,18 @@ static size_t copy_from_iter(void *dst, size_t n, struct iov_iter *i)
 	i->count -= k;
 	return k;
 }
-static int copy_to_user(void *dst, const void *src, size_t n)
-{ memcpy(dst, src, n); return 0; }
+static bool host_fail_user_copy;
+static int host_copy_to_user(void *dst, const void *src, size_t n)
+{ if (host_fail_user_copy) return 1; memcpy(dst, src, n); return 0; }
+#define copy_to_user host_copy_to_user
 #define put_user(val, ptr) (*(ptr) = (val), 0)
 static ktime_t ktime_get_real(void) { return 0; }
 static struct timespec64 { long tv_sec; long tv_nsec; } ktime_to_timespec64(ktime_t t)
 { struct timespec64 ts = { 0, 0 }; (void)t; return ts; }
 static int task_tgid_nr(struct task_struct *t) { (void)t; return 1; }
 static int task_pid_nr(struct task_struct *t) { (void)t; return 1; }
+/* glibc's sys/user.h defines copy_to_user() as a macro with reversed args;
+ * keep the shim named host_copy_to_user and map it only in logger.c. */
 void ctr_cap_log_append(const u8 *payload, size_t len) { (void)payload; (void)len; }
 
 """
@@ -238,14 +244,25 @@ int main(void)
 			ssize_t ret;
 			if (want > sizeof(host_out))
 				want = sizeof(host_out);
+			host_fail_user_copy = false;
 			ret = logger_read(&host_file, host_out, want, NULL);
 			if (ret > 0) {
 				printf("R %zd ", ret);
-				print_hex(host_out, (size_t)ret);
+				print_hex((const u8 *)host_out, (size_t)ret);
 				printf("\n");
 			} else {
 				printf("R %zd\n", ret);
 			}
+		} else if (!strcmp(cmd, "E") && arg) {
+			/* Force copy_to_user() to fail, then restore it. */
+			size_t want = (size_t)strtoul(arg, NULL, 10);
+			ssize_t ret;
+			if (want > sizeof(host_out))
+				want = sizeof(host_out);
+			host_fail_user_copy = true;
+			ret = logger_read(&host_file, host_out, want, NULL);
+			host_fail_user_copy = false;
+			printf("E %zd\n", ret);
 		} else if (!strcmp(cmd, "L")) {
 			u32 v = 0xdeadbeef;
 			long ret = logger_ioctl(&host_file, LOGGER_GET_LOG_LEN, (unsigned long)&v);
@@ -317,6 +334,27 @@ class RingModel:
             if self.head == self.tail:
                 # Empty ring near the end: discard stale region and start at 0.
                 self._clear()
+            elif self.tail < self.head:
+                # Already wrapped: discard the remaining upper [head .. end)
+                # records, then trim lower [0 .. old_tail) entries from 0
+                # while their headers are readable, so newer entries in
+                # [entry_sz .. old_tail) survive.
+                while self.head < self.end and self.records:
+                    off, p = self.records.pop(0)
+                    check(off == self.head, f"model: upper wrap drop at {off}, head {self.head}")
+                    self.head += self.entry_size(p)
+                check(self.head >= self.end, "model: bad upper wrap framing")
+                self.head = 0
+                self.end = 0
+                while self.head < old_tail and self.head <= entry_sz and self.records:
+                    off, p = self.records.pop(0)
+                    check(off == self.head, f"model: lower wrap drop at {off}, head {self.head}")
+                    self.head += self.entry_size(p)
+                if self.head >= old_tail:
+                    self._clear()
+                else:
+                    self.end = old_tail
+                    self.tail = 0
             else:
                 while self.head < old_tail and self.head <= entry_sz:
                     if not self.records:
@@ -446,6 +484,16 @@ class Harness:
         self.verify()
         self.log_len()
         return want
+
+    def read_fault(self, cap=8192):
+        """Force copy_to_user() to fail: -EFAULT with the ring unchanged."""
+        before = self.state()
+        r = self.cmd(f"E {cap}")
+        check(r == ["E", "-14"], f"faulted read returned {r}, want -14")
+        check(self.state() == before, "faulted read advanced head")
+        self.verify()
+        self.log_len()
+        self.next_len()
 
     def flush(self):
         r = self.cmd("F")
@@ -591,6 +639,77 @@ with tempfile.TemporaryDirectory() as td:
     check(h.log_len() == 0, "log len underflowed on empty ring")
     h.flush()
     check(h.log_len() == 0, "log len non-zero after flush")
+
+    # 5b. copy_to_user() failure returns -EFAULT without advancing head,
+    #     so the next read returns the exact same entry.
+    fault_entry = payload(333, 850)
+    h.write(fault_entry)
+    h.read_fault()
+    check(h.read() == fault_entry,
+          "read after -EFAULT did not return the same entry")
+    h.flush()
+
+    # 5c. LOGGER_GET_NEXT_ENTRY_LEN across a wrap boundary matches every
+    #     entry read in FIFO order across [head .. end) and into [0 .. tail).
+    while h.model.tail >= h.model.head:
+        h.write(payload(1200, 860))
+    wrap_entry = payload(555, 861)
+    h.write(wrap_entry)
+    check(h.model.tail < h.model.head and h.model.end > h.model.head,
+          f"expected wrapped state before next_len check, got {h.state()}")
+    crossed = False
+    while h.model.records:
+        prev_head = h.model.head
+        _, next_p = h.model.records[0]
+        check(h.next_len() == h.model.HDR + len(next_p),
+              "LOGGER_GET_NEXT_ENTRY_LEN mismatch across wrap")
+        got = h.read()
+        check(got == next_p,
+              "read after LOGGER_GET_NEXT_ENTRY_LEN lost or mismatched entry")
+        if prev_head > 0 and h.model.head == 0:
+            crossed = True
+    check(crossed, "wrap boundary was never crossed during 5c")
+    check(h.next_len() == 0, "LOGGER_GET_NEXT_ENTRY_LEN non-zero after drain")
+    h.flush()
+
+    # 5d. Wrap when tail < head: force eviction of upper [head .. end)
+    #     and trim only [0 .. entry_sz) of the lower region, preserving
+    #     newer entries in [entry_sz .. old_tail).
+    rng = random.Random(90000)
+    saw_preserved_wrap = False
+    for step in range(200):
+        if rng.random() < 0.25:
+            h.read()
+            continue
+        p = payload(rng.choice([40, 80, 100, 200, 500, 1000, 2000, 4000]),
+                    900000 + step)
+        esz = h.model.entry_size(p[:h.model.MAX_PAYLOAD])
+        will_wrap_while_wrapped = (
+            h.model.tail < h.model.head and
+            h.model.tail + esz >= h.model.SIZE
+        )
+        old_tail = h.model.tail
+        lower_before = sum(1 for off, _ in h.model.records if off < old_tail)
+        h.write(p)
+        if will_wrap_while_wrapped and lower_before > 0:
+            st = h.state()
+            lower_after = sum(1 for off, _ in h.model.records if 0 < off < old_tail)
+            if lower_after > 0:
+                check(st[1] == esz and st[2] == old_tail,
+                      f"wrapped preservation did not set tail=esz, end=old_tail: {st} vs ({esz}, {old_tail})")
+                saw_preserved_wrap = True
+                break
+    check(saw_preserved_wrap,
+          "never observed tail < head wrap preserving newer lower entries")
+    h.verify()
+    h.log_len()
+    h.next_len()
+    expected = [p for _, p in h.model.records]
+    for p in expected:
+        check(h.read() == p, "FIFO order broken by wrapped preservation")
+    check(h.model.records == [], "unread entries left after wrap preservation drain")
+    h.log_len()
+    h.flush()
 
     # 6. Fuzz: 3500 random operations with exact FIFO and header checks.
     rng = random.Random(0x3D5106)
