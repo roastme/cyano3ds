@@ -79,6 +79,7 @@
 #include <linux/stacktrace.h>
 #include <linux/kthread.h>
 #include <linux/fs.h>
+#include <linux/blk_types.h>
 #include <linux/wait.h>
 
 #define DRV_NAME	"ctr-lcd-fb"
