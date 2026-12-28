@@ -525,6 +525,14 @@ refresh_system()
 	[ -f /mnt/sd/android/system.img ] || refresh_die "/mnt/sd/android/system.img is missing"
 	mount -o loop,ro -t ext4 /mnt/sd/android/system.img /mnt/system \
 		|| refresh_die "cannot mount android/system.img"
+	# Remember the installed SDK before /mnt/ext4/system is replaced, so a
+	# switch to an older Android release can wipe the incompatible /data.
+	OLD_SDK=$(sed -n 's/^ro\.build\.version\.sdk=\([0-9][0-9]*\).*/\1/p' \
+		/mnt/ext4/system/build.prop 2>/dev/null | head -n 1)
+	NEW_SDK=$(sed -n 's/^ro\.build\.version\.sdk=\([0-9][0-9]*\).*/\1/p' \
+		/mnt/system/build.prop 2>/dev/null | head -n 1)
+	case "$OLD_SDK" in ''|*[!0-9]*) OLD_SDK="" ;; esac
+	case "$NEW_SDK" in ''|*[!0-9]*) NEW_SDK="" ;; esac
 	SYS_TOTAL=$(/bin/install-progress size /mnt/system 2>/dev/null)
 	step "copying /system into the ext4 partition ($(( ${SYS_TOTAL:-0} / 1048576 )) MiB)"
 	rm -rf /mnt/ext4/system
@@ -542,6 +550,11 @@ refresh_system()
 		|| refresh_die "/system/bin/app_process is missing after the copy"
 
 	step "/data"
+	if [ -d /mnt/ext4/data ] && [ -n "$OLD_SDK" ] && [ -n "$NEW_SDK" ] && \
+	   [ "$NEW_SDK" -lt "$OLD_SDK" ]; then
+		say "WARNING: Android SDK downgrade (API $OLD_SDK -> $NEW_SDK); wiping incompatible /data"
+		rm -rf /mnt/ext4/data
+	fi
 	if [ ! -d /mnt/ext4/data ]; then
 		mkdir -p /mnt/ext4/data
 		# A present-but-unmountable or uncopyable seed is fatal: silently

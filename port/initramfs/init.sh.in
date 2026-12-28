@@ -2630,20 +2630,20 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		if [ -x /bin/selftest ] && [ -z "$SELFTEST_DISABLED" ]; then
 			(
 				sleep 120
-				# A first boot can take longer than those two minutes to
-				# reach boot completed (the fresh CM7 card did: 196 s).
-				# The lid sleep is armed 15 s *after* bootCompleted, so a
-				# report taken before it says "sleep on close" FAIL when
-				# the console is only not armed yet.  Wait for the marker,
-				# bounded, then give the arming its 15 s.
+				# A cold first boot on Old 3DS can take >300 s (dexopt +
+				# PackageManager scan) to reach bootCompleted after Android
+				# starts, so wait up to 900 s for the marker.  The lid sleep
+				# is armed 15 s *after* bootCompleted, so a report taken
+				# before it says "sleep on close" FAIL when the console is
+				# only not armed yet: after the marker, give arming 20 s.
 				i=0
-				while [ "$i" -lt 180 ]; do
+				while [ "$i" -lt 900 ]; do
 					grep -q "PowerManagerService: bootCompleted" \
 						/mnt/probe/android-log.txt 2>/dev/null && break
 					i=$((i + 2))
 					sleep 2
 				done
-				[ "$i" -lt 180 ] && sleep 20
+				[ "$i" -lt 900 ] && sleep 20
 				/bin/selftest > "$LOGDIR/selftest.txt" 2>&1
 				sync
 			) &

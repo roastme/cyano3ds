@@ -696,6 +696,62 @@ with tempfile.TemporaryDirectory() as td:
     (pmmnt / "system/bin/app_process").write_bytes(b"x")
     (pmmnt / "system/bin/app_process").chmod(0o755)
 
+    # Switching to an older Android release (e.g. CM7 API 10 -> CM6 API 8)
+    # must wipe /data, otherwise MediaProvider dies on the DB version
+    # downgrade.  Same SDK and upgrades must keep /data intact.
+    old_data = pmmnt / "ext4/data"
+    old_prop = pmmnt / "ext4/system/build.prop"
+    new_prop = pmmnt / "system/build.prop"
+
+    def sdk_refresh(old_sdk, new_sdk, name):
+        (old_prop.parent).mkdir(parents=True, exist_ok=True)
+        (old_prop).write_text(
+            "ro.build.version.release=2.3.7\n"
+            + (f"ro.build.version.sdk={old_sdk}\n" if old_sdk is not None else ""))
+        (new_prop).write_text(
+            "ro.build.version.release=2.2\n"
+            + (f"ro.build.version.sdk={new_sdk}\n" if new_sdk is not None else ""))
+        (old_data).mkdir(parents=True, exist_ok=True)
+        (old_data / "marker").write_text("old-data")
+        r = pm_harness('refresh_system; echo RC=$?\n', name)
+        kept = (old_data / "marker").is_file()
+        return r, kept
+
+    r, kept = sdk_refresh(8, 8, "refresh-sdk-same.sh")
+    check(r.returncode == 0 and "RC=0" in r.stdout and kept and
+          "existing /data kept" in r.stdout and
+          "SDK downgrade" not in r.stdout,
+          "same SDK did not keep /data: " + r.stdout + r.stderr)
+
+    r, kept = sdk_refresh(8, 10, "refresh-sdk-upgrade.sh")
+    check(r.returncode == 0 and "RC=0" in r.stdout and kept and
+          "existing /data kept" in r.stdout and
+          "SDK downgrade" not in r.stdout,
+          "SDK upgrade did not keep /data: " + r.stdout + r.stderr)
+
+    r, kept = sdk_refresh(10, 8, "refresh-sdk-downgrade.sh")
+    check(r.returncode == 0 and "RC=0" in r.stdout and not kept and
+          "WARNING: Android SDK downgrade (API 10 -> 8); wiping incompatible /data" in r.stdout and
+          (old_data).is_dir(),
+          "SDK downgrade did not wipe and recreate /data: " + r.stdout + r.stderr)
+    check(str(pmmnt / "ext4") not in (pmroot / "mounts").read_text(),
+          "SDK downgrade refresh_system left a mount behind: "
+          + (pmroot / "mounts").read_text())
+
+    # A missing or non-numeric SDK in either build.prop must preserve /data.
+    for old_sdk, new_sdk, name in ((None, 8, "refresh-sdk-no-old.sh"),
+                                   (10, None, "refresh-sdk-no-new.sh"),
+                                   ("abc", 8, "refresh-sdk-bad-old.sh"),
+                                   (10, "abc", "refresh-sdk-bad-new.sh")):
+        r, kept = sdk_refresh(old_sdk, new_sdk, name)
+        check(r.returncode == 0 and "RC=0" in r.stdout and kept and
+              "existing /data kept" in r.stdout and
+              "SDK downgrade" not in r.stdout,
+              f"missing/non-numeric SDK ({old_sdk} -> {new_sdk}) wiped /data: "
+              + r.stdout + r.stderr)
+    (old_prop).unlink()
+    (new_prop).unlink()
+
     # repartition actions must unmount /mnt/ext4 before calling ctr-part or
     # partmgr delete, and refuse if a mount cannot be cleared.
     ext4_mount = "/dev/vda2 " + str(pmmnt / "ext4") + " rw 0 0\n"

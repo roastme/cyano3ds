@@ -14,9 +14,10 @@
 #   cm6: ANDROID_CACHE=/data; comment yaffs2/yfs2/rootfs-remount mounts
 #        and apanic copy/writes; force panic_on_oops=0 (so an oops cannot
 #        kill kmsgdump before it streams the oops head to the card) and
-#        panic=0 (no reboot loop on a fatal panic); servicemanager runs as
-#        root, not critical; append the Froyo 3DS on init/on boot + Wi-Fi
-#        services.
+#        panic=0 (no reboot loop on a fatal panic); drop
+#        ueventd/dbus/bluetoothd services and their starts, and actions
+#        left empty; servicemanager runs as root, not critical; append
+#        the Froyo 3DS on init/on boot + Wi-Fi services.
 #   cm7: ANDROID_CACHE=/data; comment yaffs2/yfs2/ext4/squashfs/rootfs
 #        mounts, apanic, hung_task and lowmemorykiller writes; drop
 #        ueventd/dbus/bluetooth*/flash_recovery/setup_fs services and
@@ -394,7 +395,13 @@ def transform_cm6(s):
     s = re.sub(r'(?m)^[ \t]*mount[ \t]+rootfs[ \t]+rootfs[ \t]+/[ \t]+ro[ \t]+remount[ \t]*$',
                comment, s)
     s = re.sub(r'(?m)^[ \t]*(?:copy|write)[ \t]+/proc/apanic.*$', comment, s)
-    s, dropped = fix_servicemanager(s)
+    drop_services = {"ueventd", "dbus", "bluetoothd", "hfag", "hsag",
+                     "opush", "pbap", "map", "flash_recovery", "setup_fs"}
+    s, dropped = fix_servicemanager(s, drop_services)
+    s = re.sub(r'(?m)^[ \t]*start[ \t]+(ueventd|dbus|bluetoothd)[ \t]*$',
+               comment, s)
+    s, dropped2 = drop_empty_actions(s)
+    dropped += dropped2
     if HEADERS["cm6"] not in s:
         s += CM6_ADDITIONS
     return s, dropped

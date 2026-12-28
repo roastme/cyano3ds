@@ -12,3 +12,9 @@ $(file) : $(LOCAL_PATH)/qwerty.kl | $(ACP)
 include $(CLEAR_VARS)
 LOCAL_SRC_FILES := qwerty.kcm
 include $(BUILD_KEY_CHAR_MAP)
+
+# Kernel hid_buttons input device: build /system/usr/keychars/hid_buttons.kcm.bin
+# so KeyCharacterMap does not warn and fall back to qwerty.
+include $(CLEAR_VARS)
+LOCAL_SRC_FILES := hid_buttons.kcm
+include $(BUILD_KEY_CHAR_MAP)

@@ -6,6 +6,7 @@ the DHCP address validators and lease-file parser are extracted from the
 real scripts and executed; every shipped shell script is syntax-checked
 with sh -n.
 """
+import re
 import tempfile
 from t3ds import *
 
@@ -162,6 +163,26 @@ echo "list=$(valid_list 10.0.0.1 bogus 8.8.8.8 999.1.1.1)"
                  "hip[1.2.3]=rejected", "hip[1.2.3.4.5]=rejected", "hip[1.2.3.]=rejected",
                  "list=10.0.0.1 8.8.8.8"]:
         check(want in out, f"DHCP hook validator: missing {want!r} in:\n{out}{r.stderr}")
+
+# --- selftest holds off until bootCompleted + lid arming --------------------
+# A cold Old 3DS first boot can take >300 s to reach bootCompleted; the lid
+# sensor is armed another 15 s later.  Work on whitespace-normalised text so
+# shell wrapping/indentation does not break the check.
+st = norm(extract(init, "if [ -x /bin/selftest ]", '/bin/selftest >'))
+marker = st.find("PowerManagerService: bootCompleted")
+check(marker != -1, "selftest subshell does not wait for PowerManagerService: bootCompleted")
+if marker != -1:
+    loops = list(re.finditer(r'while\s*\[\s*"?\$i"?\s*-lt\s+(\d+)\s*\]', st[:marker]))
+    check(bool(loops), "selftest bootCompleted wait loop has no numeric bound")
+    if loops:
+        bound = int(loops[-1].group(1))
+        check(bound >= 600,
+              f"selftest bootCompleted wait bound {bound} s < 600 s (cold Old 3DS boot can exceed 300 s)")
+    guard = re.search(r'\[\s*"?\$i"?\s*-lt\s+(\d+)\s*\]\s*&&\s*sleep\s+(\d+)', st[marker:])
+    check(guard is not None, "selftest has no post-bootCompleted sleep guard before /bin/selftest")
+    if guard is not None:
+        check(int(guard.group(2)) >= 20,
+              f"selftest post-bootCompleted guard sleeps {guard.group(2)} s < 20 s (lid arms +15 s after bootCompleted)")
 
 # --- gbcoid-setup: seeded preferences, engine lib links, log copy ------------
 

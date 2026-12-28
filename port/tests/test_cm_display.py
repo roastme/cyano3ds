@@ -198,6 +198,16 @@ check(any(line.strip() == "DEVICE_PACKAGE_OVERLAYS += device/nintendo/ctr/overla
 check('cp -a "$REPO/port/userland/device-cm6/ctr/."' in read(SCRIPTS / "apply-cm6-device.sh"),
       "apply-cm6-device.sh no longer copies device-cm6/ctr/ recursively")
 
+# CM6 key character map for the kernel hid_buttons input device: without
+# hid_buttons.kcm.bin, KeyCharacterMap warns and falls back to qwerty.
+kcm = CTR_ROOT / "hid_buttons.kcm"
+check(kcm.is_file() and kcm.stat().st_size > 0,
+      "CM6 hid_buttons.kcm is missing or empty")
+board_mk = read(CTR_ROOT / "AndroidBoard.mk")
+check("LOCAL_SRC_FILES := hid_buttons.kcm" in board_mk
+      and "BUILD_KEY_CHAR_MAP" in board_mk,
+      "CM6 AndroidBoard.mk does not build hid_buttons.kcm.bin")
+
 # Source scan fails fast when patchers were not applied.
 for flavor in ("cm6", "cm7"):
     with tempfile.TemporaryDirectory() as td:

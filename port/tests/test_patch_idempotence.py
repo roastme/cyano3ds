@@ -394,6 +394,7 @@ CM6_INITRC = (
     "    export ANDROID_CACHE /cache\n"
     "\n"
     "    mkdir /sd-ext 0771 system system\n"
+    "    start dbus\n"
     "\n"
     "    mount rootfs rootfs / ro remount\n"
     "    copy /proc/apanic_console /data/dontpanic/apanic_console\n"
@@ -404,7 +405,16 @@ CM6_INITRC = (
     "service servicemanager /system/bin/servicemanager\n"
     "    user system\n"
     "    critical\n"
-    "    onrestart restart zygote\n")
+    "    onrestart restart zygote\n"
+    "\n"
+    "service dbus /system/bin/dbus-daemon --system --nofork\n"
+    "    user bluetooth\n"
+    "\n"
+    "service bluetoothd /system/bin/bluetoothd\n"
+    "    user bluetooth\n"
+    "\n"
+    "on boot\n"
+    "    start dbus\n")
 
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
@@ -429,6 +439,14 @@ with tempfile.TemporaryDirectory() as td:
     check(s.count("# [3ds]     user system") == 1
           and s.count("# [3ds]     critical") == 1,
           "fix-cm-init-rc.py cm6 did not fix servicemanager")
+    check("# [3ds] service dbus /system/bin/dbus-daemon" in s
+          and "# [3ds] service bluetoothd /system/bin/bluetoothd" in s,
+          "fix-cm-init-rc.py cm6 did not drop dbus/bluetoothd services")
+    check(s.count("# [3ds]     start dbus") == 1
+          and "start dbus" not in s.replace("# [3ds]     start dbus", ""),
+          "fix-cm-init-rc.py cm6 did not comment the dbus starts")
+    check("# [3ds] dropped empty action: on boot" in s,
+          "fix-cm-init-rc.py cm6 did not drop the emptied on boot")
     check(s.count("service wpa_supplicant ") == 1
           and s.count("service dhcpcd ") == 1,
           "fix-cm-init-rc.py cm6 did not add the Wi-Fi services once")
