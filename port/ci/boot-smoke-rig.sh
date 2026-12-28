@@ -46,10 +46,9 @@ say "checkout 3Beans headless at $THREE_BEANS_COMMIT"
 if [ ! -d "$SRC/.git" ]; then
 	git clone --quiet "$THREE_BEANS_REPO_URL" "$SRC" || die "git clone $THREE_BEANS_REPO_URL failed"
 fi
-# The pin lives on the public branch; fetch it explicitly so a pinned commit
-# that is not on the default branch is still reachable.
-git -C "$SRC" fetch --quiet "$THREE_BEANS_REPO_URL" public \
-	|| die "git fetch $THREE_BEANS_REPO_URL public failed"
+# Fetch main explicitly so a reused checkout always sees the pinned commit.
+git -C "$SRC" fetch --quiet "$THREE_BEANS_REPO_URL" main \
+	|| die "git fetch $THREE_BEANS_REPO_URL main failed"
 git -C "$SRC" checkout --quiet --detach "$THREE_BEANS_COMMIT" \
 	|| die "cannot check out 3Beans at $THREE_BEANS_COMMIT"
 [ "$(git -C "$SRC" rev-parse HEAD)" = "$THREE_BEANS_COMMIT" ] \
