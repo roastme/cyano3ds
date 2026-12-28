@@ -85,6 +85,8 @@ struct logger_log {
 	size_t			size;
 	size_t			head;		/* read position  */
 	size_t			tail;		/* write position */
+	size_t			end;		/* upper watermark of unread bytes
+					 * when tail < head; 0 otherwise */
 	struct mutex		lock;
 	wait_queue_head_t	wq;
 };
@@ -125,6 +127,7 @@ static bool logger_ring_realloc(struct logger_log *log)
 	log->size = LOGGER_BUFFER_SIZE;
 	log->head = 0;
 	log->tail = 0;
+	log->end = 0;
 	return true;
 }
 
@@ -135,17 +138,20 @@ static bool logger_ring_check(struct logger_log *log)
 		is_vmalloc_addr(log->buffer);
 
 	if (buffer_ok && log->size == LOGGER_BUFFER_SIZE &&
-	    log->head < log->size && log->tail < log->size)
+	    log->end <= log->size &&
+	    log->head < log->size && log->tail < log->size &&
+	    (log->tail >= log->head || log->head <= log->end))
 		return true;
 
-	pr_err_ratelimited("logger: %s: corrupt ring (buffer %px size %zu head %zu tail %zu), resetting\n",
+	pr_err_ratelimited("logger: %s: corrupt ring (buffer %px size %zu head %zu tail %zu end %zu), resetting\n",
 			   log->name, log->buffer, log->size, log->head,
-			   log->tail);
+			   log->tail, log->end);
 	if (!buffer_ok)
 		return logger_ring_realloc(log);
 	log->size = LOGGER_BUFFER_SIZE;
 	log->head = 0;
 	log->tail = 0;
+	log->end = 0;
 	return true;
 }
 
@@ -156,6 +162,32 @@ static bool logger_read_len(struct logger_log *log, size_t pos, u32 *lenp)
 					 sizeof(*lenp));
 }
 
+/* Drop the oldest record (caller holds log->lock).  Returns -EIO if a
+ * length header was unreadable and the ring had to be reallocated. */
+static int logger_drop_oldest(struct logger_log *log)
+{
+	u32 len;
+
+	if (!logger_read_len(log, log->head, &len)) {
+		pr_err_ratelimited("logger: %s: buffer+head %px unreadable, reallocating ring\n",
+				   log->name, log->buffer + log->head);
+		logger_ring_realloc(log);
+		return -EIO;
+	}
+	if (len == 0 || len + sizeof(u32) >= log->size) {
+		log->head = log->tail = log->end = 0;
+		return 0;
+	}
+	log->head += sizeof(u32) + len;
+	if (log->tail < log->head && log->head >= log->end) {
+		log->head = 0;
+		log->end = 0;
+	}
+	if (log->head == log->tail)
+		log->head = log->tail = log->end = 0;
+	return 0;
+}
+
 /* ---------------------------------------------------------------- write */
 
 static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
@@ -164,6 +196,7 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	struct logger_entry *entry;
 	size_t written = iov_iter_count(from);
 	size_t payload = written;
+	size_t entry_sz;
 	ktime_t now;
 	u32 reclen, hdrlen = sizeof(struct logger_entry);
 	u8 *p;
@@ -234,35 +267,29 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 		return -EIO;
 	}
 
-	/* skip corrupted entries, then make room if we would overrun a reader */
-	if (log->head != log->tail) {
-		u32 len;
-
-		if (!logger_read_len(log, log->head, &len)) {
-			pr_err_ratelimited("logger: %s: buffer+head %px unreadable, reallocating ring\n",
-					   log->name, log->buffer + log->head);
-			logger_ring_realloc(log);
-			mutex_unlock(&log->lock);
-			kfree(p);
-			return -EIO;
-		}
-		if (len + sizeof(u32) >= log->size) {
-			log->head = 0;
-			log->tail = 0;
-		}
+	entry_sz = sizeof(u32) + reclen;
+	if (entry_sz >= LOGGER_BUFFER_SIZE) {
+		mutex_unlock(&log->lock);
+		kfree(p);
+		return -EINVAL;
 	}
 
-	if (log->tail + sizeof(u32) + reclen >= log->size) {
-		/* wrap: readers see the gap as the end of the buffer.
-		 * tail==size is invalid (logger_ring_check requires tail<size),
-		 * and head==tail means an empty ring whose head may still point
-		 * at stale bytes: rewind it to 0 before rewinding tail. */
-		if (log->head == log->tail)
-			log->head = 0;
-		if (log->head < log->tail && log->head != 0) {
-			/* reader is behind us in the buffer: make room by
-			 * dropping the oldest entries */
-			while (log->head != 0 && log->head != log->tail) {
+	if (log->tail + entry_sz >= log->size) {
+		/* Wrap: the ring holds [head .. end) plus [0 .. tail).
+		 * Drop the oldest records only until the new entry fits in
+		 * [head .. old_tail), then record old_tail as the upper
+		 * watermark so readers cross the wrap into [0 .. tail). */
+		size_t old_tail = log->tail;
+
+		if (log->head == log->tail) {
+			/* Empty ring near the end: discard the stale tail
+			 * region and start fresh at offset 0. */
+			log->head = log->tail = log->end = 0;
+		} else {
+			/* logger_ring_check guarantees head <= end whenever
+			 * tail < head, so head < old_tail here.  Trim the oldest
+			 * records until the new entry fits in [head .. old_tail). */
+			while (log->head < old_tail && log->head <= entry_sz) {
 				u32 len;
 
 				if (!logger_read_len(log, log->head, &len)) {
@@ -274,14 +301,30 @@ static ssize_t logger_write_iter(struct kiocb *iocb, struct iov_iter *from)
 					kfree(p);
 					return -EIO;
 				}
-				if (len + sizeof(u32) >= log->size)
+				if (len == 0 || len + sizeof(u32) >= log->size) {
+					log->head = log->tail = log->end = 0;
 					break;
+				}
 				log->head += sizeof(u32) + len;
-				if (log->head >= log->size)
-					log->head = 0;
+			}
+			if (log->head >= old_tail) {
+				log->head = log->tail = log->end = 0;
+			} else {
+				log->end = old_tail;
+				log->tail = 0;
 			}
 		}
-		log->tail = 0;
+	} else if (log->tail < log->head) {
+		/* Non-wrap overwrite: evict the oldest entries until the new
+		 * record fits before head without trampling its length header. */
+		while (log->head != log->tail && log->tail < log->head &&
+		       log->tail + entry_sz >= log->head) {
+			if (logger_drop_oldest(log)) {
+				mutex_unlock(&log->lock);
+				kfree(p);
+				return -EIO;
+			}
+		}
 	}
 
 	if (copy_to_kernel_nofault(log->buffer + log->tail, &reclen,
@@ -338,15 +381,14 @@ static ssize_t logger_read(struct file *file, char __user *buf, size_t count,
 		}
 
 		/*
-		 * If the reader is at the very end of the ring there is no record
-		 * there (the writer wraps rather than straddling), so rewind and
-		 * look again.  The unlock is essential: the top of this loop takes
-		 * the mutex again, and without it the reader deadlocks against
-		 * itself while holding the lock -- then every Android writer blocks
-		 * in logger_write_iter (D state) and the framework freezes.
+		 * Unread records start at head and end at end (tail < head),
+		 * or at tail (head <= tail).  Rewind head across the wrap
+		 * boundary so the next record is read from offset 0.
+		 * Unlock before restarting the loop (see below).
 		 */
-		if (log->head + sizeof(u32) > log->size) {
+		if (log->tail < log->head && log->head >= log->end) {
 			log->head = 0;
+			log->end = 0;
 			mutex_unlock(&log->lock);
 			continue;
 		}
@@ -369,6 +411,7 @@ static ssize_t logger_read(struct file *file, char __user *buf, size_t count,
 		}
 		if (log->head + sizeof(u32) + len > log->size) {
 			log->head = 0;
+			log->end = 0;
 			mutex_unlock(&log->lock);
 			continue;
 		}
@@ -388,8 +431,12 @@ static ssize_t logger_read(struct file *file, char __user *buf, size_t count,
 		ret = len;
 
 	log->head += sizeof(u32) + len;
-	if (log->head >= log->size)
+	if (log->tail < log->head && log->head >= log->end) {
 		log->head = 0;
+		log->end = 0;
+	}
+	if (log->head == log->tail)
+		log->head = log->tail = log->end = 0;
 
 	mutex_unlock(&log->lock);
 	return ret;
@@ -417,7 +464,10 @@ static long logger_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	case LOGGER_GET_LOG_BUF_SIZE:
 		return put_user((u32)log->size, (u32 __user *)arg) ? -EFAULT : 0;
 	case LOGGER_GET_LOG_LEN:
-		len = (u32)(log->tail - log->head);
+		mutex_lock(&log->lock);
+		len = (log->head <= log->tail) ? (u32)(log->tail - log->head)
+				       : (u32)((log->end - log->head) + log->tail);
+		mutex_unlock(&log->lock);
 		return put_user(len, (u32 __user *)arg) ? -EFAULT : 0;
 	case LOGGER_GET_NEXT_ENTRY_LEN:
 		if (log->head == log->tail)
@@ -438,7 +488,7 @@ static long logger_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return put_user(len, (u32 __user *)arg) ? -EFAULT : 0;
 	case LOGGER_FLUSH_LOG:
 		mutex_lock(&log->lock);
-		log->head = log->tail = 0;
+		log->head = log->tail = log->end = 0;
 		mutex_unlock(&log->lock);
 		return 0;
 	default:
@@ -481,7 +531,7 @@ static int __init logger_init_log(struct logger_log *log)
 	if (!log->buffer)
 		return -ENOMEM;
 	log->size = LOGGER_BUFFER_SIZE;
-	log->head = log->tail = 0;
+	log->head = log->tail = log->end = 0;
 	mutex_init(&log->lock);
 	init_waitqueue_head(&log->wq);
 

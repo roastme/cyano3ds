@@ -41,6 +41,7 @@ python3 port/tests/test_patch_idempotence.py
 | `add-ctr-sleep.py` | kernel tree | Lid suspend/resume, CPU hotplug hooks in `pm.c`/`platsmp.c`, and idle `preempt_count` reset before a returning `cpu_die()` restarts `secondary_start_kernel()` | `test_patch_idempotence.py` |
 | `add-heartbeat.py` | kernel tree | Early ARM11 zImage-decompressor heartbeat band | — |
 | `add-mcu-poweroff.py` | kernel tree | Power-button reboot notifier through the MCU power-off regulator | — |
+| `add-phone-sleep.py` | kernel tree | Phone-like sleep: Android wakelock retry, MCU RTC alarm wake, wake-mappable charger/alarm IRQs and I2C deep-PDN LCD re-init helper (extracted from `apply-kernel-port.sh`) | `test_patch_idempotence.py` |
 | `add-vfat-android-volume-id.py` | kernel tree | `VFAT_IOCTL_GET_VOLUME_ID` ioctl for Gingerbread MediaProvider | — |
 | `fix-binder-32bit.py` | kernel tree | Binder protocol-7 32-bit ABI for Android | — |
 | `fix-buttons.py` | kernel tree | HID pad button → Android keycode DT mapping | `test_patch_idempotence.py` |
@@ -94,13 +95,12 @@ files these drivers install (`system.prop`, `ADDITIONAL_DEFAULT_PROPERTIES`,
 | `fix-cm6-boot-completed.py` | `apply-cm6-device.sh` | Set `sys.boot_completed=1` in Froyo's `ActivityManagerService.finishBooting()` (before `ACTION_BOOT_COMPLETED`), matching CM7 so the shared `init.rc` `media_mounted` oneshot triggers the external media scan only once AMS is ready | `test_patch_idempotence.py` |
 | `fix-cm6-camera.py` | `apply-cm6-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Froyo's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm6-ime.py` | `apply-cm6-device.sh` | Always use the inline IME (framework source; landscape fullscreen-extract eats keystrokes) | `test_patch_idempotence.py` |
-| `fix-cm6-installd-dexopt-root.py` | `apply-cm6-device.sh` | Keep the dexopt child as root | — |
+| `fix-cm-installd-dexopt-root.py` | `apply-cm6-device.sh`, `apply-cm7-device.sh` | Keep the dexopt child as root | — |
 | `fix-cm6-lowmem.py` | `apply-cm6-device.sh` | Cap cached background processes on 128 MB | `test_patch_idempotence.py` |
 | `fix-cm6-oomadj.py` | `apply-cm6-device.sh` | Relay ActivityManager oom_adj to a root helper | `test_patch_idempotence.py` |
 | `fix-cm6-packages-timestamp.py` | `apply-cm6-device.sh` | Keep PackageManager alive on packages.xml from another Android version (missing `ts=`) | `test_patch_idempotence.py` |
 | `fix-cm7-camera.py` | `apply-cm7-device.sh` | Build the real camera HAL (`CameraHardwareN3ds` + RGB565 `CameraService`) into Gingerbread's `libcameraservice` in-tree | `test_patch_idempotence.py` |
 | `fix-cm7-ime.py` | `apply-cm7-device.sh` | Always use the inline IME | — |
-| `fix-cm7-installd-dexopt-root.py` | `apply-cm7-device.sh` | Keep the dexopt child as root | — |
 | `fix-cm7-settings.py` | `apply-cm7-device.sh` | Add the Cyano3DS settings screen (`Cyano3DS.java`, preference XML/strings, main Settings entry and manifest activity) backed by `Settings.System` `cyano3ds_*` keys, including `cyano3ds_power_key` (legacy power-off vs Android power button) and per-mode `cyano3ds_lid_sleep_legacy`/`cyano3ds_lid_sleep_android` keys | `test_cm7_settings.py` |
 | `fix-cm7-theme-manager-gid.py` | `apply-cm7-device.sh` | Set the DRM theme permission gid | — |
 | `fix-cm7-throttle.py` | `apply-cm7-device.sh` | Stop ThrottleService killing `system_server` | — |

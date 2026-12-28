@@ -19,6 +19,20 @@ from t3ds import *
 
 INSTALLER = PORT / "installer"
 
+# Compiled C helpers live in the temp dir; ctr-part is also used outside the
+# disk-tools block (ctr-part -m argument validation).
+ctr = None
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
 if not have("gcc"):
     skip("no host gcc for installer helpers")
 
@@ -32,6 +46,7 @@ with tempfile.TemporaryDirectory() as td:
                  str(td / name), str(INSTALLER / (name + ".c"))])
         check(r.returncode == 0,
               f"{name}.c does not build on the host: " + r.stderr[:400])
+    ctr = td / "ctr-part"
 
     init = read(INSTALLER / "init.sh")
     # build-installer.sh substitutes these two tokens at build time.
@@ -231,16 +246,6 @@ with tempfile.TemporaryDirectory() as td:
               f"{name} still treats BLKRRPART failure as a warning")
 
     if have_disk_tools:
-        def sha256(path):
-            h = hashlib.sha256()
-            with open(path, "rb") as f:
-                while True:
-                    b = f.read(1 << 20)
-                    if not b:
-                        break
-                    h.update(b)
-            return h.hexdigest()
-
         SECTOR = 512
         P1 = 2048
         DISK_SECTORS = 512 * 2048

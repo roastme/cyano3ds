@@ -124,21 +124,22 @@ with tempfile.TemporaryDirectory() as td:
           and "/* [3ds] stop_machine: rcu_momentary_dyntick_idle after IRQ disable */" in stop,
           "stop_machine fix did not restrict rcu_momentary_dyntick_idle()")
 
-# Android logger ring: tail==size must wrap (>=), and an empty ring's head
-# must be rewound before tail wraps so no stale bytes are read as an entry.
+# Android logger ring: record/wrap/length guards must use >= so a record
+# touching the exact buffer size cannot wrap to offset 0 and be mistaken for
+# the empty state.  The end watermark preserves unread entries across wraps.
 logger = read(PORT / "kernel/drivers/staging/android/logger.c")
 check("if (reclen + sizeof(u32) >= LOGGER_BUFFER_SIZE)" in logger,
       "logger.c: record size guard does not reject an exact-size record")
-check(logger.count("if (log->tail + sizeof(u32) + reclen >= log->size)") == 1
-      and "if (log->tail + sizeof(u32) + reclen > log->size)" not in logger,
+check(logger.count("if (log->tail + entry_sz >= log->size)") == 1
+      and "if (log->tail + entry_sz > log->size)" not in logger,
       "logger.c: tail wrap check must use >=")
-check(logger.count("if (len + sizeof(u32) >= log->size)") == 2
-      and "if (len + sizeof(u32) > log->size)" not in logger,
+check(logger.count("len + sizeof(u32) >= log->size") == 2
+      and "len + sizeof(u32) > log->size" not in logger,
       "logger.c: both entry length guards must use >=")
 check("if (log->head == log->tail)" in logger
-      and "log->head = 0;" in logger
-      and "if (log->head < log->tail && log->head != 0) {" in logger,
-      "logger.c: wrap does not reset head on an empty ring")
+      and "log->head = log->tail = log->end = 0;" in logger
+      and "log->end - log->head" in logger,
+      "logger.c: wrap does not reset head/end on an empty ring or guard GET_LOG_LEN")
 
 # GPIO IRQ storm: level-triggered consumers must be accepted and the irq
 # domain must use handle_level_irq so IRQF_ONESHOT threaded handlers mask it.

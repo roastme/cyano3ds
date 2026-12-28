@@ -82,7 +82,7 @@ python3 "$REPO/port/scripts/fix-cm7-ime.py" "$CM7_DIR"
 # --- installd --------------------------------------------------------------
 # installd's dexopt child must keep root: a non-root dexopt SIGSEGVs on this
 # port (status 0x000b).  Source-only: applied here before the build.
-python3 "$REPO/port/scripts/fix-cm7-installd-dexopt-root.py" "$CM7_DIR"
+python3 "$REPO/port/scripts/fix-cm-installd-dexopt-root.py" "$CM7_DIR"
 
 # --- ThrottleService -------------------------------------------------------
 # getSubscriberId() in DataRecorder throws SecurityException while the phone

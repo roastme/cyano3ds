@@ -790,17 +790,11 @@ with tempfile.TemporaryDirectory() as td:
     run_expect_failure(["python3", str(SCRIPTS / "scan-cm-source.py"),
                         str(fresh), "cm5"])
 
-# --- apply-kernel-port.sh: phone-sleep inline patches ------------------------
-# The wakelock/RTC-alarm/I2C changes are inline heredocs rather than a
-# standalone script.  Extract the block and run it twice on a minimal fixture
-# carrying every anchor, exactly like apply-kernel-port.sh does on a kernel
-# tree; the second run must leave every file byte-identical.
-apply = read(SCRIPTS / "apply-kernel-port.sh")
-start = apply.find("# Phone-like sleep:")
-end = apply.find("# Cameras:", start)
-check(start >= 0 and end > start, "phone-sleep patch block missing from apply-kernel-port.sh")
-block = apply[start:end]
-py = block[block.find("<<'PY'") + len("<<'PY'"):block.rfind("\nPY")]
+# --- add-phone-sleep.py: phone-sleep idempotent patches --------------------
+# The wakelock/RTC-alarm/I2C changes live in port/scripts/add-phone-sleep.py.
+# Run it twice on a minimal fixture carrying every anchor, exactly like
+# apply-kernel-port.sh does on a kernel tree; the second run must leave every
+# file byte-identical.
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)
     write(root, "include/linux/suspend.h", "#endif /* _LINUX_SUSPEND_H */\n")
@@ -881,15 +875,7 @@ with tempfile.TemporaryDirectory() as td:
           "#include <linux/platform_device.h>\n"
           "static int ctr_spi_remove(struct platform_device *pdev)\n{\n}\n"
           "\t\t.name\t= DRIVER_NAME,\n")
-    digests = []
-    for attempt in (1, 2):
-        r = run(["python3", "-", str(root)], input=py, timeout=30)
-        check(r.returncode == 0,
-              f"phone-sleep patch block failed on run {attempt}: "
-              f"{r.stderr.strip() or r.stdout.strip()}")
-        digests.append(digest(root))
-    check(digests[0] == digests[1],
-          "phone-sleep patch block changed files on its second run")
+    run_twice("add-phone-sleep.py", root)
     s = (root / "drivers/platform/nintendo3ds/mcu/rtc.c").read_text()
     check(s.count("int ctr_rtc_set_alarm(") == 1 and
           "read_alarm = ctr_rtc_read_alarm" in s,
@@ -960,30 +946,22 @@ with tempfile.TemporaryDirectory() as td:
                  "\t\t\terror = pm_suspend(state);\n")
     main_txt = main_txt.replace(old_defer, "\t\terror = pm_suspend(state);\n")
     p_main.write_text(main_txt)
-    repaired = []
-    for attempt in (1, 2):
-        r = run(["python3", "-", str(root)], input=py, timeout=30)
-        check(r.returncode == 0,
-              f"phone-sleep repair failed on run {attempt}: "
-              f"{r.stderr.strip() or r.stdout.strip()}")
-        repaired.append(digest(root))
-    check(repaired[0] == repaired[1],
-          "phone-sleep repair changed files on its second run")
+    run_twice("add-phone-sleep.py", root)
     s = p_i2c.read_text()
     check("platform_get_resource(pdev" in s and
           "res->start == 0x10144000" in s and
           "res->start == 0x10148000" not in s and
           "strcmp(dev->of_node->name" not in s and "i2c@10144000" not in s,
-          "phone-sleep block did not repair the old ctr_i2c bus lookup")
+          "add-phone-sleep.py did not repair the old ctr_i2c bus lookup")
     check("err = platform_get_irq(pdev, 0);" in s,
-          "phone-sleep block did not restore the ctr_i2c platform_get_irq check")
+          "add-phone-sleep.py did not restore the ctr_i2c platform_get_irq check")
     s = p_susp.read_text()
     check("ctr_pm_defer_if_wakelock" in s and
           "ctr_pm_schedule_suspend_retry" in s,
-          "phone-sleep block did not repair the old suspend.h declarations")
+          "add-phone-sleep.py did not repair the old suspend.h declarations")
     s = p_main.read_text()
     check("ctr_pm_defer_if_wakelock()" in s,
-          "phone-sleep block did not repair the old state_store deferral")
+          "add-phone-sleep.py did not repair the old state_store deferral")
 
 # --- fix-pxi-notify-defer.py / fix-pxi-notify-always.py / fix-pxi-capture.py --
 # The three PXI scripts touch ctr_pxi.c and ctr_pxi.h in sequence.  A

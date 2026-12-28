@@ -1,0 +1,11 @@
+#!/bin/sh
+echo "pre-shutdown: flushing logs and /data" > /dev/kmsg 2>/dev/null
+for f in kmsg.log android-log.txt; do
+	[ -f /mnt/probe/$f ] || continue
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+done
+/bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
+sync
+echo "pre-shutdown: power off" > /dev/kmsg 2>/dev/null
+poweroff -f

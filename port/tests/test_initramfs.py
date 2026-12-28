@@ -33,9 +33,20 @@ if flavor != "cm6":
     # mkinitramfs.sh drops the diagnostic-only bench tools (including pcmtest)
     # from the CM6 rootfs to save RAM on the 128 MB Old 3DS.
     required.append("bin/pcmtest")
+required.extend(["bin/dataflush", "bin/presuspend", "bin/pre-shutdown", "bin/shutdown"])
 for f in required:
     check(f in files, f"initramfs lacks /{f}")
+for helper in ("bin/dataflush", "bin/presuspend", "bin/pre-shutdown", "bin/shutdown"):
+    if helper in files:
+        check(files[helper][1].startswith(b"#!/bin/sh"),
+              f"initramfs /{helper} is not a shell script")
+check(b"@@DATATAR@@" not in files.get("bin/dataflush", (0, b""))[1],
+      "initramfs /bin/dataflush has an unsubstituted @@DATATAR@@")
+check(b"data-on-ext4" in files.get("bin/dataflush", (0, b""))[1],
+      "initramfs /bin/dataflush lacks the ext4 early-exit check")
 init = norm(files.get("init", (0, b""))[1].decode(errors="replace"))
+check("/bin/dataflush" in init or "data-on-ext4" in init,
+      "initramfs /init does not mark ext4 mode for dataflush")
 for needle in ["/bin/presuspend", "/bin/pre-shutdown", "/bin/dataflush periodic",
                "/bin/logdump", "android-log.txt",
                "mount -o bind /mnt/sd /mnt/sdcard", "ctr_cam", "/bin/selftest",
@@ -68,6 +79,8 @@ else:
     check("debug.sf.nobootanimation=1" in prop,
           "initramfs default.prop lacks debug.sf.nobootanimation=1")
 for name, (mode, _) in files.items():
-    if name == "init" or name in ("bin/fakevold", "bin/pcmtest", "bin/selftest"):
+    if name == "init" or name in ("bin/fakevold", "bin/pcmtest", "bin/selftest",
+                                  "bin/dataflush", "bin/presuspend",
+                                  "bin/pre-shutdown", "bin/shutdown"):
         check(mode & 0o111, f"/{name} is not executable")
 done()

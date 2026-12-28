@@ -1,0 +1,74 @@
+#!/bin/sh
+BB=/bin/busybox
+OUT=/mnt/sd/android
+STATE=$OUT/@@DATATAR@@
+APPS=${STATE%.tar}-apps.tar
+RUN=/mnt/probe
+why=${1:-manual}
+# /data is a persistent ext4 filesystem; /bin/dataflush is the sync-only
+# version in ext4 mode and /mnt/probe/data-on-ext4 marks that mode.
+[ -e "$RUN/data-on-ext4" ] && { $BB sync; exit 0; }
+cd /data 2>/dev/null || exit 0
+[ -d "$OUT" ] || exit 0
+exec 9>>"$RUN/dataflush.lock"
+if [ "$why" = periodic ]; then
+	$BB flock -n 9 || exit 0
+else
+	# busybox flock has no -w: wait up to 60 s for a running save.
+	# The pre-suspend hook waits longer than this (120 s) plus the save
+	# itself, so a suspend never proceeds with this saver still queued.
+	i=0
+	until $BB flock -n 9; do
+		i=$((i + 1))
+		[ $i -ge 60 ] && exit 1
+		sleep 1
+	done
+fi
+# Flush pending writes before reading the tree: the tar below races
+# Android's own writes, and a sync at least settles what the filesystems
+# have already accepted.  (A file changed *during* the tar still has an
+# mtime newer than the stamp taken before it, so the next save rewrites
+# it; see save().)
+$BB sync
+# changed STAMP PATH...: something under PATH is newer than STAMP (or no STAMP)
+changed() {
+	stamp=$1; shift
+	[ -e "$stamp" ] || return 0
+	[ -n "$($BB find "$@" -newer "$stamp" 2>/dev/null | $BB head -n 1)" ]
+}
+# save TAR STAMP PATH...
+save() {
+	name=$1; stamp=$2; shift 2
+	changed "$stamp" "$@" || return 0
+	$BB touch "$stamp.new"
+	if $BB tar cf "$name.tmp" "$@" && $BB sync && $BB mv -f "$name.tmp" "$name"; then
+		$BB mv -f "$stamp.new" "$stamp"
+		echo "$($BB date +%H:%M:%S) $why: saved ${name##*/} ($($BB stat -c %s "$name") bytes)"
+	else
+		$BB rm -f "$name.tmp" "$stamp.new"
+		echo "$($BB date +%H:%M:%S) $why: FAILED to save ${name##*/}"
+		return 1
+	fi
+}
+rc=0
+set --
+for d in *; do
+	case "$d" in
+	'*'|app|app-private|dalvik-cache|lost+found) ;;
+	*) set -- "$@" "$d" ;;
+	esac
+done
+if [ $# -gt 0 ]; then
+	save "$STATE" "$RUN/dataflush-state.stamp" "$@" || rc=1
+fi
+# The state tar keeps the CM7 app dirs (app, app-private); if installed apps
+# lose libs after a reboot, read dataflush.log to see which tar was saved.
+set --
+for d in app app-private; do
+	[ -e "$d" ] && set -- "$@" "$d"
+done
+if [ $# -gt 0 ]; then
+	save "$APPS" "$RUN/dataflush-apps.stamp" "$@" || rc=1
+fi
+$BB sync
+exit $rc

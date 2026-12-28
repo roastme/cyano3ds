@@ -24,9 +24,15 @@ with tempfile.TemporaryDirectory() as td:
     check(r.returncode == 0, f"init.sh.in fails sh -n: {r.stderr[:300]}")
 
 # --- FAT-only data saver: run the real presuspend hook ------------------------
-hook = heredoc(init, "presuspend")
+hook = read(INITRAMFS_SRC / "bin/presuspend")
 
-if have("busybox") and hook:
+# sh -n on all tracked initramfs/bin scripts
+for name in ("dataflush.in", "presuspend", "pre-shutdown", "shutdown"):
+    p = INITRAMFS_SRC / "bin" / name
+    r = run(["busybox", "sh", "-n", str(p)] if have("busybox") else ["sh", "-n", str(p)])
+    check(r.returncode == 0, f"{name} fails sh -n: {r.stderr[:300]}")
+
+if have("busybox"):
     with tempfile.TemporaryDirectory() as td:
         td = pathlib.Path(td)
         (td / "probe").mkdir()

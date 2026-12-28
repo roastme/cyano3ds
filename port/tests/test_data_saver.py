@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """/data persistence: run the real /bin/dataflush on the host.
 
-/data is a tmpfs; /bin/dataflush (defined in port/initramfs/init.sh.in, packed
-as /init by mkinitramfs.sh) saves it to the card as two tars, only when
-something changed:
+/data is a tmpfs; /bin/dataflush (packed from port/initramfs/bin/dataflush.in
+by mkinitramfs.sh) saves it to the card as two tars, only when something
+changed:
   android/data-cm7.tar       everything but app packages and dex caches
   android/data-cm7-apps.tar  /data/app + /data/app-private
 
-This extracts the script from the tracked /init template, points its paths at
-a temp directory and runs it with the host's busybox (the same 1.36.1 the
-initramfs uses), so every check here is about what the script writes, not
-about how the script reads.  Non-periodic reasons (lid-close, presuspend,
-shutdown) take the same waiting flock path.
+This reads the tracked template directly, points its paths at a temp directory
+and runs it with the host's busybox (the same 1.36.1 the initramfs uses), so
+every check here is about what the script writes, not about how the script
+reads.  Non-periodic reasons (lid-close, presuspend, shutdown) take the same
+waiting flock path.  The data-on-ext4 marker makes it a sync-only no-op.
 """
 import os
 import subprocess
@@ -23,12 +23,9 @@ from t3ds import *
 if not have("busybox"):
     skip("no host busybox")
 
-init = read(INITRAMFS_SRC / "init.sh.in")
-# /init defines two /bin/dataflush scripts: the ext4 no-op first and the
-# FAT/tmpfs tar saver second.  Select the one with the tar-save script.
-script = heredoc(init, "dataflush", contains="@@DATATAR@@")
-check(script is not None, "init.sh.in has no non-ext4 dataflush heredoc")
-if script is None:
+script = read(INITRAMFS_SRC / "bin/dataflush.in")
+check("@@DATATAR@@" in script, "dataflush.in lacks the @@DATATAR@@ placeholder")
+if "@@DATATAR@@" not in script:
     done()
 script = script.replace("@@DATATAR@@", "data-cm7.tar")
 
@@ -108,4 +105,18 @@ with tempfile.TemporaryDirectory() as td:
     o4 = go()
     check("saved data-cm7-apps.tar" in o4, "uninstalling an app did not rewrite the apps tar: " + o4)
     check(not list(out.glob("*.tmp")), "a .tmp archive was left behind")
+
+    # ext4 mode: /init creates /mnt/probe/data-on-ext4 and the packed
+    # dataflush.in syncs and exits early without writing any tar or lock.
+    marker = runp / "data-on-ext4"
+    marker.write_text("")
+    before = {p.name: p.stat().st_mtime_ns for p in out.iterdir()}
+    lock = runp / "dataflush.lock"
+    lock_before = lock.stat().st_mtime_ns if lock.exists() else None
+    o7 = go("shutdown")
+    check(o7.strip() == "", "ext4-mode dataflush printed a save message: " + o7)
+    check({p.name: p.stat().st_mtime_ns for p in out.iterdir()} == before,
+          "ext4-mode dataflush wrote/replaced a tar")
+    check((lock.stat().st_mtime_ns if lock.exists() else None) == lock_before,
+          "ext4-mode dataflush created a lock before the early exit")
 done()

@@ -1,0 +1,56 @@
+#!/bin/sh
+echo "shutdown: requested" > /dev/kmsg 2>/dev/null
+# 1. let Android save state (best effort; the system may already be down)
+if [ -x /system/bin/am ]; then
+	/bin/timeout 30 /system/bin/am broadcast \
+		-a android.intent.action.ACTION_SHUTDOWN >/dev/null 2>&1
+fi
+sleep 2
+# 2. Flush tmpfs logs to the card BEFORE stopping the loggers (kmsgdump,
+#    logdump, the flusher): killing them first loses buffered shutdown tail
+#    lines.  tmp+rename, matching /bin/pre-shutdown.
+for f in kmsg.log android-log.txt kmsgdump.log; do
+	[ -f /mnt/probe/$f ] || continue
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+done
+# 3. Build the ancestor skip list (self, parent, ..., PID 1) so powerkey
+#    (grandparent via `sh -c /bin/shutdown`) and any intermediate shell are
+#    never killed by the stop loop below.
+SKIP="1 $$"
+p=$PPID
+while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ]; do
+	case " $SKIP " in *" $p "*) break ;; esac
+	SKIP="$SKIP $p"
+	if [ -r /proc/$p/status ]; then
+		p=$(awk '/^PPid:/ {print $2; exit}' /proc/$p/status 2>/dev/null)
+	elif [ -r /proc/$p/stat ]; then
+		# comm is parenthesised and may contain spaces; PPid is field 4 after it.
+		p=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | awk '{print $2; exit}')
+	else
+		break
+	fi
+done
+# 4. stop Android: SIGTERM, then SIGKILL.  Never PID 1 or any ancestor of
+#    this script (in particular powerkey, its caller's fallback poweroff).
+for sig in TERM KILL; do
+	for proc in /proc/[0-9]*; do
+		pid=${proc#/proc/}
+		case " $SKIP " in *" $pid "*) continue ;; esac
+		kill -$sig "$pid" 2>/dev/null
+	done
+	[ "$sig" = TERM ] && sleep 2
+done
+# 5. copy any last tmpfs logs written during shutdown (tmp+rename)
+for f in kmsg.log android-log.txt kmsgdump.log; do
+	[ -f /mnt/probe/$f ] || continue
+	cp /mnt/probe/$f /mnt/sd/CYANO3DS/.$f.$$.tmp 2>/dev/null && \
+		mv -f /mnt/sd/CYANO3DS/.$f.$$.tmp /mnt/sd/CYANO3DS/$f 2>/dev/null
+done
+# 6. persist /data and flush the card
+[ -x /bin/dataflush ] && /bin/dataflush shutdown >> /mnt/sd/CYANO3DS/dataflush.log 2>&1
+sync
+sleep 1
+# 7. power off (kernel pm_power_off -> MCU)
+echo "shutdown: power off" > /dev/kmsg 2>/dev/null
+poweroff -f

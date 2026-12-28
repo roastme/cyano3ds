@@ -301,7 +301,8 @@ arm-linux-gnueabi-gcc -static -O2 -Wall \
 install -m 755 "$PORT/userland/tests/selftest.sh" "$ROOT/bin/selftest"
 # fakevold: answers MountService in place of vold (the card is ours)
 arm-linux-gnueabi-gcc -static -O2 -Wall -D_FILE_OFFSET_BITS=64 \
-	-o "$ROOT/bin/fakevold" "$PORT/userland/storage/fakevold.c"
+	-o "$ROOT/bin/fakevold" "$PORT/userland/storage/fakevold.c" \
+	"$PORT/userland/storage/md5.c"
 # pcmtest: record from (or play to) the ALSA PCM through the raw ioctls, so
 # the microphone stream can be checked without alsa-lib or Android.
 arm-linux-gnueabi-gcc -static -O2 -Wall \
@@ -481,6 +482,17 @@ fi
 say "/init"
 # ---------------------------------------------------------------------------
 install -m 755 "$PORT/initramfs/init.sh.in" "$ROOT/init"
+
+# /bin/dataflush, /bin/presuspend, /bin/pre-shutdown and /bin/shutdown are
+# tracked files under port/initramfs/bin/ (no boot-time heredocs in /init).
+# dataflush.in is the single template for both FAT/tmpfs and ext4: in ext4
+# mode /init creates /mnt/probe/data-on-ext4 and the script syncs and exits
+# early, so no build-time or boot-time rewrite is needed.
+install -m 755 "$PORT/initramfs/bin/dataflush.in" "$ROOT/bin/dataflush"
+sed -i "s/@@DATATAR@@/$DATATAR/g" "$ROOT/bin/dataflush"
+install -m 755 "$PORT/initramfs/bin/presuspend" "$ROOT/bin/presuspend"
+install -m 755 "$PORT/initramfs/bin/pre-shutdown" "$ROOT/bin/pre-shutdown"
+install -m 755 "$PORT/initramfs/bin/shutdown" "$ROOT/bin/shutdown"
 
 # /init is a tracked template (port/initramfs/init.sh.in), not a heredoc, so
 # the boot-time shell variables stay literal at build time.  The userspace

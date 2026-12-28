@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory() as td:
     td = pathlib.Path(td)
     exe = td / "fakevold"
     r = run(["gcc", "-O2", "-Wall", "-Werror", "-D_FILE_OFFSET_BITS=64",
-             "-o", str(exe), str(USERLAND / "storage/fakevold.c")])
+             "-o", str(exe), str(USERLAND / "storage/fakevold.c"),
+             str(USERLAND / "storage/md5.c")])
     check(r.returncode == 0, "fakevold.c does not build: " + r.stderr[:400])
     if r.returncode == 0:
         path = str(td / "vold")

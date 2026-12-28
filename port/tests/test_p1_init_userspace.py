@@ -16,6 +16,10 @@ lateprobe = read(INITRAMFS_SRC / "bin/lateprobe")
 appwatch = read(INITRAMFS_SRC / "bin/appwatch")
 wrapper = read(INITRAMFS_SRC / "bin/dhcpcd_wlan0.sh")
 hook = read(INITRAMFS_SRC / "bin/dhcpcd-hook.sh")
+dataflush = read(INITRAMFS_SRC / "bin/dataflush.in")
+presuspend = read(INITRAMFS_SRC / "bin/presuspend")
+pre_shutdown = read(INITRAMFS_SRC / "bin/pre-shutdown")
+shutdown = read(INITRAMFS_SRC / "bin/shutdown")
 mkinit = read(SCRIPTS / "mkinitramfs.sh")
 
 runner = ["busybox", "sh"] if have("busybox") else ["sh"]
@@ -29,8 +33,25 @@ def sh_n(path_text, name):
 
 for name, text in [("init.sh.in", init), ("memguard", memguard), ("heartbeat", heartbeat),
                    ("lateprobe", lateprobe), ("appwatch", appwatch),
-                   ("dhcpcd_wlan0.sh", wrapper), ("dhcpcd-hook.sh", hook)]:
+                   ("dhcpcd_wlan0.sh", wrapper), ("dhcpcd-hook.sh", hook),
+                   ("dataflush.in", dataflush), ("presuspend", presuspend),
+                   ("pre-shutdown", pre_shutdown), ("shutdown", shutdown)]:
     sh_n(text, name)
+
+# The four boot-time helpers are tracked files, not heredocs in /init, and are
+# installed into the initramfs by mkinitramfs.sh.
+for name in ("dataflush.in", "presuspend", "pre-shutdown", "shutdown"):
+    check((INITRAMFS_SRC / "bin" / name).is_file(), f"missing tracked bin/{name}")
+    check(f'"$PORT/initramfs/bin/{name}"' in mkinit,
+          f"mkinitramfs.sh does not install bin/{name}")
+for line in mkinit.splitlines():
+    if "initramfs/bin/" in line and "install -m 755" in line:
+        check("\"$ROOT/bin/" in line, f"mkinitramfs.sh install line lacks $ROOT/bin/: {line}")
+check('s/@@DATATAR@@/$DATATAR/g' in mkinit and '"$ROOT/bin/dataflush"' in mkinit,
+      "mkinitramfs.sh does not substitute @@DATATAR@@ in /bin/dataflush")
+check("cat > /bin/dataflush" not in init and "cat > /bin/presuspend" not in init and
+      "cat > /bin/pre-shutdown" not in init and "cat > /bin/shutdown" not in init,
+      "init.sh.in still defines boot-time heredocs for the data-saver scripts")
 
 # --- numeric card flags are validated ----------------------------------------
 

@@ -121,7 +121,7 @@ say "9/12 installd: dexopt child keeps root (ext4 /data pre-dexopt skip)"
 # A non-root dexopt SIGSEGVs on this port.  With a persistent ext4 /data the
 # boot init may skip its root pre-dexopt, but only once installd's own dexopt
 # works; the device tree also ships the marker the init looks for.
-python3 "$REPO/port/scripts/fix-cm6-installd-dexopt-root.py" "$CM6_DIR"
+python3 "$REPO/port/scripts/fix-cm-installd-dexopt-root.py" "$CM6_DIR"
 
 say "10/12 packages.xml timestamp compatibility"
 # A CM7 -> CM6 card keeps /data, and CM7's packages.xml lacks Froyo's ts=

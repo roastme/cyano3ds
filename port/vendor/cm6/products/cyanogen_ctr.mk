@@ -5,7 +5,7 @@
 
 $(call inherit-product, device/nintendo/ctr/ctr.mk)
 
-# Marks installd's dexopt-child-keeps-root patch (fix-cm6-installd-dexopt-root.py)
+# Marks installd's dexopt-child-keeps-root patch (fix-cm-installd-dexopt-root.py)
 # as present, so the boot init may skip its root pre-dexopt on ext4 /data.
 PRODUCT_COPY_FILES += \
     device/nintendo/ctr/cyano3ds-installd-dexopt-root:system/etc/cyano3ds-installd-dexopt-root
