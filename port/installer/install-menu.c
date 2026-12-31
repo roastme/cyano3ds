@@ -35,6 +35,7 @@
  *   install-menu --ask-wipe MIB [--info LINE]... [--timeout SEC]
  *   install-menu --ask-recreate MIB [--info LINE]... [--timeout SEC]
  *   install-menu --ask-delete [--info LINE]... [--timeout SEC]
+ *   install-menu --ask-downgrade OLD NEW [--info LINE]... [--timeout SEC]
  *   install-menu --pause [--timeout SEC]
  */
 
@@ -462,6 +463,35 @@ static int ask_confirm(int kind, int mib, int timeout)
 	return run_menu(&m, timeout);
 }
 
+/* Switching from a newer Android release to an older one (CM7 API 10 ->
+ * CM6 API 8) makes the existing /data incompatible, so the installer must
+ * wipe it.  This is destructive: default to cancel, B cancels, and a timeout
+ * always cancels. */
+static int ask_downgrade(int old_api, int new_api, int timeout)
+{
+	struct menu_spec m;
+	char line0[64], line1[64];
+
+	memset(&m, 0, sizeof(m));
+	m.title = "WARNING: Android downgrade";
+	snprintf(line0, sizeof(line0), "Installed Android: API %d", old_api);
+	snprintf(line1, sizeof(line1), "Card release: API %d (older)", new_api);
+	m.body[m.nbody++] = line0;
+	m.body[m.nbody++] = line1;
+	m.body[m.nbody++] = "Downgrading ERASES ALL /data!";
+	m.body[m.nbody++] = "Apps, settings and saves are lost.";
+	m.labels[0] = "Cancel (keep current /data)";
+	m.values[0] = "cancel";
+	m.labels[1] = "Erase /data and downgrade";
+	m.values[1] = "downgrade";
+	m.nitems = 2;
+	m.initial_sel = 0;
+	m.on_b = "cancel";
+	m.on_timeout = "cancel";
+	m.footer = "UP/DOWN move  A=select  B=cancel";
+	return run_menu(&m, timeout);
+}
+
 /* Wait for a button press without clearing the screen, so the user can read
  * action output before returning to a menu. */
 static int ask_pause(int timeout)
@@ -513,6 +543,8 @@ static int usage(void)
 		"[--info LINE]... [--timeout SEC]\n"
 		"       install-menu --ask-wipe|--ask-recreate MIB "
 		"[--info LINE]... [--timeout SEC]\n"
+		"       install-menu --ask-downgrade OLD_API NEW_API "
+		"[--info LINE]... [--timeout SEC]\n"
 		"       install-menu --pause [--timeout SEC]\n");
 	return 2;
 }
@@ -523,9 +555,11 @@ int main(int argc, char **argv)
 	int a, timeout = 30, mode = 0, ask_install_mib = 0;
 	int update = 0, skip_verify = 0, from_main = 0;
 	int confirm_mib = 0, confirm_kind = C_REFRESH;
+	int downgrade_old = 0, downgrade_new = 0;
 
 	/* mode: 0 = size list, 1 = ask-verify, 2 = ask-install, 3 = ask-mode,
-	 *       4 = partmgr actions, 5 = destructive confirmation, 6 = pause. */
+	 *       4 = partmgr actions, 5 = destructive confirmation, 6 = pause,
+	 *       7 = ask-downgrade. */
 	for (a = 1; a < argc; a++) {
 		if (!strcmp(argv[a], "--ask-verify")) {
 			mode = 1;
@@ -559,6 +593,13 @@ int main(int argc, char **argv)
 		} else if (!strcmp(argv[a], "--ask-delete")) {
 			mode = 5;
 			confirm_kind = C_DELETE;
+		} else if (!strcmp(argv[a], "--ask-downgrade")) {
+			if (a + 2 >= argc ||
+			    (downgrade_old = parse_pos_int(argv[a + 1])) < 0 ||
+			    (downgrade_new = parse_pos_int(argv[a + 2])) < 0)
+				return usage();
+			mode = 7;
+			a += 2;
 		} else if (!strcmp(argv[a], "--pause")) {
 			mode = 6;
 		} else if (!strcmp(argv[a], "--update")) {
@@ -610,6 +651,8 @@ int main(int argc, char **argv)
 		return ask_confirm(confirm_kind, confirm_mib, timeout);
 	if (mode == 6)
 		return ask_pause(timeout);
+	if (mode == 7)
+		return ask_downgrade(downgrade_old, downgrade_new, timeout);
 
 	return ask_size(size, n, def, timeout);
 }

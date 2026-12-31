@@ -486,7 +486,9 @@ offered size and a `SHA256SUMS` the installer asks to check before it writes
 anything (A checks, B skips, no key checks).  Nothing is written before an
 explicit A on the `Install Android on this card?` question; B or a timeout
 cancels with the card unchanged (`CYANO3DS/install-yes` skips it for
-automation).  The normal `Cyano3DS.firm` and
+automation).  A CM7 to CM6 downgrade asks a separate
+`WARNING: Android downgrade` question before erasing the incompatible
+`/data`; it defaults to cancel (`CYANO3DS/install-yes` also accepts that wipe).  The normal `Cyano3DS.firm` and
 `linux/initramfs.cpio.gz` are not
 needed to boot the installer; it loads `installer/initramfs.cpio.gz`.  See
 [INSTALL.md](INSTALL.md#required-the-ext4-partition).

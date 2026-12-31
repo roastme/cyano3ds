@@ -158,7 +158,14 @@ cache and all settings are read from the card, so the boot is much shorter
 and nothing is re-run.
 
 The installer is re-runnable.  It keeps an existing `/data` and refreshes
-`/system`; it never moves FAT file data.  It needs roughly the chosen ext4
+`/system`; it never moves FAT file data.  The one exception is switching to
+an older Android release (CM7 API 10 to CM6 API 8): the existing `/data` is
+incompatible, so before replacing anything the installer shows a
+`WARNING: Android downgrade` question.  Choosing `Erase /data and downgrade`
+wipes `/data` (apps, settings and saves are lost); the default, B, or a
+timeout cancels and leaves the card unchanged.  Same-SDK refreshes and
+upgrades keep `/data`.  `CYANO3DS/install-yes` accepts the wipe for
+automation.  It needs roughly the chosen ext4
 size plus 512 MiB of free card space (~1.1 GiB for the CM7 default, ~0.9 GiB
 for CM6) and leaves at least 512 MiB free in FAT.  On a re-run the existing
 partition keeps its size.  If it cannot satisfy that, it changes nothing and

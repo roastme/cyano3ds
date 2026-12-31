@@ -74,6 +74,16 @@ with tempfile.TemporaryDirectory() as td:
         check(pos_install < pos_part, "install confirmation is not before ctr-part")
         check(pos_verify < pos_part, "checksum prompt is not before ctr-part")
         check(pos_verify_files < pos_part, "checksum verification is not before ctr-part")
+    # The CM7->CM6 downgrade warning must ask before /system or /data is
+    # replaced, so declining leaves the card untouched.
+    pos_downgrade = init.find("--ask-downgrade")
+    pos_rm_system = init.find("rm -rf /mnt/ext4/system")
+    pos_rm_data = init.find("rm -rf /mnt/ext4/data")
+    check(min(pos_downgrade, pos_rm_system, pos_rm_data) >= 0,
+          "installer lost the downgrade prompt or the /system//data wipe")
+    if min(pos_downgrade, pos_rm_system, pos_rm_data) >= 0:
+        check(pos_downgrade < pos_rm_system and pos_downgrade < pos_rm_data,
+              "downgrade prompt is not before the destructive /system//data wipe")
 
     # build-installer.sh must read the system image from the chosen out-dir.
     bi = read(SCRIPTS / "build-installer.sh")
@@ -213,6 +223,7 @@ with tempfile.TemporaryDirectory() as td:
         (["--ask-wipe", "512"], "cancel"),
         (["--ask-recreate", "512"], "cancel"),
         (["--ask-delete"], "cancel"),
+        (["--ask-downgrade", "10", "8"], "cancel"),
         (["--pause"], "ok"),
     ):
         r = run([str(menu), "--timeout", "1"] + args)
@@ -232,6 +243,10 @@ with tempfile.TemporaryDirectory() as td:
         ["--ask-wipe"],
         ["--ask-recreate"],
         ["--ask-install"],
+        ["--ask-downgrade"],
+        ["--ask-downgrade", "10"],
+        ["--ask-downgrade", "10", "abc"],
+        ["--ask-downgrade", "0", "8"],
         ["--info"],
         ["--timeout", "0", "--ask-mode"],
         ["--timeout", "abc", "--ask-mode"],
@@ -587,6 +602,7 @@ with tempfile.TemporaryDirectory() as td:
                          'fi\n'
                          'exit "${CTR_RC:-0}"\n')
     menu_bin = write_stub("stub-menu",
+                          'echo "MENU: $*" >> "$CALLLOG"\n'
                           'case "$1" in\n'
                           '  --default) echo "${MENU_SIZE:-256}" ;;\n'
                           '  *) echo "${MENU_ANS:-cancel}" ;;\n'
@@ -643,6 +659,7 @@ with tempfile.TemporaryDirectory() as td:
                         + pm_block + "\n" + commands)
         env = dict(applet_env)
         env.update(
+            PM_MODE="1",
             SD=str(pmsd), MNT=str(pmmnt), SYS_BLOCK=str(pmsys),
             PM_TMP=str(pmtmp), CPU_ONLINE=str(pmroot / "cpu-online"),
             PART2_FILE=str(pmroot / "vda2"),
@@ -703,7 +720,7 @@ with tempfile.TemporaryDirectory() as td:
     old_prop = pmmnt / "ext4/system/build.prop"
     new_prop = pmmnt / "system/build.prop"
 
-    def sdk_refresh(old_sdk, new_sdk, name):
+    def sdk_refresh(old_sdk, new_sdk, name, menu_ans=None):
         (old_prop.parent).mkdir(parents=True, exist_ok=True)
         (old_prop).write_text(
             "ro.build.version.release=2.3.7\n"
@@ -713,7 +730,8 @@ with tempfile.TemporaryDirectory() as td:
             + (f"ro.build.version.sdk={new_sdk}\n" if new_sdk is not None else ""))
         (old_data).mkdir(parents=True, exist_ok=True)
         (old_data / "marker").write_text("old-data")
-        r = pm_harness('refresh_system; echo RC=$?\n', name)
+        extra = {"MENU_ANS": menu_ans} if menu_ans is not None else None
+        r = pm_harness('refresh_system; echo RC=$?\n', name, extra_env=extra)
         kept = (old_data / "marker").is_file()
         return r, kept
 
@@ -729,14 +747,43 @@ with tempfile.TemporaryDirectory() as td:
           "SDK downgrade" not in r.stdout,
           "SDK upgrade did not keep /data: " + r.stdout + r.stderr)
 
-    r, kept = sdk_refresh(10, 8, "refresh-sdk-downgrade.sh")
+    # A downgrade must ask the user (destructive, default/timeout cancel):
+    # declining cancels with the card unchanged and /data intact.
+    r, kept = sdk_refresh(10, 8, "refresh-sdk-downgrade-cancel.sh", "cancel")
+    calllog = (pmroot / "calls.log").read_text()
+    check(r.returncode == 0 and "RC=2" in r.stdout and kept and
+          "MENU: --ask-downgrade 10 8" in calllog and
+          "cancelled at the downgrade warning" in r.stdout and
+          "wiping incompatible /data" not in r.stdout,
+          "SDK downgrade cancel did not keep /data: "
+          + r.stdout + r.stderr + calllog)
+    check(str(pmmnt / "ext4") not in (pmroot / "mounts").read_text(),
+          "SDK downgrade cancel left a mount behind: "
+          + (pmroot / "mounts").read_text())
+
+    r, kept = sdk_refresh(10, 8, "refresh-sdk-downgrade.sh", "downgrade")
+    calllog = (pmroot / "calls.log").read_text()
     check(r.returncode == 0 and "RC=0" in r.stdout and not kept and
+          "MENU: --ask-downgrade 10 8" in calllog and
           "WARNING: Android SDK downgrade (API 10 -> 8); wiping incompatible /data" in r.stdout and
           (old_data).is_dir(),
-          "SDK downgrade did not wipe and recreate /data: " + r.stdout + r.stderr)
+          "SDK downgrade did not wipe and recreate /data: "
+          + r.stdout + r.stderr + calllog)
     check(str(pmmnt / "ext4") not in (pmroot / "mounts").read_text(),
           "SDK downgrade refresh_system left a mount behind: "
           + (pmroot / "mounts").read_text())
+
+    # Automated installs (CYANO3DS/install-yes) accept the wipe without a
+    # menu prompt, but still log the downgrade warning.
+    (pmsd / "CYANO3DS/install-yes").write_text("")
+    r, kept = sdk_refresh(10, 8, "refresh-sdk-downgrade-yes.sh", "cancel")
+    calllog = (pmroot / "calls.log").read_text()
+    (pmsd / "CYANO3DS/install-yes").unlink()
+    check(r.returncode == 0 and "RC=0" in r.stdout and not kept and
+          "CYANO3DS/install-yes present; accepting the /data wipe" in r.stdout and
+          "MENU: --ask-downgrade" not in calllog,
+          "install-yes SDK downgrade did not wipe /data: "
+          + r.stdout + r.stderr + calllog)
 
     # A missing or non-numeric SDK in either build.prop must preserve /data.
     for old_sdk, new_sdk, name in ((None, 8, "refresh-sdk-no-old.sh"),

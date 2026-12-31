@@ -29,7 +29,8 @@
 #
 # Card files that skip the interactive bits:
 #   CYANO3DS/install-size        number of MiB, used instead of the menu
-#   CYANO3DS/install-yes         install without the A/B confirmation
+#   CYANO3DS/install-yes         install without the A/B confirmation (also
+#                                accepts the downgrade /data-wipe warning)
 #   CYANO3DS/install-skip-verify do not check SHA256SUMS (bring-up only)
 #   CYANO3DS/install-full-write  write every byte of the image, not just
 #                                the non-zero blocks
@@ -533,6 +534,29 @@ refresh_system()
 		/mnt/system/build.prop 2>/dev/null | head -n 1)
 	case "$OLD_SDK" in ''|*[!0-9]*) OLD_SDK="" ;; esac
 	case "$NEW_SDK" in ''|*[!0-9]*) NEW_SDK="" ;; esac
+	DOWNGRADE=0
+	if [ -d /mnt/ext4/data ] && [ -n "$OLD_SDK" ] && [ -n "$NEW_SDK" ] && \
+	   [ "$NEW_SDK" -lt "$OLD_SDK" ]; then
+		DOWNGRADE=1
+		say "WARNING: Android SDK downgrade (API $OLD_SDK -> $NEW_SDK) will erase /data"
+		if [ -e /mnt/sd/CYANO3DS/install-yes ]; then
+			say "CYANO3DS/install-yes present; accepting the /data wipe"
+		else
+			ANS=$(/bin/install-menu --ask-downgrade "$OLD_SDK" "$NEW_SDK" \
+				--timeout 60)
+			if [ "$ANS" != downgrade ]; then
+				unmount_ext4
+				say "cancelled at the downgrade warning; the card was not changed"
+				[ "$PM_MODE" = 1 ] && return 2
+				say "powering off in 5 s"
+				for i in 5 4 3 2 1; do
+					/bin/install-progress countdown "$i"
+					sleep 1
+				done
+				do_poweroff
+			fi
+		fi
+	fi
 	SYS_TOTAL=$(/bin/install-progress size /mnt/system 2>/dev/null)
 	step "copying /system into the ext4 partition ($(( ${SYS_TOTAL:-0} / 1048576 )) MiB)"
 	rm -rf /mnt/ext4/system
@@ -550,8 +574,7 @@ refresh_system()
 		|| refresh_die "/system/bin/app_process is missing after the copy"
 
 	step "/data"
-	if [ -d /mnt/ext4/data ] && [ -n "$OLD_SDK" ] && [ -n "$NEW_SDK" ] && \
-	   [ "$NEW_SDK" -lt "$OLD_SDK" ]; then
+	if [ "$DOWNGRADE" = 1 ]; then
 		say "WARNING: Android SDK downgrade (API $OLD_SDK -> $NEW_SDK); wiping incompatible /data"
 		rm -rf /mnt/ext4/data
 	fi
@@ -663,6 +686,8 @@ pm_action_refresh()
 	IMG=""
 	verify_write_inputs
 	refresh_system
+	RC=$?
+	[ "$RC" -eq 0 ] || return "$RC"
 	install_prod_initramfs
 	say "refresh complete; /data kept"
 }
@@ -678,6 +703,8 @@ pm_action_wipe()
 	unmount_ext4 || die "$PART2 is still mounted; refusing to wipe ext4"
 	write_ext4_image
 	refresh_system
+	RC=$?
+	[ "$RC" -eq 0 ] || return "$RC"
 	install_prod_initramfs
 	say "wipe complete; /system refreshed and /data reset"
 }
@@ -726,6 +753,8 @@ pm_action_recreate()
 	remount_sd_flush_log /mnt/sd/CYANO3DS/partmgr.log
 	write_ext4_image
 	refresh_system
+	RC=$?
+	[ "$RC" -eq 0 ] || return "$RC"
 	install_prod_initramfs
 	say "recreate complete; ext4 is ${SIZE} MiB"
 }
@@ -1200,6 +1229,11 @@ fi
 #        /data (seeded on a fresh install, kept on a reinstall).
 # --------------------------------------------------------------------------
 refresh_system
+RC=$?
+if [ "$RC" -ne 0 ]; then
+	say "refresh cancelled (rc=$RC); the card was not changed"
+	do_poweroff
+fi
 
 # --------------------------------------------------------------------------
 # 5. The normal boot stage.  The installer FIRM loads its own initramfs from
