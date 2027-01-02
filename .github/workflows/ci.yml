@@ -106,6 +106,15 @@ jobs:
           service media /system/bin/mediaserver
           service dhcpcd_wlan0 /system/bin/dhcpcd
           service dhcpcd /system/bin/dhcpcd
+          service adbd /sbin/adbd
+              disabled
+              user root
+          on property:service.adb.tcp.port=5555
+              start adbd
+          on property:service.adb.tcp.port=0
+              stop adbd
+          on property:service.adb.tcp.port=-1
+              stop adbd
           EOF
           # Wireless ADB: mkinitramfs.sh hard-requires $AD/adbd for CM7.
           cat > out/cm7-init/adbd <<'EOF'

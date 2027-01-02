@@ -136,7 +136,7 @@ echo "    libcameraservice.so carries the in-tree camera HAL markers"
 	echo "error: build ramdisk lacks sbin/adbd (wireless ADB not built?)" >&2
 	apply_hint
 	exit 1; }
-for marker in N3DS_ADBD_TCP_READY sys.adb.tcp.ready; do
+for marker in N3DS_ADBD_TCP_LISTENING N3DS_ADBD_TCP_BIND_FAILED sys.adb.tcp.ready; do
 	grep -a -q -F "$marker" "$RAMDISK/sbin/adbd" || {
 		echo "error: sbin/adbd lacks the '$marker' marker (fix-cm-adbd.py not applied/rebuilt?)" >&2
 		apply_hint
