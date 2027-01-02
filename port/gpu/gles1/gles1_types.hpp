@@ -429,6 +429,11 @@ void glDrawElements(GLenum mode, GLsizei count, GLenum type, const GLvoid* indic
 void glDrawTexiOES(GLint x, GLint y, GLint z, GLint width, GLint height);
 void glDrawTexfOES(GLfloat x, GLfloat y, GLfloat z, GLfloat width, GLfloat height);
 void glReadPixels(GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, GLvoid* pixels);
+void glActiveTexture(GLenum texture); /* defined in gles1_api.cpp */
+void glClientActiveTexture(GLenum texture);
+void glStencilFunc(GLenum func, GLint ref, GLuint mask); /* defined in gles1_api.cpp */
+void glStencilOp(GLenum fail, GLenum zfail, GLenum zpass);
+void glStencilMask(GLuint mask);
 void glGenTextures(GLsizei n, GLuint* textures);
 void glDeleteTextures(GLsizei n, const GLuint* textures);
 void glBindTexture(GLenum target, GLuint texture);

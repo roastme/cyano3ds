@@ -44,6 +44,7 @@ struct Framebuffer {
     GLuint depthTex = 0; GLuint stencilTex = 0;
     GLuint colorRb = 0, depthRb = 0, stencilRb = 0;
     Target target{}; bool hasTarget = false;
+    Target ownedDepth{}; bool ownedAllocated = false; // depth alloc made by rebuildFbo itself; the ONLY target memory rebuild may free (attachments belong to textures/renderbuffers)
 };
 
 struct Light {

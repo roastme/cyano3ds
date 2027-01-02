@@ -31,7 +31,7 @@ bool validCap(GLenum cap) {
     switch (cap) { case GL_DEPTH_TEST: case GL_BLEND: case GL_SCISSOR_TEST: case GL_CULL_FACE: case GL_DITHER:
         case GL_POLYGON_OFFSET_FILL: case GL_LIGHTING: case GL_TEXTURE_2D: case GL_ALPHA_TEST: case GL_FOG:
         case GL_LOGIC_OP: case GL_STENCIL_TEST: case GL_DEPTH_WRITEMASK: case GL_COLOR_WRITEMASK: case GL_MULTISAMPLE:
-        case GL_POINT_SPRITE_OES: return true; default: return false; }
+        case GL_POINT_SPRITE_OES: case GL_COLOR_MATERIAL: return true; default: return false; }
 }
 bool isLightCap(GLenum cap, unsigned* n) { if (cap >= GL_LIGHT0 && cap <= GL_LIGHT7) { *n = cap - GL_LIGHT0; return true; } return false; }
 void touchTex(Context* c) { if (c) c->texDirty = true; }
@@ -85,7 +85,7 @@ void glEnable(GLenum cap) {
         case GL_SCISSOR_TEST: c->enScissor = true; break; case GL_CULL_FACE: c->enCull = true; break;
         case GL_DITHER: c->enDither = true; break; case GL_POLYGON_OFFSET_FILL: c->enPolyOffset = true; break;
         case GL_LIGHTING: c->enLighting = true; break; case GL_TEXTURE_2D: { c->texEnabled[c->activeUnit] = true; c->enTexture2D = true; } break;
-        case GL_ALPHA_TEST: c->enAlphaTest = true; break; case GL_FOG: c->enFog = true; break;
+        case GL_ALPHA_TEST: c->enAlphaTest = true; break; case GL_COLOR_MATERIAL: c->colorMaterial = true; break; case GL_FOG: c->enFog = true; break;
         case GL_LOGIC_OP: c->enLogicOp = true; break; case GL_STENCIL_TEST: c->enStencil = true; break;
         case GL_MULTISAMPLE: case GL_POINT_SPRITE_OES: break; default: break; }
 }
@@ -97,7 +97,7 @@ void glDisable(GLenum cap) {
         case GL_SCISSOR_TEST: c->enScissor = false; break; case GL_CULL_FACE: c->enCull = false; break;
         case GL_DITHER: c->enDither = false; break; case GL_POLYGON_OFFSET_FILL: c->enPolyOffset = false; break;
         case GL_LIGHTING: c->enLighting = false; break; case GL_TEXTURE_2D: c->texEnabled[c->activeUnit] = false; break;
-        case GL_ALPHA_TEST: c->enAlphaTest = false; break; case GL_FOG: c->enFog = false; break;
+        case GL_ALPHA_TEST: c->enAlphaTest = false; break; case GL_COLOR_MATERIAL: c->colorMaterial = false; break; case GL_FOG: c->enFog = false; break;
         case GL_LOGIC_OP: c->enLogicOp = false; break; case GL_STENCIL_TEST: c->enStencil = false; break;
         case GL_MULTISAMPLE: case GL_POINT_SPRITE_OES: break; default: break; }
 }
@@ -108,7 +108,7 @@ GLboolean glIsEnabled(GLenum cap) {
         case GL_SCISSOR_TEST: return c->enScissor; case GL_CULL_FACE: return c->enCull; case GL_DITHER: return c->enDither;
         case GL_POLYGON_OFFSET_FILL: return c->enPolyOffset; case GL_LIGHTING: return c->enLighting;
         case GL_TEXTURE_2D: return c->texEnabled[c->activeUnit] ? GL_TRUE : GL_FALSE; case GL_ALPHA_TEST: return c->enAlphaTest;
-        case GL_FOG: return c->enFog; case GL_LOGIC_OP: return c->enLogicOp; case GL_STENCIL_TEST: return c->enStencil;
+        case GL_COLOR_MATERIAL: return c->colorMaterial; case GL_FOG: return c->enFog; case GL_LOGIC_OP: return c->enLogicOp; case GL_STENCIL_TEST: return c->enStencil;
         case GL_DEPTH_WRITEMASK: return c->depthMask; case GL_COLOR_WRITEMASK: return GL_TRUE;
         case GL_PROGRAM_POINT_SIZE_OES: return GL_FALSE; default: err(GL_INVALID_ENUM); return GL_FALSE; }
 }
@@ -389,12 +389,27 @@ bool setupLevel(Context* c, Texture* t, GLint level, GLsizei w, GLsizei h, GLenu
     }
     if (t->picaFormat == 12 || t->picaFormat == 13) {
         if (sub) { err(GL_INVALID_OPERATION); return false; } // ETC1 blocks are 4x4-tiled; byte-offset subimage would corrupt. Guests use full TexImage for ETC1.
-        // ETC1: stored directly (blocks already tiled by caller bytes)
+        // ETC1: caller bytes are GL-linear 4x4 blocks; the PICA sampler expects
+        // 8x8-tile order (host texel(): tile=(y>>3)*(across>>3)+(x>>3), block in
+        // tile = (y>>2&1)*2+(x>>2&1), y flipped). Retile here at stored dims.
         std::size_t bytes = levelSizeBytes(t->storedW >> level, t->storedH >> level, t->picaFormat);
-        if (!sub) { t->level[level].etc = static_cast<std::uint8_t*>(std::malloc(bytes)); if (!t->level[level].etc) { err(GL_OUT_OF_MEMORY); return false; } }
+        if (!sub) { t->level[level].etc = static_cast<std::uint8_t*>(std::malloc(bytes)); if (!t->level[level].etc) { err(GL_OUT_OF_MEMORY); return false; } std::memset(t->level[level].etc, 0, bytes); }
         if (pixels) {
             if (sub) { std::memcpy(t->level[level].etc + (std::size_t(yo) * t->level[level].w + xo) * (t->picaFormat == 13 ? 2 : 1), pixels, std::size_t(w) * h * (t->picaFormat == 13 ? 2 : 1)); }
-            else std::memcpy(t->level[level].etc, pixels, std::min(bytes, std::size_t(w) * h * (t->picaFormat == 13 ? 2 : 1)));
+            else {
+                const unsigned W = t->storedW >> level, H = t->storedH >> level;
+                const unsigned across = W < 8 ? 8 : W;
+                const unsigned blk = t->picaFormat == 13 ? 16 : 8;
+                const unsigned nbX = unsigned(w) / 4, nbY = unsigned(h) / 4;
+                const std::uint8_t* src = static_cast<const std::uint8_t*>(pixels);
+                for (unsigned by = 0; by < nbY; ++by) for (unsigned bx = 0; bx < nbX; ++bx) {
+                    const unsigned mx = 4 * bx, my = H - 1 - 4 * by;
+                    const unsigned tile = (my >> 3) * (across >> 3) + (mx >> 3);
+                    const unsigned block = (my >> 2 & 1) * 2 + (mx >> 2 & 1);
+                    std::memcpy(t->level[level].etc + std::size_t(tile * 4 + block) * blk,
+                                src + std::size_t(by * nbX + bx) * blk, blk);
+                }
+            }
         }
         t->level[level].w = t->storedW >> level; t->level[level].h = t->storedH >> level; t->level[level].isEtc = true; t->level[level].etcBytes = bytes;
         t->complete = true; t->dirty = true; touchTex(c); return true;
@@ -457,10 +472,21 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, G
         Texture* t = c->getTexture(c->boundTexture[c->activeUnit], true);
         t->width = unsigned(w); t->height = unsigned(h); t->storedW = potNeeded(unsigned(w)); t->storedH = potNeeded(unsigned(h));
         t->picaFormat = 12; t->bitsPerPixel = 4; t->levels = 1;
-        t->level[0].isEtc = true; t->level[0].etcBytes = std::size_t(imageSize);
-        t->level[0].etc = static_cast<std::uint8_t*>(std::malloc(std::size_t(imageSize)));
+        const std::size_t bytes = levelSizeBytes(t->storedW, t->storedH, 12);
+        std::free(t->level[0].etc);
+        t->level[0].isEtc = true; t->level[0].etcBytes = bytes;
+        t->level[0].etc = static_cast<std::uint8_t*>(std::calloc(1, bytes));
         if (!t->level[0].etc) { err(GL_OUT_OF_MEMORY); return; }
-        std::memcpy(t->level[0].etc, data, std::size_t(imageSize));
+        const unsigned across = t->storedW < 8 ? 8 : t->storedW;
+        const unsigned nbX = unsigned(w) / 4, nbY = unsigned(h) / 4;
+        const auto* src = static_cast<const std::uint8_t*>(data);
+        for (unsigned by = 0; by < nbY; ++by) for (unsigned bx = 0; bx < nbX; ++bx) {
+            const unsigned mx = 4 * bx, my = t->storedH - 1 - 4 * by;
+            const unsigned tile = (my >> 3) * (across >> 3) + (mx >> 3);
+            const unsigned block = (my >> 2 & 1) * 2 + (mx >> 2 & 1);
+            std::memcpy(t->level[0].etc + std::size_t(tile * 4 + block) * 8,
+                        src + std::size_t(by * nbX + bx) * 8, 8);
+        }
         t->level[0].w = t->storedW; t->level[0].h = t->storedH; t->complete = true; t->dirty = true;
         if (c->backend) uploadTexture(*c->backend, *t);
         if (Emitter* e = Em()) e->texCacheDirty = true;
@@ -472,7 +498,7 @@ void glCompressedTexImage2D(GLenum target, GLint level, GLenum internalformat, G
     std::uint8_t* rgba = static_cast<std::uint8_t*>(std::malloc(std::size_t(w) * h * 4));
     if (!rgba) { err(GL_OUT_OF_MEMORY); return; }
     int rc = nova_pvrtc_decompress(data, pvrtc2 ? 1 : 0, unsigned(w), unsigned(h), rgba);
-    if (rc != 0) { std::free(rgba); err(GL_INVALID_OPERATION); return; }
+    if (!rc) { std::free(rgba); err(GL_INVALID_OPERATION); return; }
     glTexImage2D(target, level, GL_RGBA, w, h, border, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
     std::free(rgba);
 }
@@ -487,7 +513,10 @@ void glGenerateMipmapOES(GLenum target) {
     if (c->backend) uploadTexture(*c->backend, *t);
     if (Emitter* e = Em()) e->texCacheDirty = true;
 }
-void glTexEnvf(GLenum target, GLenum pname, GLfloat param) { glTexEnvi(target, pname, int(param * 65536.f)); }
+void glTexEnvf(GLenum target, GLenum pname, GLfloat param) {
+    GLfloat v[4]{param, 0, 0, 0};
+    glTexEnvfv(target, pname, v);
+}
 void glTexEnvfv(GLenum target, GLenum pname, const GLfloat* params) {
     Context* c = Ctx(); if (!c || !params) return; (void)target;
     TexEnvState& s = c->texEnv[c->activeUnit];
@@ -506,10 +535,11 @@ void glTexEnvi(GLenum target, GLenum pname, GLint param) {
     Context* c = Ctx(); if (!c) return; (void)target;
     TexEnvState& s = c->texEnv[c->activeUnit];
     GLfloat f = float(param);
-    switch (pname) { case GL_TEXTURE_ENV_MODE: s.mode = GLenum(param); if (param == GL_COMBINE) { s.combineRGB = GL_MODULATE; s.combineAlpha = GL_MODULATE; } break;
+    auto scaleOf = [](GLint p) -> GLfloat { return p == 2 || p == 131072 ? 2.f : p == 4 || p == 262144 ? 4.f : 1.f; };
+    switch (pname) { case GL_TEXTURE_ENV_MODE: s.mode = GLenum(param); break;
         case GL_COMBINE_RGB: s.combineRGB = GLenum(param); break; case GL_COMBINE_ALPHA: s.combineAlpha = GLenum(param); break;
-        case GL_RGB_SCALE: s.rgbScale = param == 1 ? 1 : param == 2 ? 2 : param == 4 ? 4 : 1; break;
-        case GL_ALPHA_SCALE: s.alphaScale = param == 1 ? 1 : param == 2 ? 2 : param == 4 ? 4 : 1; break;
+        case GL_RGB_SCALE: s.rgbScale = scaleOf(param); break;
+        case GL_ALPHA_SCALE: s.alphaScale = scaleOf(param); break;
         case GL_SRC0_RGB: s.srcRGB[0] = GLenum(param); break; case GL_SRC1_RGB: s.srcRGB[1] = GLenum(param); break; case GL_SRC2_RGB: s.srcRGB[2] = GLenum(param); break;
         case GL_SRC0_ALPHA: s.srcAlpha[0] = GLenum(param); break; case GL_SRC1_ALPHA: s.srcAlpha[1] = GLenum(param); break; case GL_SRC2_ALPHA: s.srcAlpha[2] = GLenum(param); break;
         case GL_OPERAND0_RGB: s.opRGB[0] = GLenum(param); break; case GL_OPERAND1_RGB: s.opRGB[1] = GLenum(param); break; case GL_OPERAND2_RGB: s.opRGB[2] = GLenum(param); break;
@@ -608,11 +638,14 @@ static void rebuildFbo(Context* c, Framebuffer& fb) {
             t.rotated = false; have = true; }
     }
     const unsigned dw = have ? t.width : 0, dh = have ? t.height : 0;
+    Target newOwned{}; bool haveOwned = false;
     auto depthFor = [&](unsigned w, unsigned h) -> u32 {
         if (!w) return 0;
-        // depth target sized to match color (single depth allocation reused)
-        Target d = c->backend->allocateTarget(u16(w), u16(h), 0);
-        return d.color;
+        if (fb.ownedAllocated && fb.ownedDepth.width == w && fb.ownedDepth.height == h) {
+            newOwned = fb.ownedDepth; haveOwned = true; return newOwned.depth;
+        }
+        newOwned = c->backend->allocateTarget(u16(w), u16(h), 0); haveOwned = true;
+        return newOwned.depth;
     };
     if (fb.depthTex) {
         Texture* tx = c->getTexture(fb.depthTex, false);
@@ -630,10 +663,12 @@ static void rebuildFbo(Context* c, Framebuffer& fb) {
         Renderbuffer& rb = c->renderbuffers[fb.depthRb & 63];
         if (rb.allocated && rb.id == fb.depthRb) { t.width = u16(rb.w); t.height = u16(rb.h); t.format = 0; t.rotated = false; have = true; }
     }
-    if (!have && !t.depth) { fb.hasTarget = false; return; }
+    if (!have && !t.depth) { if (fb.ownedAllocated) { c->backend->freeTarget(fb.ownedDepth); fb.ownedAllocated = false; } fb.hasTarget = false; return; }
     if (!t.depth && dw) t.depth = depthFor(dw, dh);
     if (!have) { t.width = t.width ? t.width : 256; t.height = t.height ? t.height : 256; }
-    if (fb.hasTarget) c->backend->freeTarget(fb.target);
+    if (fb.ownedAllocated && (!haveOwned || newOwned.color != fb.ownedDepth.color))
+        c->backend->freeTarget(fb.ownedDepth);
+    fb.ownedDepth = newOwned; fb.ownedAllocated = haveOwned;
     fb.target = t; fb.hasTarget = true;
 }
 void glGenFramebuffersOES(GLsizei n, GLuint* framebuffers) {
@@ -649,7 +684,7 @@ void glDeleteFramebuffersOES(GLsizei n, const GLuint* framebuffers) {
     for (GLsizei i = 0; i < n; ++i) {
         GLuint id = framebuffers[i]; if (!id || id >= 64) continue;
         Framebuffer& fb = c->framebuffers[id];
-        if (c->backend && fb.hasTarget) c->backend->freeTarget(fb.target);
+        if (c->backend && fb.ownedAllocated) c->backend->freeTarget(fb.ownedDepth);
         fb = Framebuffer{};
         if (c->boundFramebuffer == id) c->boundFramebuffer = 0;
     }
@@ -763,7 +798,16 @@ void glFogfv(GLenum pname, const GLfloat* params) {
     else glFogf(pname, params[0]);
 }
 void glFogx(GLenum pname, GLint param) { glFogf(pname, param / 65536.f); }
-void glFogxv(GLenum pname, const GLint* params) { if (params) { GLfloat f = params[0] / 65536.f; glFogfv(pname, &f); } }
+void glFogxv(GLenum pname, const GLint* params) {
+    if (!params) return;
+    if (pname == GL_FOG_COLOR) {
+        GLfloat c[4]{params[0] / 65536.f, params[1] / 65536.f, params[2] / 65536.f, params[3] / 65536.f};
+        glFogfv(pname, c);
+    } else {
+        GLfloat v[4]{params[0] / 65536.f, 0, 0, 0};
+        glFogfv(pname, v);
+    }
+}
 void glLightf(GLenum light, GLenum pname, GLfloat param) {
     Context* c = Ctx(); if (!c || light < GL_LIGHT0 || light > GL_LIGHT7) { err(GL_INVALID_ENUM); return; }
     Light& L = c->lights[light - GL_LIGHT0];

@@ -1,0 +1,107 @@
+name: GPU (CitroGX Host Tests & ARM Cross-Build)
+
+on:
+  push:
+    branches: [citrogx-gpu]
+    paths:
+      - 'port/gpu/**'
+      - 'port/kernel/drivers/platform/nintendo3ds/ctr_pica.c'
+      - 'port/kernel/include/uapi/linux/ctr_pica.h'
+      - 'port/pins.sh'
+      - '.github/workflows/gpu.yml'
+  pull_request:
+    paths:
+      - 'port/gpu/**'
+      - 'port/kernel/drivers/platform/nintendo3ds/ctr_pica.c'
+      - 'port/kernel/include/uapi/linux/ctr_pica.h'
+      - 'port/pins.sh'
+      - '.github/workflows/gpu.yml'
+  workflow_dispatch:
+
+jobs:
+  host-pica-tests:
+    name: Host PICA200 Software Tests (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install host build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake ninja-build autoconf automake python3
+
+      - name: Build picasso from pinned commit
+        run: |
+          set -euo pipefail
+          source port/pins.sh
+          git clone --filter=blob:none --no-checkout "$PICASSO_REPO" /tmp/picasso-src
+          git -C /tmp/picasso-src checkout "$PICASSO_COMMIT"
+          cd /tmp/picasso-src
+          ./autogen.sh
+          ./configure --prefix=/tmp/picasso-install
+          make -j"$(nproc)"
+          make install
+          echo "/tmp/picasso-install/bin" >> "$GITHUB_PATH"
+          /tmp/picasso-install/bin/picasso --version
+
+      - name: Configure and build citrogx_host + gles1_host_test
+        run: |
+          cmake -S port/gpu -B build-host -G Ninja \
+            -DCITROGX_PICASSO=/tmp/picasso-install/bin/picasso \
+            -DCITROGX_HOST_TESTS=ON
+          cmake --build build-host -j"$(nproc)"
+
+      - name: Run host PICA200 test suite (ctest)
+        run: |
+          ctest --test-dir build-host --output-on-failure
+
+      - name: Verify Android EGL host-check build & symbol audit
+        run: |
+          ./port/gpu/android/build.sh --host-check
+
+  arm-cross-build:
+    name: ARMv6K Cross-Build (GCC 13)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ARMv6K cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++-arm-linux-gnueabi gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
+
+      - name: Cross-compile pica-smoke (ARMv6K)
+        run: |
+          arm-linux-gnueabi-gcc -O2 -march=armv6k -mtune=mpcore -mfloat-abi=softfp -mfpu=vfp \
+            -Wall -Wextra -Iport/kernel/include/uapi -Iport/kernel/include/uapi/linux \
+            port/gpu/tools/pica-smoke/pica-smoke.c -o /tmp/pica-smoke
+          file /tmp/pica-smoke
+
+      - name: Cross-compile citrogx-smoke (ARMv6K C++20)
+        run: |
+          arm-linux-gnueabi-g++ -O2 -std=c++20 -march=armv6k -mtune=mpcore \
+            -mfloat-abi=softfp -mfpu=vfp -fno-rtti -fno-exceptions -Wall -Wextra -pthread \
+            -Iport/gpu/citrogx/src -Iport/gpu/citrogx/include \
+            -Iport/gpu/citrogx_linux -Iport/kernel/include/uapi \
+            port/gpu/citrogx_linux/citrogx_smoke.cpp \
+            port/gpu/citrogx_linux/device_linux.cpp \
+            -o /tmp/citrogx-smoke
+          file /tmp/citrogx-smoke
+
+      - name: Cross-compile libGLES_pica.so objects & ABI check (ARMv6K C++20)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/andstubs
+          # Minimal bionic/Android link stubs for CI ABI audit (symbols only)
+          cat <<'EOF' > /tmp/andstubs/stubs.c
+          int __android_log_print(int p, const char *t, const char *f, ...) { (void)p;(void)t;(void)f; return 0; }
+          int __android_log_vprint(int p, const char *t, const char *f, void *a) { (void)p;(void)t;(void)f;(void)a; return 0; }
+          EOF
+          arm-linux-gnueabi-gcc -shared -fPIC -Wl,-soname,liblog.so /tmp/andstubs/stubs.c -o /tmp/andstubs/liblog.so
+          arm-linux-gnueabi-gcc -shared -fPIC -Wl,-soname,libandroid.so -xc /dev/null -o /tmp/andstubs/libandroid.so
+          ANDLIBS=/tmp/andstubs ./port/gpu/android/build.sh
+          file port/gpu/out/libGLES_pica.so

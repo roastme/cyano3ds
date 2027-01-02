@@ -96,12 +96,10 @@
     ifu lit
         mov r5, amb
         ; ---- light 0 (always when lit) ----
-        add r6.xyz, lplace0, -r1
+        mul r6.xyz, lplace0.wwww, r1
+        add r6.xyz, lplace0, -r6
         dp3 r3.x, r6, r6
-        mad r3.y, r3.x, lplace0.w, r1.w
         rsq r3.x, r3.x
-        rcp r3.y, r3.y
-        mul r3.x, r3.x, r3.y
         mul r6.xyz, r6, r3.x
         dp3 r4.x, r6, r2
         max r4.x, k.x, r4.x
@@ -129,36 +127,30 @@
             mad r5, r10.xxxx, r11, r5
         .end
         ifu l1on
-            add r6.xyz, lplace1, -r1
+            mul r6.xyz, lplace1.wwww, r1
+            add r6.xyz, lplace1, -r6
             dp3 r3.x, r6, r6
-            mad r3.y, r3.x, lplace1.w, r1.w
             rsq r3.x, r3.x
-            rcp r3.y, r3.y
-            mul r3.x, r3.x, r3.y
             mul r6.xyz, r6, r3.x
             dp3 r4.x, r6, r2
             max r4.x, k.x, r4.x
             mad r5, r4.xxxx, lcol1, r5
         .end
         ifu l2on
-            add r6.xyz, lplace2, -r1
+            mul r6.xyz, lplace2.wwww, r1
+            add r6.xyz, lplace2, -r6
             dp3 r3.x, r6, r6
-            mad r3.y, r3.x, lplace2.w, r1.w
             rsq r3.x, r3.x
-            rcp r3.y, r3.y
-            mul r3.x, r3.x, r3.y
             mul r6.xyz, r6, r3.x
             dp3 r4.x, r6, r2
             max r4.x, k.x, r4.x
             mad r5, r4.xxxx, lcol2, r5
         .end
         ifu l3on
-            add r6.xyz, lplace3, -r1
+            mul r6.xyz, lplace3.wwww, r1
+            add r6.xyz, lplace3, -r6
             dp3 r3.x, r6, r6
-            mad r3.y, r3.x, lplace3.w, r1.w
             rsq r3.x, r3.x
-            rcp r3.y, r3.y
-            mul r3.x, r3.x, r3.y
             mul r6.xyz, r6, r3.x
             dp3 r4.x, r6, r2
             max r4.x, k.x, r4.x

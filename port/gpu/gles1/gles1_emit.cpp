@@ -102,7 +102,7 @@ bool Emitter::beginList() {
     if (!list || !ctx || !be) return false;
     ctx->stateRev++;
     std::memset(uniMask, 0, sizeof uniMask);
-    cacheBlend = cacheAlpha = cacheDepth = 0xFFFFFFFFu;
+    cacheBlend = cacheAlpha = cacheDepth = 0xFFFFFFFFu; cacheScissorNone = 0xFFFFFFFFu;
     cacheCull = cacheLogic = cacheColorOp = 0xFFFFFFFFu;
     cacheStencilTest = cacheStencilOp = 0xFFFFFFFFu;
     cacheUnitCfg = 0xFFFFFFFFu; cachedEntry = 0xFFFFFFFFu;
@@ -172,6 +172,11 @@ void Emitter::emitFramePrologue() {
         w.one(reg::PictureFlush, 1);
         w.one(reg::PictureInvalidate, 1);
         w.run(reg::ColorRead, access, 4);
+        // Hardware colour/depth write enables (0x113/0x115): the host model
+        // gates every fragment write on them and they reset to 0, so without
+        // these nothing renders at all. Mask 1: only bit0 is the enable.
+        w.one(0x113, 1, 1); // PixelWriteEnable
+        w.one(0x115, 1, 1); // DepthWriteEnable
         cacheAccess = 0x03030F0F;
     }
     w.one(reg::ClipPlane, 0);
@@ -202,7 +207,7 @@ void Emitter::emitState() {
     // Blend / logic
     const u32 blend = u32(pfac(ctx->blendSrc)) << 16 | u32(pfac(ctx->blendDst)) << 20 |
                       u32(pfac(ctx->blendSrc)) << 24 | u32(pfac(ctx->blendDst)) << 28;
-    if (!ctx->enBlend) { if (cacheBlend != 0) { w.one(reg::BlendFunction, 0); cacheBlend = 0; } }
+    if (!ctx->enBlend) { if (cacheBlend != 0x01010000u) { w.one(reg::BlendFunction, 0x01010000u); cacheBlend = 0x01010000u; } }
     else if (blend != cacheBlend) { w.one(reg::BlendFunction, blend); cacheBlend = blend; }
     w.one(reg::BlendColor, packC(ctx->blendColor));
     const unsigned lop = ctx->logicOp == GL_COPY ? 0 : 2;
@@ -231,8 +236,8 @@ void Emitter::emitState() {
     if (ctx->enScissor) {
         int sx = ctx->scX, sy = ctx->scY, sw = ctx->scW, sh = ctx->scH;
         if (t.rotated) {
-            const int vw = ctx->vpW, vh = ctx->vpH;
-            int lx = vh - (sy + sh), ly = vw - (sx + sw);
+            int lx = ctx->vpY + sy;
+            int ly = int(t.height) - 1 - (ctx->vpX + sx + sw - 1);
             const u32 words2[3]{3, u32(ly & 0x3FF) << 16 | u32(lx & 0x3FF),
                                 u32((ly + sw - 1) & 0x3FF) << 16 | u32((lx + sh - 1) & 0x3FF)};
             w.run(reg::ScissorMode, words2, 3);
@@ -242,9 +247,7 @@ void Emitter::emitState() {
             w.run(reg::ScissorMode, words2, 3);
         }
     } else {
-        const u32 none[3]{1, 0, u32(t.height - 1) << 16 | (t.width - 1u)};
-        const u32 nk = u32(t.width) << 16 | t.height;
-        if (cacheScissorNone != nk) { w.run(reg::ScissorMode, none, 3); cacheScissorNone = nk; }
+        w.one(reg::ScissorMode, 0);
     }
     listWords += w.size(); (void)0;
 }
@@ -300,8 +303,20 @@ void Emitter::emitTextures() {
         if (first <= last) w.run(reg::kStage[i] + first, x + first, last - first + 1);
         std::memcpy(kept, x, sizeof x);
     }
-    w.one(reg::CombinerBuffer, u32(prog.bufferUpdate & 15) << 8 | u32((prog.bufferUpdate >> 4) & 15) << 12, 7);
+    w.one(reg::CombinerBuffer, u32(prog.bufferUpdate & 15) << 8 | u32((prog.bufferUpdate >> 4) & 15) << 12 | (ctx->enFog ? 5u : 0u), 7);
     w.one(reg::CombinerBufferColor, prog.bufferColor);
+    if (ctx->enFog) { // Hardware fog table (CombinerUpdate mode 5): entry/2047 = share of fragment color kept.
+        w.one(0x0E6, 0); // FogIndex
+        for (unsigned i = 0; i < 128; ++i) {
+            const float d = float(i) / 128.f;
+            float share = 1.f;
+            if (ctx->fogMode == GL_LINEAR_FOG) share = ctx->fogEnd > ctx->fogStart ? (ctx->fogEnd - d) / (ctx->fogEnd - ctx->fogStart) : 1.f;
+            else if (ctx->fogMode == GL_EXP2) { const float e = ctx->fogDensity * d; share = std::exp(-e * e); }
+            else share = std::exp(-ctx->fogDensity * d);
+            share = share < 0 ? 0 : share > 1 ? 1 : share;
+            w.one(0x0E8, u32(share * 2047.f + 0.5f) << 13); // FogData: start<<13, step 0
+        }
+    }
     if (changed) {
         w.one(reg::PictureFlush, 1);
         w.one(reg::UnitConfig, 1u << 16, 4);
@@ -315,7 +330,11 @@ void Emitter::emitUniforms() {
     const Mat4& mv = ctx->stacks[0][0][ctx->stackDepth[0]];
     const Mat4& pr = ctx->stacks[1][0][ctx->stackDepth[1]];
     float mvp[16]; mulm(pr.m, mv.m, mvp);
-    if (t.rotated) { float tmp[4]; for (int c = 0; c < 4; ++c) { tmp[c] = mvp[4 + c]; mvp[4 + c] = -mvp[c]; mvp[c] = tmp[c]; } }
+    // Map GL clip Z in [-w, +w] (near=-w, far=+w) to PICA200 clip Z in [-w, 0] (near=0, far=-w): z' = -0.5*(z + w).
+    for (int c = 0; c < 4; ++c) mvp[2 + 4 * c] = -0.5f * (mvp[2 + 4 * c] + mvp[3 + 4 * c]);
+    if (t.rotated) { // Swap MVP rows 0/1 like Painter::sendProjection (row-major proj): new0=old1, new1=-old0. mvp is column-major, row r={mvp[r],mvp[4+r],mvp[8+r],mvp[12+r]}.
+        float r0[4], r1[4]; rowOf(mvp, 0, r0); rowOf(mvp, 1, r1);
+        for (int c = 0; c < 4; ++c) { mvp[0 + 4 * c] = r1[c]; mvp[1 + 4 * c] = -r0[c]; } } // row r slots are {r,4+r,8+r,12+r}
     Row4 rows[80]{}; unsigned nrows = 0;
     auto pushRow = [&](const float r[4]) { std::memcpy(rows[nrows++], r, 16); };
     auto pushMat = [&](const float* m, bool rotTop) {
@@ -345,10 +364,7 @@ void Emitter::emitUniforms() {
         if (ensureProgram(false)) {
             Words w(list + listWords, list + listCap);
             w.copy(progFast, progFastWords);
-            listWords += w.size();
-            u32 bools = 0x7FFF0000u | (ctx->enFog ? 1u : 0u); // bit0 = fogInAlpha in fast? use fog color in alpha only if EXP2? keep fog factor in w unused by TEV unless lit? fast shader writes fog to r9.w when fogInAlpha bool: set when fog enabled (matches scene fog-in-primary approximation)
-            // Fast shader .bool fogInAlpha is bool index 0 per picasso ordering; painter encodes switches low bits. Set bit0 when fog on.
-            if (ctx->enFog) bools |= 1u;
+            u32 bools = 0x7FFF0000u;
             if (bools != cacheBools) { w.one(reg::Bools, bools); cacheBools = bools; }
             if (progFastEntry != cachedEntry) { w.one(reg::VertexEntry, progFastEntry); cachedEntry = progFastEntry; }
             listWords += w.size();
@@ -358,6 +374,12 @@ void Emitter::emitUniforms() {
     // Lit layout: c0-3 MVP, c4-6 MV3, c7-9 Nmat3, c10-12 tex0, c13-15 tex1, c16 fog, c17 amb, c18/19 L0, c20/21 L1, c22/23 L2, c24/25 L3, c26 matDiff, c27 matSpec, c28 emis
     // nrows currently has MVP(4)+tex(6)=10 in rows[0..9]. Rebuild:
     nrows = 0;
+    float effAmb[4], effDiff[4];
+    for (int c = 0; c < 4; ++c) { effAmb[c] = ctx->matAmbient[c]; effDiff[c] = ctx->matDiffuse[c]; }
+    if (ctx->colorMaterial) {
+        if (ctx->colorMaterialMode == GL_AMBIENT || ctx->colorMaterialMode == GL_AMBIENT_AND_DIFFUSE) for (int c = 0; c < 4; ++c) effAmb[c] = ctx->curColor[c];
+        if (ctx->colorMaterialMode == GL_DIFFUSE || ctx->colorMaterialMode == GL_AMBIENT_AND_DIFFUSE) for (int c = 0; c < 4; ++c) effDiff[c] = ctx->curColor[c];
+    }
     pushMat(mvp, false);
     for (int r = 0; r < 3; ++r) { Row4 rr; rowOf(mv.m, r, rr); rr[3] = 0; pushRow(rr); }
     { Row4 nm[3]; nmatOf(mv.m, nm); for (int r = 0; r < 3; ++r) pushRow(nm[r]); }
@@ -371,21 +393,21 @@ void Emitter::emitUniforms() {
     { float fog[4]{0, 0, 0, 0};
       if (ctx->fogEnd > ctx->fogStart) { const float by = 1.f / (ctx->fogEnd - ctx->fogStart); fog[0] = -by; fog[1] = -ctx->fogStart * by; fog[3] = fog[0]; }
       pushRow(fog); }
-    { float amb[4]; for (int c = 0; c < 4; ++c) amb[c] = ctx->lightModelAmbient[c] * ctx->matAmbient[c]; pushRow(amb); }
+    { float amb[4]; for (int c = 0; c < 4; ++c) amb[c] = ctx->lightModelAmbient[c] * effAmb[c]; pushRow(amb); }
     bool anySpec = false;
     for (unsigned li = 0; li < 4; ++li) {
         const Light& L = ctx->lights[li];
         float place[4]{0, 1, 0, 0}, col[4]{0, 0, 0, 0};
         if (L.enabled) {
             place[0] = L.position[0]; place[1] = L.position[1]; place[2] = L.position[2];
-            place[3] = L.position[3] != 0 ? L.atten[0] : 0.f;
-            for (int c = 0; c < 4; ++c) col[c] = (L.diffuse[c] * ctx->matDiffuse[c]) + (L.specular[c] * ctx->matSpecular[c]);
+            place[3] = L.position[3] != 0.f ? 1.f : 0.f;
+            for (int c = 0; c < 4; ++c) col[c] = L.diffuse[c];
             if (ctx->matSpecular[0] || ctx->matSpecular[1] || ctx->matSpecular[2]) anySpec = true;
         }
         pushRow(place); pushRow(col);
     }
-    { float md[4]; const float s = ctx->colorMaterial ? 1.f : 1.f;
-      for (int c = 0; c < 4; ++c) md[c] = ctx->matDiffuse[c] * s; // shader: matDiff(0..1)*tint(0..255) clamped to 1
+    { float md[4];
+      for (int c = 0; c < 4; ++c) md[c] = effDiff[c] / 255.f; // shader: matDiff*tint(0..255) -> 0..1
       pushRow(md); }
     { float ms[4]{ctx->matSpecular[0], ctx->matSpecular[1], ctx->matSpecular[2], ctx->matShininess}; pushRow(ms); } // w=shininess exponent (shader ex2(lg2(NdotH)*w))
     pushRow(ctx->matEmission);
@@ -393,13 +415,12 @@ void Emitter::emitUniforms() {
     if (ensureProgram(true)) {
         Words w(list + listWords, list + listCap);
         w.copy(progLit, progLitWords);
-        listWords += w.size();
         u32 bools = 0x7FFF0000u;
         if (ctx->enLighting) bools |= 1u;              // bit0 lit
         if (ctx->lights[1].enabled) bools |= 2u;       // bit1 l1on
         if (ctx->lights[2].enabled) bools |= 4u;       // bit2 l2on
         if (ctx->lights[3].enabled) bools |= 8u;       // bit3 l3on
-        if (ctx->enFog) bools |= 16u;                  // bit4 fogInAlpha (approx: fogged alpha)
+        // fog via hardware fog table (mode 5), not fogInAlpha
         if (anySpec) bools |= 32u;                     // bit5 specOn
         if (bools != cacheBools) { w.one(reg::Bools, bools); cacheBools = bools; }
         if (progLitEntry != cachedEntry) { w.one(reg::VertexEntry, progLitEntry); cachedEntry = progLitEntry; }
@@ -424,7 +445,7 @@ void Emitter::uploadRows(unsigned first, const Row4* rows, unsigned count) {
 }
 bool Emitter::fetchVertex(unsigned index, EmitVertex& v, GLenum /*arrayKind*/) {
     if (!ctx) return false;
-    for (int c = 0; c < 4; ++c) v.col[c] = ctx->curColor[c];
+    for (int c = 0; c < 4; ++c) v.col[c] = (ctx->enLighting && !ctx->colorMaterial) ? 1.f : ctx->curColor[c]; // lit shader multiplies tint by material; ignore current color unless COLOR_MATERIAL
     v.tc0[0] = ctx->curTex[0][0]; v.tc0[1] = ctx->curTex[0][1];
     v.tc1[0] = ctx->curTex[1][0]; v.tc1[1] = ctx->curTex[1][1];
     for (int c = 0; c < 3; ++c) v.nrm[c] = ctx->curNormal[c];
@@ -508,15 +529,15 @@ void Emitter::emitDrawArraysWords(GLenum primWord, u32 vaddr, u32 stride, u32 fi
     // order parts: low word packs attr ids in memory order: attr0,1,2,3,4 -> 0x43210 reversed nibbles per painter: bits p*4 = attr id at position p => value 0x00043210
     buffer[1] = 0x00043210u;
     w.run(reg::VertexBuffer0, buffer, 3);
-    const u32 words[]{
-        primWord, citrogx::commandHead(reg::PrimitiveConfig, 15, 2, false), 1, citrogx::commandHead(reg::PrimitiveRestart, 15, 0, false),
+    const u32 words[]{ // Painter::arrays: head = mask<<16|reg, further=0
+        primWord, citrogx::commandHead(reg::PrimitiveConfig, 2, 0, false), 1, citrogx::commandHead(reg::PrimitiveRestart, 15, 0, false),
         0x80000000u, citrogx::commandHead(reg::IndexBuffer, 15, 0, false), count, citrogx::commandHead(reg::VertexCount, 15, 0, false),
         first, citrogx::commandHead(reg::FirstVertex, 15, 0, false),
-        1, citrogx::commandHead(reg::GeometryConfig2, 15, 1, false),
-        0, citrogx::commandHead(reg::StartDraw, 15, 1, false),
+        1, citrogx::commandHead(reg::GeometryConfig2, 1, 0, false),
+        0, citrogx::commandHead(reg::StartDraw, 1, 0, false),
         1, citrogx::commandHead(reg::DrawArrays, 15, 0, false),
-        1, citrogx::commandHead(reg::StartDraw, 15, 1, false),
-        0, citrogx::commandHead(reg::GeometryConfig2, 15, 1, false),
+        1, citrogx::commandHead(reg::StartDraw, 1, 0, false),
+        0, citrogx::commandHead(reg::GeometryConfig2, 1, 0, false),
         1, citrogx::commandHead(reg::VertexFunction, 15, 0, false)};
     w.copy(words, (sizeof(words)/sizeof(words[0])));
     listWords += w.size();
@@ -527,21 +548,23 @@ void Emitter::emitDrawElementsWords(u32 primWord, u32 vaddr, u32 iaddr, u32 stri
     setupVertexFormat(w);
     const u32 buffer[3]{vaddr - 0x18000000u, 0x00043210u, stride << 16 | 5u << 28};
     w.run(reg::VertexBuffer0, buffer, 3);
-    const u32 words[]{
-        primWord, citrogx::commandHead(reg::PrimitiveConfig, 15, 2, false), 1, citrogx::commandHead(reg::PrimitiveRestart, 15, 0, false),
+    const bool strip = (primWord == 0x100u);
+    const u32 geom = strip ? 0u : 0x100u;
+    const u32 words[]{ // Painter::indexed
+        strip ? 0x100u : 0x300u, citrogx::commandHead(reg::PrimitiveConfig, 2, 0, false), 1, citrogx::commandHead(reg::PrimitiveRestart, 15, 0, false),
         (iaddr - 0x18000000u) | (index32 ? 0u : 0x80000000u), citrogx::commandHead(reg::IndexBuffer, 15, 0, false), // host: bit31=1 -> 16-bit indices (painter indexed() u16 convention)
         count, citrogx::commandHead(reg::VertexCount, 15, 0, false),
         0, citrogx::commandHead(reg::FirstVertex, 15, 0, false),
-        0x100u, citrogx::commandHead(reg::GeometryConfig, 15, 2, false),
-        0x100u, citrogx::commandHead(reg::GeometryConfig2, 15, 2, false),
-        0, citrogx::commandHead(reg::StartDraw, 15, 1, false),
+        geom, citrogx::commandHead(reg::GeometryConfig, 2, 0, false),
+        geom, citrogx::commandHead(reg::GeometryConfig2, 2, 0, false),
+        0, citrogx::commandHead(reg::StartDraw, 1, 0, false),
         1, citrogx::commandHead(reg::DrawElements, 15, 0, false),
-        1, citrogx::commandHead(reg::StartDraw, 15, 1, false),
-        0, citrogx::commandHead(reg::GeometryConfig, 15, 2, false),
-        0, citrogx::commandHead(reg::GeometryConfig2, 15, 2, false),
+        1, citrogx::commandHead(reg::StartDraw, 1, 0, false),
+        0, citrogx::commandHead(reg::GeometryConfig, 2, 0, false),
+        0, citrogx::commandHead(reg::GeometryConfig2, 2, 0, false),
         1, citrogx::commandHead(reg::VertexFunction, 15, 0, false),
-        0, citrogx::commandHead(reg::PrimitiveConfig, 15, 8, false),
-        0, citrogx::commandHead(reg::PrimitiveConfig, 15, 8, false)};
+        0, citrogx::commandHead(reg::PrimitiveConfig, 8, 0, false),
+        0, citrogx::commandHead(reg::PrimitiveConfig, 8, 0, false)};
     w.copy(words, (sizeof(words)/sizeof(words[0])));
     listWords += w.size();
 }
@@ -707,20 +730,28 @@ void Emitter::clear(GLbitfield mask) {
     const bool svDepthTest = ctx->enDepthTest, svDepthMask = ctx->depthMask, svStencil = ctx->enStencil;
     const bool svMask[4]{ctx->colorMask[0], ctx->colorMask[1], ctx->colorMask[2], ctx->colorMask[3]};
     const GLenum svSFail = ctx->stencilFail, svSZFail = ctx->stencilPassZFail, svSPass = ctx->stencilPassZPass, svSFunc = ctx->stencilFunc;
+    const GLint svSRef = ctx->stencilRef;
     const bool svScissor = ctx->enScissor, svBlend = ctx->enBlend, svAlpha = ctx->enAlphaTest;
     const float svCur[4]{ctx->curColor[0], ctx->curColor[1], ctx->curColor[2], ctx->curColor[3]};
     if (!(mask & GL_COLOR_BUFFER_BIT)) for (int c = 0; c < 4; ++c) ctx->colorMask[c] = false;
-    ctx->enDepthTest = false; ctx->depthMask = true; // far quad (z=1, DepthMapScale -1,0) writes clear depth when DEPTH bit set
-    ctx->enScissor = false; ctx->enBlend = false; ctx->enAlphaTest = false; ctx->enStencil = false;
+    ctx->enDepthTest = false; ctx->depthMask = (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT)) != 0; // clip z=-clearDepth below maps to clearDepth under DepthMapScale(-1,0)
+    ctx->enBlend = false; ctx->enAlphaTest = false; ctx->enStencil = false; // scissor left as-is: glClear honors it
     if (mask & GL_STENCIL_BUFFER_BIT) {
         ctx->enStencil = true; ctx->stencilFunc = GL_ALWAYS;
         ctx->stencilFail = ctx->stencilPassZFail = ctx->stencilPassZPass = GL_REPLACE;
+        ctx->stencilRef = ctx->clearStencil;
     }
     cacheDepth = 0xFFFFFFFFu; cacheStencilTest = cacheStencilOp = 0xFFFFFFFFu; cacheColorOp = 0xFFFFFFFFu;
+    const Mat4 svMV = ctx->stacks[0][0][ctx->stackDepth[0]], svPR = ctx->stacks[1][0][ctx->stackDepth[1]];
+    { float ident[16]; identM(ident);
+      std::memcpy(const_cast<float*>(ctx->stacks[0][0][ctx->stackDepth[0]].m), ident, 64);
+      std::memcpy(const_cast<float*>(ctx->stacks[1][0][ctx->stackDepth[1]].m), ident, 64); } // clear quad is in clip space; bypass user MVP like drawTex
     if (!beginList()) {
+        std::memcpy(const_cast<float*>(ctx->stacks[0][0][ctx->stackDepth[0]].m), svMV.m, 64);
+        std::memcpy(const_cast<float*>(ctx->stacks[1][0][ctx->stackDepth[1]].m), svPR.m, 64);
         ctx->enDepthTest = svDepthTest; ctx->depthMask = svDepthMask; ctx->enStencil = svStencil;
         for (int c = 0; c < 4; ++c) ctx->colorMask[c] = svMask[c];
-        ctx->stencilFail = svSFail; ctx->stencilPassZFail = svSZFail; ctx->stencilPassZPass = svSPass; ctx->stencilFunc = svSFunc;
+        ctx->stencilFail = svSFail; ctx->stencilPassZFail = svSZFail; ctx->stencilPassZPass = svSPass; ctx->stencilFunc = svSFunc; ctx->stencilRef = svSRef;
         ctx->enScissor = svScissor; ctx->enBlend = svBlend; ctx->enAlphaTest = svAlpha; return;
     }
     flushTarget();
@@ -728,16 +759,18 @@ void Emitter::clear(GLbitfield mask) {
     EmitVertex v[6];
     const float corners[6][2]{{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
     for (int i = 0; i < 6; ++i) {
-        v[i].pos[0] = corners[i][0]; v[i].pos[1] = corners[i][1]; v[i].pos[2] = 1;
+        v[i].pos[0] = corners[i][0]; v[i].pos[1] = corners[i][1]; v[i].pos[2] = 2.f * ctx->clearDepth - 1.f;
         for (int c = 0; c < 4; ++c) v[i].col[c] = ctx->clearColor[c];
         v[i].tc0[0] = v[i].tc0[1] = v[i].tc1[0] = v[i].tc1[1] = 0;
         v[i].nrm[0] = v[i].nrm[1] = 0; v[i].nrm[2] = 1;
     }
     uploadAndDrawClear(v, 6);
     finishList();
+    std::memcpy(const_cast<float*>(ctx->stacks[0][0][ctx->stackDepth[0]].m), svMV.m, 64);
+    std::memcpy(const_cast<float*>(ctx->stacks[1][0][ctx->stackDepth[1]].m), svPR.m, 64);
     ctx->enDepthTest = svDepthTest; ctx->depthMask = svDepthMask; ctx->enStencil = svStencil;
     for (int c = 0; c < 4; ++c) ctx->colorMask[c] = svMask[c];
-    ctx->stencilFail = svSFail; ctx->stencilPassZFail = svSZFail; ctx->stencilPassZPass = svSPass; ctx->stencilFunc = svSFunc;
+    ctx->stencilFail = svSFail; ctx->stencilPassZFail = svSZFail; ctx->stencilPassZPass = svSPass; ctx->stencilFunc = svSFunc; ctx->stencilRef = svSRef;
     ctx->enScissor = svScissor; ctx->enBlend = svBlend; ctx->enAlphaTest = svAlpha;
     for (int c = 0; c < 4; ++c) ctx->curColor[c] = svCur[c];
 }
@@ -748,15 +781,15 @@ void Emitter::uploadAndDrawClear(const EmitVertex* v, unsigned n) {
     setupVertexFormat(w);
     const u32 buffer[3]{addr - 0x18000000u, 0x00043210u, stride << 16 | 5u << 28};
     w.run(reg::VertexBuffer0, buffer, 3);
-    const u32 words[]{0u, citrogx::commandHead(reg::PrimitiveConfig, 15, 2, false), 1,
+    const u32 words[]{0u, citrogx::commandHead(reg::PrimitiveConfig, 2, 0, false), 1,
         citrogx::commandHead(reg::PrimitiveRestart, 15, 0, false), 0x80000000u,
         citrogx::commandHead(reg::IndexBuffer, 15, 0, false), n, citrogx::commandHead(reg::VertexCount, 15, 0, false),
         0, citrogx::commandHead(reg::FirstVertex, 15, 0, false), 1,
-        citrogx::commandHead(reg::GeometryConfig2, 15, 1, false), 0,
-        citrogx::commandHead(reg::StartDraw, 15, 1, false), 1,
+        citrogx::commandHead(reg::GeometryConfig2, 1, 0, false), 0,
+        citrogx::commandHead(reg::StartDraw, 1, 0, false), 1,
         citrogx::commandHead(reg::DrawArrays, 15, 0, false), 1,
-        citrogx::commandHead(reg::StartDraw, 15, 1, false), 0,
-        citrogx::commandHead(reg::GeometryConfig2, 15, 1, false), 1,
+        citrogx::commandHead(reg::StartDraw, 1, 0, false), 0,
+        citrogx::commandHead(reg::GeometryConfig2, 1, 0, false), 1,
         citrogx::commandHead(reg::VertexFunction, 15, 0, false)};
     w.copy(words, (sizeof(words)/sizeof(words[0])));
     listWords += w.size();
@@ -834,11 +867,15 @@ bool Emitter::readPixels(GLint x, GLint y, GLsizei wdt, GLsizei hgt, GLenum form
         for (GLsizei col = 0; col < wdt; ++col) {
             std::uint8_t rgba[4];
             if (rotated) {
-                // hardware 256x400: hx = (th-1)-(y+row) [240], hy = (x+col) [400]
+                // GL window coords are y-up (bottom-left origin); the rotated
+                // placement (Painter convention) maps logical top-down (x,y) to
+                // hardware px=(tw-1)-y, py=(th-1)-x (see HostBackend::readPixel).
+                // Convert: y_td = vpH-1-(vpY+gy).
                 const int gx = x + col, gy = y + row;
-                const unsigned hx = unsigned(th - 1 - gy);
-                const unsigned hy = unsigned(gx);
-                if (hx >= tw || hy >= th || gx < 0 || gy < 0) { rgba[0] = rgba[1] = rgba[2] = 0; rgba[3] = 255; }
+                const int ytd = (ctx->vpH - 1) - (ctx->vpY + gy);
+                const unsigned hx = unsigned(tw - 1 - ytd);
+                const unsigned hy = unsigned(th - 1 - gx);
+                if (hx >= tw || hy >= th || gx < 0 || gy < 0 || ytd < 0) { rgba[0] = rgba[1] = rgba[2] = 0; rgba[3] = 255; }
                 else unpackPx(hx, hy, rgba);
             } else {
                 const int gx = x + col, gy = y + row;
