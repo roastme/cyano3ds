@@ -23,6 +23,8 @@
  *   6  copy      PPF linear -> linear RGB565 display transfer, verified
  *   7  tile      PPF linear -> tiled in VRAM -> linear, verified
  *   8  submit    P3D command list ending in FINALIZE + IRQ wait
+ *   9  texcopy   PPF TEXCOPY FCRAM -> VRAM -> FCRAM roundtrip, verified
+ *  10  submit2   SUBMIT_EX (bounce) + SUBMIT_EX zero-copy 640 KiB list (arena-phys)
  *
  * Usage: pica-smoke [--log FILE] [--max N] [--stage N] [--timeout-ms MS]
  */
@@ -465,6 +467,132 @@ static int stage_submit(void)
 	return 0;
 }
 
+static int stage_texcopy(void)
+{
+	const uint32_t size = 0x10000;
+	uint32_t src_off = 0x30000, dst_off = 0x40000;
+	uint32_t vram_off = 0x300000;
+	uint8_t *src = arena + src_off;
+	uint8_t *dst = arena + dst_off;
+	struct pica_texcopy t;
+	uint32_t seed = 4242;
+	uint32_t i;
+	int bad = 0;
+	double t0;
+
+	step("stage 9 texcopy: PPF TEXCOPY 0x%x bytes FCRAM 0x%llx -> VRAM 0x%llx",
+	     size, (unsigned long long)phys_of(src),
+	     (unsigned long long)(info.vram_phys + vram_off));
+	for (i = 0; i < size; i++)
+		src[i] = (uint8_t)lcg(&seed);
+	memset(dst, 0, size);
+	memset(&t, 0, sizeof(t));
+	t.src_phys = phys_of(src);
+	t.dst_phys = info.vram_phys + vram_off;
+	t.size = size;
+	t.in_dim = 0;
+	t.out_dim = 0;
+	t.src_size = size;
+	t.dst_size = size;
+	t.flags = 0;
+	t0 = now_ms();
+	if (ioctl(dev, PICA_IOC_TEXCOPY, &t) < 0) {
+		result("FAIL ioctl TEXCOPY (in): %s", strerror(errno));
+		return -1;
+	}
+	result("   texcopy in done in %.2f ms", now_ms() - t0);
+	step("stage 9b texcopy: VRAM -> FCRAM back into the arena");
+	t.src_phys = info.vram_phys + vram_off;
+	t.dst_phys = phys_of(dst);
+	t0 = now_ms();
+	if (ioctl(dev, PICA_IOC_TEXCOPY, &t) < 0) {
+		result("FAIL ioctl TEXCOPY (out): %s", strerror(errno));
+		return -1;
+	}
+	for (i = 0; i < size; i++)
+		if (src[i] != dst[i])
+			bad++;
+	if (bad) {
+		result("FAIL %d/%u bytes differ after texcopy roundtrip", bad, size);
+		return -1;
+	}
+	result("OK texcopy roundtrip verified in %.2f ms", now_ms() - t0);
+	return 0;
+}
+
+static void put_finalize(uint32_t *p)
+{
+	p[0] = 0x12345678u;
+	p[1] = (0xFu << 16) | 0x0010;
+}
+
+static int stage_submit_ex(void)
+{
+	struct pica_submit_ex sx;
+	uint32_t cmd[4];
+	uint32_t *big;
+	const uint32_t big_size = 640 * 1024;
+	uint32_t words = big_size / 4;
+	uint32_t i = 0;
+	double t0;
+
+	step("stage 10 submit_ex: extended ioctl, bounce path first");
+	put_finalize(cmd);
+	put_finalize(cmd + 2);
+	memset(&sx, 0, sizeof(sx));
+	sx.cmd_addr = (uint64_t)(uintptr_t)cmd;
+	sx.cmd_size = sizeof(cmd);
+	sx.flags = 0;
+	t0 = now_ms();
+	if (ioctl(dev, PICA_IOC_SUBMIT_EX, &sx) < 0) {
+		result("FAIL ioctl SUBMIT_EX (bounce): %s", strerror(errno));
+		return -1;
+	}
+	result("OK bounce submit_ex in %.2f ms (seq=%u words)", now_ms() - t0,
+	       sx.seq);
+	if (map_arena() < 0)
+		return -1;
+	if (arena_map < big_size + 0x20000) {
+		result("SKIP zero-copy 640 KiB list: user arena 0x%zx too small",
+		       arena_map);
+		return 0;
+	}
+	step("stage 10b submit_ex: zero-copy %u KiB list in the user arena",
+	     big_size / 1024);
+	big = (uint32_t *)(arena + 0x20000);
+	while (i + 2 <= words - 4) {
+		uint32_t k;
+
+		big[i++] = 0;
+		big[i++] = (0xFFu << 20) | 0x0010;
+		for (k = 0; k < 255; k++)
+			big[i++] = 0;
+		big[i++] = 0;
+	}
+	put_finalize(big + i);
+	i += 2;
+	if (i < words) {
+		put_finalize(big + i);
+		i += 2;
+	}
+	if (i != words) {
+		result("SKIP zero-copy list: filler landed on %u of %u words", i, words);
+		return 0;
+	}
+	memset(&sx, 0, sizeof(sx));
+	sx.cmd_addr = phys_of(big);
+	sx.cmd_size = big_size;
+	sx.flags = PICA_SUBMIT_ARENA_PHYS;
+	t0 = now_ms();
+	if (ioctl(dev, PICA_IOC_SUBMIT_EX, &sx) < 0) {
+		result("FAIL ioctl SUBMIT_EX (arena-phys 640 KiB): %s", strerror(errno));
+		return -1;
+	}
+	result("OK zero-copy submit_ex in %.2f ms (seq=%u words)", now_ms() - t0,
+	       sx.seq);
+	return 0;
+}
+
 /* ------------------------------------------------------------------ */
 
 static void usage(const char *argv0)
@@ -517,7 +645,7 @@ int main(int argc, char **argv)
 	if (ret == 0 && map_arena() < 0)
 		ret = -1;
 
-	for (i = 1; ret == 0 && i <= 8; i++) {
+	for (i = 1; ret == 0 && i <= 10; i++) {
 		if (only >= 0 && i != only)
 			continue;
 		if (only < 0 && i > max_stage)
@@ -539,6 +667,10 @@ int main(int argc, char **argv)
 			ret = stage_tile();
 		} else if (i == 8) {
 			ret = stage_submit();
+		} else if (i == 9) {
+			ret = stage_texcopy();
+		} else if (i == 10) {
+			ret = stage_submit_ex();
 		}
 		if (ret < 0) {
 			step("ABORTED at stage %d", i);
@@ -561,7 +693,7 @@ int main(int argc, char **argv)
 		       (unsigned long long)i2.n_timeout, i2.wedged);
 
 	if (only < 0 && max_stage >= 8 && ret == 0)
-		step("ALL STAGES OK (0..8): power, arena, fills, transfers, tiles, "
+		step("ALL STAGES OK (0..10): power, arena, fills, transfers, tiles, texcopy, "
 		     "command list + P3D IRQ");
 	step("pica-smoke done rc=%d", ret < 0 ? 1 : 0);
 	if (dev >= 0)

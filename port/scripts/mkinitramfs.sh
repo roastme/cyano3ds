@@ -587,6 +587,13 @@ grep -q "fbsay running" "$V/init" || {
 file "$V/bin/busybox" | grep -q "ELF" || {
 	echo "FAIL: /bin/busybox is not an ELF (did a redirect follow the symlink?)" >&2
 	exit 1; }
+# /dev/pica is created by devtmpfs at boot (miscdevice, mode 0666 in the
+# driver); the initramfs only ships the /dev directory.  Assert the on-device
+# selftest that checks the node is packed, so a kernel built without
+# CONFIG_CTR_PICA still reports FAIL instead of silently skipping the check.
+grep -q "/dev/pica exists" "$V/bin/selftest" || {
+	echo "FAIL: selftest has no /dev/pica check" >&2; exit 1; }
+echo "    /dev/pica: selftest checks the devtmpfs node (mode 0666 from the driver)"
 [ -x "$V/bin/fbsay" ] && [ -x "$V/bin/fbtest" ] && [ -x "$V/bin/powerkey" ] || {
 	echo "FAIL: test tools missing" >&2; exit 1; }
 

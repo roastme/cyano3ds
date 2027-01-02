@@ -58,6 +58,7 @@
 #include <linux/of_address.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -92,6 +93,8 @@
 #define GX_PPF_LEN		0x20
 #define GX_PPF_TC_INDIM		0x24
 #define GX_PPF_TC_OUTDIM	0x28
+#define GX_PPF_TC_SIZE		0x20	/* texture-copy length in bytes (libctru REG_GX_PPF_LEN) */
+#define GX_PPF_START		GX_PPF_CNT	/* 0xC18: write PPF_EN to start */
 #define GX_FILL_DST		0x00
 #define GX_FILL_END		0x04
 #define GX_FILL_DATA		0x08
@@ -211,6 +214,10 @@ struct ctr_pica {
 
 	struct mutex		lock;
 	struct completion	p3d_done;
+	struct completion	ppf_done;
+	struct completion	psc0_done;
+	struct completion	psc1_done;
+	atomic_t		open_count;
 	atomic_t		wedged;
 	u32			last_pdn;
 	u32			last_irq_stat;
@@ -221,6 +228,7 @@ struct ctr_pica {
 	/* statistics */
 	atomic64_t		n_fill;
 	atomic64_t		n_copy;
+	atomic64_t		n_texcopy;
 	atomic64_t		n_submit;
 	atomic64_t		n_irq;
 	atomic64_t		n_timeout;
@@ -237,6 +245,12 @@ static inline u32 pica_rd(struct ctr_pica *p, unsigned int off)
 static inline void pica_wr(struct ctr_pica *p, unsigned int off, u32 val)
 {
 	writel(val, p->gpu + off);
+}
+
+/* Release barrier for SMP: order GPU register/buffer writes. */
+static inline void pica_wmb(void)
+{
+	dsb();
 }
 
 static inline u32 pica_sys_rd(struct ctr_pica *p, unsigned int off)
@@ -405,7 +419,7 @@ static int pica_fill_locked(struct ctr_pica *p, phys_addr_t dst, u32 size,
 	unsigned int base = engine ? GX_FILL1 : GX_FILL0;
 	u32 irq_bit = engine ? PSC_IRQ_PSC1 : PSC_IRQ_PSC0;
 	u32 depth, cnt;
-	ktime_t deadline;
+	unsigned long wait;
 	bool done = false;
 	int ret = 0;
 
@@ -429,27 +443,42 @@ static int pica_fill_locked(struct ctr_pica *p, phys_addr_t dst, u32 size,
 	pica_wr(p, base + GX_FILL_CNT, depth);
 	if (pica_rd(p, GX_PSC_IRQ_STAT) & irq_bit)
 		pica_wr(p, base + GX_FILL_CNT, depth);
+	reinit_completion(engine ? &p->psc1_done : &p->psc0_done);
 
 	pica_wr(p, base + GX_FILL_DST, (u32)(dst >> 3));
 	pica_wr(p, base + GX_FILL_END, (u32)((dst + size) >> 3));
 	pica_wr(p, base + GX_FILL_DATA, value);
+	pica_wmb();
 	cnt = depth | PSC_FILL_EN;
 	pica_wr(p, base + GX_FILL_CNT, cnt);
 
-	deadline = ktime_add_ms(ktime_get(), pica_timeout_ms());
-	while (!done) {
-		u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
-		u32 c = pica_rd(p, base + GX_FILL_CNT);
+	{
+		unsigned long timeout = msecs_to_jiffies(pica_timeout_ms());
+		unsigned long left = timeout;
 
-		p->last_irq_stat = st;
-		if ((st & irq_bit) || (c & PSC_FILL_DONE))
-			done = true;
-		if (done)
-			break;
-		if (ktime_after(ktime_get(), deadline))
-			return pica_wedge(p, "memory fill");
-		udelay(5);
+		while (!done) {
+			wait = wait_for_completion_timeout(
+				engine ? &p->psc1_done : &p->psc0_done, left);
+			if (wait) {
+				done = true;
+				break;
+			}
+			u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
+			u32 c = pica_rd(p, base + GX_FILL_CNT);
+
+			p->last_irq_stat = st;
+			if ((st & irq_bit) || (c & PSC_FILL_DONE)) {
+				done = true;
+				break;
+			}
+			if (left == 0)
+				break;
+			left = timeout;
+		}
 	}
+	if (!done)
+		return pica_wedge(p, "memory fill");
+	pica_wmb();
 
 	/* stop the engine and clear the completion/IRQ latches */
 	pica_wr(p, base + GX_FILL_CNT, depth);
@@ -471,9 +500,9 @@ static int pica_fill_locked(struct ctr_pica *p, phys_addr_t dst, u32 size,
  */
 static int pica_copy_locked(struct ctr_pica *p, struct pica_copy *c)
 {
-	ktime_t deadline;
 	bool done = false;
 	u32 cnt;
+	long left;
 	u32 flags = c->flags & ~(u32)PPF_TEXCOPY;
 
 	if (!pica_range_ok(p, c->src_phys, c->src_size) ||
@@ -484,6 +513,7 @@ static int pica_copy_locked(struct ctr_pica *p, struct pica_copy *c)
 	pica_wr(p, GX_PPF + GX_PPF_CNT, 0);
 	if (pica_rd(p, GX_PSC_IRQ_STAT) & PSC_IRQ_PPF)
 		pica_wr(p, GX_PPF + GX_PPF_CNT, 0);
+	reinit_completion(&p->ppf_done);
 
 	pica_wr(p, GX_PPF + GX_PPF_IN, (u32)(c->src_phys >> 3));
 	pica_wr(p, GX_PPF + GX_PPF_OUT, (u32)(c->dst_phys >> 3));
@@ -491,27 +521,106 @@ static int pica_copy_locked(struct ctr_pica *p, struct pica_copy *c)
 	pica_wr(p, GX_PPF + GX_PPF_DT_INDIM, c->src_dim);
 	pica_wr(p, GX_PPF + GX_PPF_FLAGS, flags);
 	pica_wr(p, GX_PPF + GX_PPF_UNK14, 0);
+	pica_wmb();
 	pica_wr(p, GX_PPF + GX_PPF_CNT, PPF_EN);
 
-	deadline = ktime_add_ms(ktime_get(), pica_timeout_ms());
-	while (!done) {
-		u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
-		u32 cc = pica_rd(p, GX_PPF + GX_PPF_CNT);
+	{
+		unsigned long timeout = msecs_to_jiffies(pica_timeout_ms());
+		unsigned long left2 = timeout;
 
-		p->last_irq_stat = st;
-		if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE))
-			done = true;
-		if (done)
-			break;
-		if (ktime_after(ktime_get(), deadline))
-			return pica_wedge(p, "display transfer");
-		udelay(5);
+		while (!done) {
+			left = wait_for_completion_timeout(&p->ppf_done, left2);
+			if (left) {
+				done = true;
+				break;
+			}
+			u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
+			u32 cc = pica_rd(p, GX_PPF + GX_PPF_CNT);
+
+			p->last_irq_stat = st;
+			if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE)) {
+				done = true;
+				break;
+			}
+			if (left2 == 0)
+				break;
+			left2 = timeout;
+		}
 	}
+	if (!done)
+		return pica_wedge(p, "display transfer");
+	pica_wmb();
 
 	cnt = 0;
 	pica_wr(p, GX_PPF + GX_PPF_CNT, cnt);
 
 	atomic64_inc(&p->n_copy);
+	return 0;
+}
+
+/*
+ * Texture copy (PPF TEXCOPY).  Register order follows libctru
+ * GX_textureCopy(): IN/OUT, CFG with TEXCOPY forced, LEN, TC dims, CNT=1.
+ * in_dim/out_dim are (gap << 16) | width in 16-byte units; 0 = linear.
+ */
+static int pica_texcopy_locked(struct ctr_pica *p, struct pica_texcopy *t)
+{
+	bool done = false;
+	unsigned long left;
+	u64 src_size = t->src_size ? t->src_size : t->size;
+	u64 dst_size = t->dst_size ? t->dst_size : t->size;
+	u32 flags = t->flags | PPF_TEXCOPY;
+
+	if (!t->size || (t->src_phys & 15) || (t->dst_phys & 15))
+		return -EINVAL;
+	if (!pica_range_ok(p, t->src_phys, src_size) ||
+	    !pica_range_ok(p, t->dst_phys, dst_size))
+		return -EINVAL;
+
+	pica_wr(p, GX_PPF + GX_PPF_CNT, 0);
+	if (pica_rd(p, GX_PSC_IRQ_STAT) & PSC_IRQ_PPF)
+		pica_wr(p, GX_PPF + GX_PPF_CNT, 0);
+	reinit_completion(&p->ppf_done);
+
+	pica_wr(p, GX_PPF + GX_PPF_IN, (u32)(t->src_phys >> 3));
+	pica_wr(p, GX_PPF + GX_PPF_OUT, (u32)(t->dst_phys >> 3));
+	pica_wr(p, GX_PPF + GX_PPF_FLAGS, flags);
+	pica_wr(p, GX_PPF + GX_PPF_TC_SIZE, t->size);
+	pica_wr(p, GX_PPF + GX_PPF_TC_INDIM, t->in_dim);
+	pica_wr(p, GX_PPF + GX_PPF_TC_OUTDIM, t->out_dim);
+	pica_wmb();
+	pica_wr(p, GX_PPF + GX_PPF_START, PPF_EN);
+
+	{
+		unsigned long timeout = msecs_to_jiffies(pica_timeout_ms());
+
+		left = timeout;
+		while (!done) {
+			unsigned long r;
+
+			r = wait_for_completion_timeout(&p->ppf_done, left);
+			if (r)
+				break;
+			{
+				u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
+				u32 cc = pica_rd(p, GX_PPF + GX_PPF_CNT);
+
+				p->last_irq_stat = st;
+				if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE)) {
+					done = true;
+					break;
+				}
+			}
+			if (left == 0)
+				break;
+			left = timeout;
+		}
+	}
+	if (!done)
+		return pica_wedge(p, "texture copy");
+	pica_wmb();
+	pica_wr(p, GX_PPF + GX_PPF_CNT, 0);
+	atomic64_inc(&p->n_texcopy);
 	return 0;
 }
 
@@ -551,6 +660,31 @@ static irqreturn_t pica_irq(int irq, void *data)
 	 */
 	pica_wr(p, P3D_IRQ_ACK0, 0);
 	complete(&p->p3d_done);
+	return IRQ_HANDLED;
+}
+
+/* Generic handler for ppf/psc0/psc1: unconditional level-high ACK per
+ * source, mirroring the 3Beans GX_PSC_IRQ_STAT==0 workaround in pica_irq. */
+static irqreturn_t pica_irq_generic(int irq, void *data)
+{
+	struct ctr_pica *p = data;
+	u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
+
+	atomic64_inc(&p->n_irq);
+	p->last_irq_stat = st;
+	if (irq == p->irq_ppf) {
+		pica_wr(p, GX_PPF + GX_PPF_CNT, 0);
+		complete(&p->ppf_done);
+	} else if (irq == p->irq_psc0) {
+		pica_wr(p, GX_FILL0 + GX_FILL_CNT, 0);
+		complete(&p->psc0_done);
+	} else if (irq == p->irq_psc1) {
+		pica_wr(p, GX_FILL1 + GX_FILL_CNT, 0);
+		complete(&p->psc1_done);
+	} else {
+		pica_wr(p, P3D_IRQ_ACK0, 0);
+		complete(&p->p3d_done);
+	}
 	return IRQ_HANDLED;
 }
 
@@ -604,6 +738,7 @@ static int pica_submit_locked(struct ctr_pica *p, const void __user *user,
 		buf[n++] = P3D_FINALIZE_HDR;
 	}
 	wmb();
+	dsb();
 
 	/* acknowledge an old P3D IRQ so the new one has a clean edge */
 	pica_wr(p, P3D_IRQ_ACK0, 0);
@@ -644,6 +779,73 @@ static int pica_submit_locked(struct ctr_pica *p, const void __user *user,
 	return ret;
 }
 
+/*
+ * Kick a command buffer that is already in physical memory (zero-copy).
+ * Caller holds p->lock and has validated the FINALIZE tail and bounds.
+ * We must not append FINALIZE here: the commands live in the userspace
+ * arena and may be mmapped write-combined; appending would need a second
+ * mapping and could race a concurrent CPU writer.  Instead we require the
+ * trailing FINALIZE and validate alignment/bounds against the arena.
+ * p->arena is already the full-arena devm_ioremap_wc mapping, so reading
+ * the last two words through it is safe and needs no extra vmalloc.
+ */
+static int pica_submit_phys_locked(struct ctr_pica *p, phys_addr_t phys,
+				   u32 size, u32 *seq_out)
+{
+	u32 n = size / 4;
+	ktime_t deadline;
+	long wait;
+	int ret = 0;
+
+	if (!size || (size & 7) || size > SZ_1M)
+		return -EINVAL;
+	if (!pica_range_ok(p, phys, size))
+		return -EINVAL;
+	if (phys < p->arena_phys + p->cmdbuf_size ||
+	    phys + size > p->arena_phys + p->arena_size)
+		return -EINVAL;
+	if (n < 2 || !p->arena)
+		return -EINVAL;
+	{
+		u32 *tail = (u32 *)((u8 *)p->arena + (phys - p->arena_phys));
+
+		pica_wmb();
+		if (tail[n - 1] != P3D_FINALIZE_HDR ||
+		    tail[n - 2] != P3D_FINALIZE_VAL)
+			return -EINVAL;
+	}
+	pica_wr(p, P3D_IRQ_ACK0, 0);
+	udelay(2);
+	pica_wr(p, P3D_IRQ_REQ0, 0);
+	reinit_completion(&p->p3d_done);
+	pica_wr(p, P3D_CMDBUF_SIZE0, size >> 3);
+	pica_wr(p, P3D_CMDBUF_ADDR0, (u32)(phys >> 3));
+	wmb();
+	dsb();
+	pica_wr(p, P3D_CMDBUF_JUMP0, 1);
+	if (seq_out)
+		*seq_out = n;
+	deadline = ktime_add_ms(ktime_get(), PICA_SUBMIT_TIMEOUT_MS);
+	do {
+		wait = wait_for_completion_timeout(&p->p3d_done,
+				msecs_to_jiffies(PICA_SUBMIT_TIMEOUT_MS));
+		if (wait)
+			break;
+		if (pica_rd(p, GX_PSC_IRQ_STAT) & PSC_IRQ_P3D) {
+			wait = 1;
+			pica_wr(p, P3D_IRQ_ACK0, 0);
+			break;
+		}
+	} while (ktime_before(ktime_get(), deadline));
+	if (!wait) {
+		ret = pica_wedge(p, "command list (zero-copy)");
+	} else {
+		pica_wr(p, P3D_IRQ_ACK0, 0);
+		atomic64_inc(&p->n_submit);
+	}
+	return ret;
+}
+
 /* ------------------------------------------------------------------ */
 /* NFO / register dump                                                 */
 /* ------------------------------------------------------------------ */
@@ -669,6 +871,7 @@ static void pica_fill_info(struct ctr_pica *p, struct pica_info *info)
 	info->irq_psc1 = p->irq_psc1;
 	info->n_fill = atomic64_read(&p->n_fill);
 	info->n_copy = atomic64_read(&p->n_copy);
+	info->n_texcopy = atomic64_read(&p->n_texcopy);
 	info->n_submit = atomic64_read(&p->n_submit);
 	info->n_irq = atomic64_read(&p->n_irq);
 	info->n_timeout = atomic64_read(&p->n_timeout);
@@ -704,6 +907,19 @@ static void pica_regs_locked(struct ctr_pica *p, struct pica_regs *r)
 static int pica_open(struct inode *inode, struct file *file)
 {
 	file->private_data = pica_dev;
+	/* Phase 5 single-client enforcement: one opener at a time. */
+	if (atomic_cmpxchg(&pica_dev->open_count, 0, 1) != 0)
+		return -EBUSY;
+	file->private_data = pica_dev;
+	return 0;
+}
+
+static int pica_release(struct inode *inode, struct file *file)
+{
+	struct ctr_pica *p = file->private_data;
+
+	if (p)
+		atomic_set(&p->open_count, 0);
 	return 0;
 }
 
@@ -822,6 +1038,45 @@ static long pica_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		return ret;
 	}
 
+	case PICA_IOC_TEXCOPY: {
+		struct pica_texcopy t;
+
+		if (copy_from_user(&t, uarg, sizeof(t)))
+			return -EFAULT;
+		mutex_lock(&p->lock);
+		if (atomic_read(&p->wedged))
+			ret = -EIO;
+		else
+			ret = pica_texcopy_locked(p, &t);
+		mutex_unlock(&p->lock);
+		return ret;
+	}
+
+	case PICA_IOC_SUBMIT_EX: {
+		struct pica_submit_ex s;
+
+		if (copy_from_user(&s, uarg, sizeof(s)))
+			return -EFAULT;
+		mutex_lock(&p->lock);
+		if (atomic_read(&p->wedged)) {
+			ret = -EIO;
+		} else if (s.flags & PICA_SUBMIT_ARENA_PHYS) {
+			ret = pica_submit_phys_locked(p,
+					    (phys_addr_t)s.cmd_addr,
+					    s.cmd_size, &s.seq);
+		} else if (s.flags) {
+			ret = -EINVAL;
+		} else {
+			ret = pica_submit_locked(p,
+					       u64_to_user_ptr(s.cmd_addr),
+					       s.cmd_size, &s.seq);
+		}
+		mutex_unlock(&p->lock);
+		if (!ret && copy_to_user(uarg, &s, sizeof(s)))
+			ret = -EFAULT;
+		return ret;
+	}
+
 	case PICA_IOC_INIT: {
 		mutex_lock(&p->lock);
 		if (atomic_read(&p->wedged))
@@ -854,6 +1109,7 @@ static long pica_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 static const struct file_operations pica_fops = {
 	.owner		= THIS_MODULE,
 	.open		= pica_open,
+	.release	= pica_release,
 	.mmap		= pica_mmap,
 	.unlocked_ioctl	= pica_ioctl,
 	.compat_ioctl	= pica_ioctl,
@@ -885,6 +1141,7 @@ static int pica_proc_show(struct seq_file *m, void *v)
 	seq_printf(m, "wedged         %d\n", atomic_read(&p->wedged));
 	seq_printf(m, "fills          %llu\n", atomic64_read(&p->n_fill));
 	seq_printf(m, "copies         %llu\n", atomic64_read(&p->n_copy));
+	seq_printf(m, "texcopies      %llu\n", atomic64_read(&p->n_texcopy));
 	seq_printf(m, "submits        %llu\n", atomic64_read(&p->n_submit));
 	seq_printf(m, "irqs seen      %llu\n", atomic64_read(&p->n_irq));
 	seq_printf(m, "timeouts       %llu\n", atomic64_read(&p->n_timeout));
@@ -950,6 +1207,10 @@ static int ctr_pica_probe(struct platform_device *pdev)
 	p->dev = dev;
 	mutex_init(&p->lock);
 	init_completion(&p->p3d_done);
+	init_completion(&p->ppf_done);
+	init_completion(&p->psc0_done);
+	init_completion(&p->psc1_done);
+	atomic_set(&p->open_count, 0);
 
 	/*
 	 * These windows are shared with other drivers (ctr_lcd_fb owns the PDC
@@ -990,11 +1251,11 @@ static int ctr_pica_probe(struct platform_device *pdev)
 	if (!p->arena)
 		return -ENOMEM;
 
-	/* Keep the first 512 KiB of the arena for command list bounce buffers.
-	 * NovaGL caches up to a full frame's commands before one submit; real
-	 * games (Angry Birds) emit 74-76 KiB lists, which a 64 KiB bounce buffer
-	 * rejected with -EINVAL, silently dropping every frame that used one. */
-	p->cmdbuf_size = SZ_512K;
+	/* Keep the first 1 MiB of the arena for command list bounce buffers.
+	 * CitroGX emits 640 KiB command lists, which the old 512 KiB buffer
+	 * rejected; NovaGL/games also cached up to a full frame before one
+	 * submit (Angry Birds 74-76 KiB lists already outgrew 64 KiB). */
+	p->cmdbuf_size = SZ_1M;
 	p->cmdbuf = p->arena;
 	p->cmdbuf_phys = p->arena_phys;
 
@@ -1036,6 +1297,26 @@ static int ctr_pica_probe(struct platform_device *pdev)
 		}
 	}
 
+	/* PPF/PSC completions: register when present in DT, else poll fallback. */
+	if (ctr_pica_irq && p->irq_ppf > 0) {
+		ret = devm_request_irq(dev, p->irq_ppf, pica_irq_generic, 0,
+				       DRV_NAME "-ppf", p);
+		if (ret)
+			p->irq_ppf = -1;
+	}
+	if (ctr_pica_irq && p->irq_psc0 > 0) {
+		ret = devm_request_irq(dev, p->irq_psc0, pica_irq_generic, 0,
+				       DRV_NAME "-psc0", p);
+		if (ret)
+			p->irq_psc0 = -1;
+	}
+	if (ctr_pica_irq && p->irq_psc1 > 0) {
+		ret = devm_request_irq(dev, p->irq_psc1, pica_irq_generic, 0,
+				       DRV_NAME "-psc1", p);
+		if (ret)
+			p->irq_psc1 = -1;
+	}
+
 	p->misc.minor = MISC_DYNAMIC_MINOR;
 	p->misc.name = "pica";
 	/* Android's GLES vendor library runs inside app processes (uid app_xx),
@@ -1072,6 +1353,39 @@ static int ctr_pica_remove(struct platform_device *pdev)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+static int ctr_pica_suspend(struct device *dev)
+{
+	struct ctr_pica *p = dev_get_drvdata(dev);
+
+	if (!p)
+		return 0;
+	/* Drain in-flight work: taking the lock waits for any running ioctl. */
+	mutex_lock(&p->lock);
+	pica_wmb();
+	mutex_unlock(&p->lock);
+	return 0;
+}
+
+static int ctr_pica_resume(struct device *dev)
+{
+	struct ctr_pica *p = dev_get_drvdata(dev);
+
+	if (!p)
+		return 0;
+	mutex_lock(&p->lock);
+	pica_init_regs_locked(p);
+	mutex_unlock(&p->lock);
+	return 0;
+}
+#endif
+
+static const struct dev_pm_ops ctr_pica_pm_ops = {
+#if IS_ENABLED(CONFIG_PM_SLEEP)
+	SET_SYSTEM_SLEEP_PM_OPS(ctr_pica_suspend, ctr_pica_resume)
+#endif
+};
+
 static const struct of_device_id ctr_pica_of_match[] = {
 	{ .compatible = "nintendo,3ds-pica" },
 	{ }
@@ -1084,6 +1398,7 @@ static struct platform_driver ctr_pica_driver = {
 	.driver	= {
 		.name		= DRV_NAME,
 		.of_match_table	= ctr_pica_of_match,
+		.pm		= &ctr_pica_pm_ops,
 	},
 };
 builtin_platform_driver(ctr_pica_driver);

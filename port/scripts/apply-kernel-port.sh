@@ -28,7 +28,7 @@ say() { printf '\n==> %s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 STEP=0
-TOTAL=14
+TOTAL=15
 step() { STEP=$((STEP + 1)); say "$STEP/$TOTAL  $*"; }
 
 [ -f "$KD/Makefile" ] || die "no kernel tree at $KD"
@@ -978,5 +978,100 @@ python3 "$PORT/scripts/fix-ctr-time-cleanup.py" "$KD"
 step "kernel: print the oops PC/LR again at the end of the dump"
 # ---------------------------------------------------------------------------
 python3 "$PORT/scripts/add-oops-summary.py" "$KD"
+
+# ---------------------------------------------------------------------------
+step "kernel: PICA200 GPU (/dev/pica, ctr_pica)"
+# ---------------------------------------------------------------------------
+# The driver and its UAPI header are vendored (recovered from the gpu-overnight
+# tree); this wires gpu@10400000 + the reserved arena into the DTs and enables
+# CONFIG_CTR_PICA.  KTR: 32 MiB at 0x25000000 (ends 0x27000000, clear of the
+# 0x27800000 initrd).  CTR: 16 MiB at 0x26000000 (ends 0x27000000, also clear;
+# the CTR dtsi reserves nothing else, and its FCRAM is 0x20000000+0x8000000).
+# The shared dtsi carries a lean 16 MiB arena at 0x25000000 as the fallback.
+install -m 644 "$PORT/kernel/drivers/platform/nintendo3ds/ctr_pica.c" \
+	"$KD/drivers/platform/nintendo3ds/ctr_pica.c"
+mkdir -p "$KD/include/uapi/linux"
+install -m 644 "$PORT/kernel/include/uapi/linux/ctr_pica.h" \
+	"$KD/include/uapi/linux/ctr_pica.h"
+python3 - "$KD" "$PORT" <<'PY'
+import sys, pathlib
+kd = pathlib.Path(sys.argv[1]); port = pathlib.Path(sys.argv[2])
+kc = kd / "drivers/platform/nintendo3ds/Kconfig"
+s = kc.read_text()
+if "CTR_PICA" not in s:
+    entry = (port / "kernel/patches/Kconfig-CTR_PICA.txt").read_text()
+    entry = entry.split("config CTR_PICA", 1)[1]
+    entry = "\nconfig CTR_PICA" + entry.split("End of snippet", 1)[0].rstrip() + "\n\n"
+    i = s.rindex("\nendif")
+    kc.write_text(s[:i] + entry + s[i:])
+    print("    Kconfig: added CTR_PICA")
+mk = kd / "drivers/platform/nintendo3ds/Makefile"
+s = mk.read_text()
+if "CTR_PICA" not in s:
+    mk.write_text(s.rstrip() + "\nobj-$(CONFIG_CTR_PICA) += ctr_pica.o\n")
+    print("    Makefile: added ctr_pica.o")
+dtsi = kd / "arch/arm/boot/dts/nintendo3ds.dtsi"
+s = dtsi.read_text()
+marker = "\tpica: gpu@10400000 "
+while marker in s:
+    i = s.index(marker); c = s.rindex("\t/*", 0, i)
+    j = s.index("\n\t};\n", i) + len("\n\t};\n")
+    while c > 0 and s[c-1] == '\n': c -= 1
+    s = s[:c] + s[j:]
+arena_marker = "\t\tpica_arena: pica-arena@25000000 "
+while arena_marker in s:
+    i = s.index(arena_marker); c = s.rindex("\t\t/*", 0, i) if "\t\t/*" in s[:i] else i
+    j = s.index("\n\t\t};\n", i) + len("\n\t\t};\n")
+    s = s[:i] + s[j:]
+blocks = ("\t/*\n"
+"\t * PICA200 GPU.  Reg windows: GX+P3D command block, VRAM, CFG11/PDN.\n"
+"\t * Interrupts are level-high; the driver ACKs unconditionally in its\n"
+"\t * handlers (3Beans reports GX_PSC_IRQ_STAT=0 even when an IRQ fires).\n"
+"\t * The arena is carved out of FCRAM by the reserved-memory node above.\n"
+"\t */\n"
+"\tpica: gpu@10400000 {\n"
+"\t\tcompatible = \"nintendo,3ds-pica\";\n"
+"\t\treg = <0x10400000 0x2000>, <0x18000000 0x600000>, <0x10140000 0x2000>;\n"
+"\t\treg-names = \"gpu\", \"vram\", \"sys\";\n"
+"\t\tinterrupt-parent = <&gic>;\n"
+"\t\tmemory-region = <&pica_arena>;\n"
+"\t\tinterrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>,\n"
+"\t\t\t     <GIC_SPI 12 IRQ_TYPE_LEVEL_HIGH>,\n"
+"\t\t\t     <GIC_SPI 8 IRQ_TYPE_LEVEL_HIGH>,\n"
+"\t\t\t     <GIC_SPI 9 IRQ_TYPE_LEVEL_HIGH>;\n"
+"\t\tinterrupt-names = \"p3d\", \"ppf\", \"psc0\", \"psc1\";\n"
+"\t\tstatus = \"okay\";\n"
+"\t};\n\n"
+"\treserved-memory {\n"
+"\t\t#address-cells = <1>;\n"
+"\t\t#size-cells = <1>;\n"
+"\t\tranges;\n\n"
+"\t\tpica_arena: pica-arena@25000000 {\n"
+"\t\t\treg = <0x25000000 0x01000000>;\n"
+"\t\t\tno-map;\n"
+"\t\t};\n"
+"\t};\n\n")
+assert "\n\tsoc {\n" in s, "dtsi: soc anchor not found"
+s = s.replace("\n\tsoc {\n", "\n" + blocks + "\tsoc {\n", 1)
+dtsi.write_text(s)
+print("    dtsi: gpu@10400000 + pica_arena (16MiB @0x25000000) in place")
+for name, addr, size in (("nintendo3ds_ktr.dts", "0x25000000", "0x02000000"),
+                         ("nintendo3ds_ctr.dts", "0x26000000", "0x01000000")):
+    p = kd / "arch/arm/boot/dts" / name
+    s = p.read_text()
+    if "pica_arena" in s:
+        # strip any previous &pica_arena override (comment + node)
+        while "&pica_arena" in s:
+            i = s.index("&pica_arena"); c = s.rindex("/*", 0, i)
+            j = s.index("\n};", i) + len("\n};")
+            # also swallow a following blank line if present
+            if s[j:j+1] == "\n": j += 1
+            s = s[:c] + s[j:]
+    override = ("/* PICA arena: %s at %s (see nintendo3ds.dtsi). */\n"
+                "&pica_arena {\n\treg = <%s %s>;\n};\n" %
+                ("32MiB" if size == "0x02000000" else "16MiB", addr, addr, size))
+    p.write_text(s.rstrip() + "\n\n" + override)
+    print("    %s: &pica_arena %s @%s in place" % (name, size, addr))
+PY
 
 say "done - now run build-kernel.sh"

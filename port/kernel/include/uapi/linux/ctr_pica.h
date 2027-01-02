@@ -11,7 +11,7 @@
 #include <linux/types.h>
 #include <linux/ioctl.h>
 
-#define PICA_ABI_VERSION	1
+#define PICA_ABI_VERSION	2
 
 struct pica_info {
 	__u32	abi;
@@ -66,6 +66,27 @@ struct pica_submit {
 	__u32	seq;		/* out: words submitted including FINALIZE */
 };
 
+/* Texture copy (PPF TEXCOPY mode). Addresses are physical, 16-byte aligned. */
+struct pica_texcopy {
+	__u64	src_phys;
+	__u64	dst_phys;
+	__u32	size;		/* total bytes to transfer */
+	__u32	in_dim;		/* GX_PPF_TC_INDIM: (gap << 16) | width (16-byte units, 0 = linear) */
+	__u32	out_dim;	/* GX_PPF_TC_OUTDIM: (gap << 16) | width (16-byte units, 0 = linear) */
+	__u32	src_size;	/* bytes GPU may read from src_phys (0 => size) */
+	__u32	dst_size;	/* bytes GPU may write at dst_phys (0 => size) */
+	__u32	flags;		/* extra PPF flags; kernel forces PPF_TEXCOPY (BIT(3)) */
+};
+
+#define PICA_SUBMIT_ARENA_PHYS	(1U << 0)
+struct pica_submit_ex {
+	__u64	cmd_addr;
+	__u32	cmd_size;
+	__u32	flags;
+	__u32	seq;
+	__u32	pad;
+};
+
 /* Register snapshot; offsets are relative to 0x10400000. */
 #define PICA_REGS_MAX	64
 
@@ -87,5 +108,7 @@ struct pica_regs {
 #define PICA_IOC_ACK		_IO(PICA_IOC_MAGIC, 0x06)
 /* Program GPU_CLK / VRAM banks / PPF+PSC IRQ state / P3D IRQ compare. */
 #define PICA_IOC_INIT		_IO(PICA_IOC_MAGIC, 0x07)
+#define PICA_IOC_TEXCOPY	_IOW(PICA_IOC_MAGIC, 0x08, struct pica_texcopy)
+#define PICA_IOC_SUBMIT_EX	_IOWR(PICA_IOC_MAGIC, 0x09, struct pica_submit_ex)
 
 #endif /* _LINUX_CTR_PICA_H */

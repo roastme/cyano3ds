@@ -273,6 +273,16 @@ if [ -x /bin/pcmtest ]; then
 	esac
 fi
 
+echo "--- PICA200 GPU (/dev/pica) ---"
+check "/dev/pica exists" test -c /dev/pica
+check "/dev/pica usable by apps (0666)" sh -c '[ "$(stat -c %a /dev/pica 2>/dev/null)" = 666 ]'
+if kmsg 'ctr_pica|/dev/pica' >/dev/null; then
+	pass "pica driver probed"
+	info "$(kmsg 'ctr_pica|/dev/pica' | tail -n 1 | strip)"
+else
+	info "no ctr_pica probe line in kmsg (older kernel or log rotated)"
+fi
+
 echo "--- cameras (ctr_cam.c + CameraHardwareN3ds) ---"
 check "/dev/ctr_cam exists" test -c /dev/ctr_cam
 check "/dev/ctr_cam usable by mediaserver (0666)" sh -c '[ "$(stat -c %a /dev/ctr_cam)" = 666 ]'
