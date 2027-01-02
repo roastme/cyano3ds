@@ -4,30 +4,50 @@
  * glibc-compiled objects reference a few libc symbols bionic spells
  * differently (__errno_location) or does not export as data (stdout/stderr).
  * The stdio functions are reimplemented on write(2) so no glibc FILE layout is
- * ever touched: NovaGL only logs with them.
+ * ever touched: only log diagnostics use them (device_linux, egl_pica).
+ *
+ * Phase 5: the C++ objects are built -fno-rtti -fno-exceptions with
+ * hidden visibility and linked -nostdlib++ (build.sh), so nothing here
+ * may drag in libstdc++ either; libGLES_pica.map exports egl/gl only.
  *
  * IMPORTANT: bionic libc *does* export fprintf/fwrite/puts/..., so a dlopen'ed
  * libGLES_pica.so must bind its own calls to these shims instead of libc's
  * (that is what -Wl,-Bsymbolic-functions in build.sh is for).  Otherwise libc's
  * fwrite() is handed the fake (FILE *)2 stderr above and dereferences address
- * 0x0e: that was the 2026-11-12 SIGSEGV in nova_init_ex, before C3D_Init.
+ * 0x0e: that was the 2026-11-12 SIGSEGV in old nova_init_ex, before C3D_Init.
  * fwrite() therefore understands both the fake 0/1/2 streams (write(2)) and
  * real libc FILE *s from fopen() in the texture cache (fileno + write(2)).
  */
 #define _GNU_SOURCE
+/* <stdio.h> is deliberately NOT included: glibc's fortified header
+ * (bits/stdio2-decl.h) requires its own __gnuc_va_list and conflicts
+ * with the FILE/fprintf shims below (the old NovaGL build used the
+ * vendored glibc headers where it compiled). Declare only what this
+ * file needs; FILE stays opaque and the 0/1/2 fake streams are never
+ * dereferenced by libc code (see the header note above). */
 #include <stdarg.h>
-#include <stdio.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
 #include <math.h>
 
-extern int *__errno(void);
+typedef struct _IO_FILE FILE;
+extern int fileno(FILE *stream);
+extern int vsnprintf(char *str, size_t size, const char *format, va_list ap);
+extern int snprintf(char *str, size_t size, const char *format, ...);
+
+/* __errno_location: bionic exposes this; glibc threads use a
+ * thread-local int reached via __errno_location() itself. Return a
+ * real TLS int (same address for the whole thread) rather than
+ * calling glibc's __errno(), which is not a public dynamic symbol
+ * on modern glibc and fails to load on the host. */
+static __thread int pica_errno;
 
 int *__errno_location(void)
 {
-	return __errno();
+	return &pica_errno;
 }
 
 /* Data symbols glibc code may reference; never dereferenced. */
@@ -41,9 +61,9 @@ static int fd_of(FILE *f)
 }
 
 /* liblog is present on every Android build; declared by hand so this file needs
- * no NDK headers.  Logcat mirrors whatever NovaGL/citro3d print to stderr, which
+ * no NDK headers.  Logcat mirrors whatever citrogx_linux/gles1 print to stderr, which
  * is what tells us how far GL initialisation got (fd 2 is /dev/null in an app).
- * The budget keeps a per-frame printf() in NovaGL from flooding the buffer. */
+ * The budget keeps a per-frame printf() from flooding the buffer. */
 extern int __android_log_write(int prio, const char *tag, const char *text);
 #define ANDROID_LOG_INFO 4
 static int log_budget = 600;
@@ -62,7 +82,7 @@ static void logcat(const char *buf, int n)
 	while (m > 0 && (line[m - 1] == '\n' || line[m - 1] == '\r'))
 		line[--m] = 0;
 	if (m > 0)
-		(void)__android_log_write(ANDROID_LOG_INFO, "nova", line);
+		(void)__android_log_write(ANDROID_LOG_INFO, "pica", line);
 }
 
 static int emit(FILE *f, const char *buf, int n)
@@ -101,8 +121,8 @@ int fprintf(FILE *f, const char *fmt, ...)
 
 /*
  * gcc -O2 turns fprintf(f, "literal\n") into fwrite("literal\n", 1, 19, f),
- * so the shim has to provide fwrite too - exactly 16 bytes of "[nova] ..."
- * were the first thing nova_init_ex wrote when it crashed.
+ * so the shim has to provide fwrite too - exactly 16 bytes of "[pica] ..."
+ * were the first thing that init wrote when it crashed.
  */
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *f)
 {
@@ -223,7 +243,7 @@ void sincosf(float x, float *s, float *c)
 	*c = cosf(x);
 }
 
-/* ---- GL entry points NovaGL's loader table references but does not implement ---- */
+/* ---- GL debug entry points some callers probe for (inert stubs) ---- */
 void glDebugMessageCallback(void *callback, const void *userParam)
 {
 	(void)callback; (void)userParam;
@@ -238,6 +258,6 @@ void glPushDebugGroup(unsigned int source, unsigned int id, int length, const ch
 }
 void glPopDebugGroup(void) {}
 
-/* Referenced from NovaGL's GL/EGL extension lookup table. */
+/* Referenced from the EGL extension lookup table. */
 unsigned long long eglGetSystemTimeNV(void) { return 0; }
 unsigned long long eglGetSystemTimeFrequencyNV(void) { return 1000000000ull; }

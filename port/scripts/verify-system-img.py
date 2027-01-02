@@ -20,7 +20,14 @@ under port/userland/device*/), not a prebuilt or unpatched image:
     /lib/hw, the sensor feature XMLs and /etc/media_profiles.xml;
   * the software graphics stack is present (/lib/libEGL.so,
     /lib/egl/libGLES_android.so, /lib/hw/gralloc.default.so) and no
-    egl.cfg/Adreno/cooper graphics leftovers are present;
+    egl.cfg/Adreno/cooper graphics leftovers are present (the one
+    exception: the optional PICA200 hardware stack below);
+  * optional (only when present, never required): the PICA200 EGL
+    driver /lib/egl/libGLES_pica.so plus its /system/etc/egl.cfg
+    entry (`0 1 pica`) - when installed, libGLES_pica.so must still
+    be the hardware driver (no Adreno/cooper strings) and egl.cfg
+    must name pica; when absent the software-only checks above still
+    pass unchanged;
   * /build.prop carries the expected 3DS property values for the flavor
     (density, hardware/platform, heaps, dexopt-data-only, product
     identity, telephony/setupwizard, wifi.interface, ...), as produced
@@ -140,9 +147,10 @@ EXPECTED_PROPS = {
 }
 
 # Graphics leftovers that must not be produced by a 3DS source build
-# (software GLES1 + generic gralloc only; see BoardConfig.mk).
+# (software GLES1 + generic gralloc only; see BoardConfig.mk). The
+# PICA200 driver is the single permitted hardware entry: it is
+# checked separately below and only when present.
 FORBIDDEN_GRAPHICS = (
-    "/lib/egl/egl.cfg",
     "/lib/egl/libEGL_adreno200.so",
     "/lib/egl/libGLESv1_CM_adreno200.so",
     "/lib/egl/libGLESv2_adreno200.so",
@@ -151,6 +159,15 @@ FORBIDDEN_GRAPHICS = (
     "/lib/hw/copybit.cooper.so",
     "/lib/hw/lights.cooper.so",
 )
+
+# Optional PICA200 hardware EGL driver (Phase 5, port/gpu/android/).
+# Installed as /lib/egl/libGLES_pica.so with the loader entry
+# "0 1 pica" in /system/etc/egl.cfg (egl.cfg in the image-root layout
+# is /etc/egl.cfg here, matching how the loader resolves it).
+PICA_LIB = "/lib/egl/libGLES_pica.so"
+PICA_LIB_ALT = "/system/lib/egl/libGLES_pica.so"
+PICA_EGL_CFG = "/etc/egl.cfg"
+PICA_EGL_CFG_ALT = "/system/etc/egl.cfg"
 
 DEBUGGER_TIMEOUT = 120
 
@@ -436,8 +453,69 @@ def main(argv):
         for lib in FORBIDDEN_GRAPHICS:
             if img.exists(lib):
                 fail(
-                    "%s: unexpected graphics leftover (egl.cfg/Adreno blobs "
+                    "%s: unexpected graphics leftover (Adreno/cooper blobs "
                     "must not be produced by a 3DS source build)" % lib
+                )
+
+        # --- optional PICA200 hardware EGL driver (only when present) ----
+        # Existing software-only images must keep passing: absence of
+        # libGLES_pica.so is a note, never a failure. When present,
+        # the driver must be ours (CitroGX /dev/pica), must not carry
+        # Adreno/cooper markers, and its egl.cfg entry must name pica
+        # as implementation 1 (0 = android/software stays first so
+        # SurfaceFlinger keeps libagl).
+        pica_path, pica_data = img.find_first((PICA_LIB, PICA_LIB_ALT))
+        if pica_data is None:
+            cfg_path, cfg_data = img.find_first(
+                (PICA_EGL_CFG, PICA_EGL_CFG_ALT)
+            )
+            if cfg_data is not None and re.search(
+                rb"(?m)^0\s+1\s+pica\s*$", cfg_data
+            ):
+                fail(
+                    "%s names implementation 1 'pica' but %s is "
+                    "missing (the loader would fail to load it)"
+                    % (cfg_path, PICA_LIB)
+                )
+            else:
+                notes.append(
+                    "pica: no %s (software GLES only; build port/gpu/android "
+                    "to enable the PICA200 driver)" % PICA_LIB
+                )
+        else:
+            for marker in (b"/dev/pica", b"PICA200", b"CitroGX"):
+                if marker not in pica_data:
+                    fail(
+                        "%s: marker %s not found (not the CitroGX "
+                        "PICA200 driver from port/gpu/android)"
+                        % (pica_path, marker.decode())
+                    )
+            for marker in (b"adreno", b"cooper", b"q3dtools"):
+                if marker.lower() in pica_data.lower():
+                    fail(
+                        "%s: unexpected %s marker (Adreno/cooper blob, "
+                        "not a 3DS source build)" % (pica_path, marker.decode())
+                    )
+            cfg_path, cfg_data = img.find_first(
+                (PICA_EGL_CFG, PICA_EGL_CFG_ALT)
+            )
+            if cfg_data is None:
+                fail(
+                    "%s present but no egl.cfg (%s/%s): the loader "
+                    "cannot select the pica implementation"
+                    % (pica_path, PICA_EGL_CFG, PICA_EGL_CFG_ALT)
+                )
+            elif not re.search(rb"(?m)^0\s+1\s+pica\s*$", cfg_data):
+                fail(
+                    "%s: missing '0 1 pica' entry (expected "
+                    "'0 0 android' + '0 1 pica' from port/gpu/android/egl.cfg)"
+                    % cfg_path
+                )
+            else:
+                notes.append(
+                    "pica: %s present with its egl.cfg entry (%s); "
+                    "SurfaceFlinger stays on android/software (impl 0)"
+                    % (pica_path, cfg_path)
                 )
 
         # --- build.prop: expected 3DS property values (read-only) ----------

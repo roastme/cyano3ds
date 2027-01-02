@@ -1,0 +1,7 @@
+{
+  global:
+    egl*;
+    gl*;
+  local:
+    *;
+};
