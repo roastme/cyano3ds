@@ -1338,8 +1338,14 @@ void flush(const void* p, std::size_t size) {
     __builtin___clear_cache(reinterpret_cast<char*>(const_cast<void*>(p)),
                             reinterpret_cast<char*>(const_cast<std::uint8_t*>(
                                 static_cast<const std::uint8_t*>(p) + size)));
-#if defined(__arm__) || defined(__aarch64__)
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_ARCH) && __ARM_ARCH >= 7)
     __asm__ volatile("dsb" ::: "memory");
+#elif defined(__arm__)
+    // ARMv6 / ARMv6K (3DS ARM11MPCore) does not have the ARMv7 `dsb`
+    // mnemonic; CP15 c7, c10, 4 is the architectural Data Synchronization
+    // Barrier (accessible from User mode on ARM11MPCore).
+    std::uint32_t zero = 0;
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 4" : : "r"(zero) : "memory");
 #else
     std::atomic_thread_fence(std::memory_order_seq_cst);
 #endif
