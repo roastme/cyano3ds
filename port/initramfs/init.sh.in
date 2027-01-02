@@ -2575,6 +2575,38 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		export ANDROID_CACHE=/data
 		export ANDROID_DATA=/data
 		say "dalvik-cache: /data (dexopt-data-only=1); ANDROID_CACHE=/data"
+		# Wireless ADB (CM7): CYANO3DS/adb on the card boots adbd on TCP 5555
+		# (root shell; the [3ds] Wireless ADB service in init.rc is disabled
+		# until service.adb.tcp.port=5555).  Gingerbread property order:
+		# property_init() loads /default.prop first, then
+		# start_property_service() loads /system/build.prop, whose
+		# service.adb.tcp.port=0 OVERWRITES a 5555 written here
+		# (property_set() overwrites every non-ro.* key; only ro.* lock),
+		# after which queue_all_property_triggers() would see 0.  So also
+		# spawn a one-shot waiter that setprops 5555 once the property
+		# socket exists; the (live, or queued) on-property trigger then
+		# starts adbd, and Settings can still toggle it off afterwards.
+		# Without the flag the build default (0) stands.
+		if [ -e /mnt/sd/CYANO3DS/adb ]; then
+			if [ -x /sbin/adbd ]; then
+				sed -i '/^service\.adb\.tcp\.port=/d' /default.prop 2>/dev/null
+				echo 'service.adb.tcp.port=5555' >> /default.prop 2>/dev/null
+			fi
+			say "wireless-adb: ON (CYANO3DS/adb present)"
+			if [ -x /sbin/adbd ] && [ -x /system/bin/setprop ]; then
+				(
+					i=0
+					while [ ! -e /dev/socket/property_service ] && [ "$i" -lt 300 ]; do
+						i=$((i + 1))
+						sleep 1
+					done
+					/system/bin/setprop service.adb.tcp.port 5555 2>/dev/null && \
+						say "wireless-adb: service.adb.tcp.port=5555 requested"
+				) >/dev/null 2>&1 &
+			fi
+		else
+			say "wireless-adb: off"
+		fi
 		# Hardware dump while Android was still not running: after a change
 		# to the i2c controller, a sensor driver or a DT address, one boot
 		# says which addresses answer on which bus and which IIO devices

@@ -107,6 +107,12 @@ jobs:
           service dhcpcd_wlan0 /system/bin/dhcpcd
           service dhcpcd /system/bin/dhcpcd
           EOF
+          # Wireless ADB: mkinitramfs.sh hard-requires $AD/adbd for CM7.
+          cat > out/cm7-init/adbd <<'EOF'
+          #!/bin/sh
+          echo fake adbd
+          EOF
+          chmod 0755 out/cm7-init/adbd
           cat > out/cm7-init/default.prop <<'EOF'
           ro.secure=0
           ro.debuggable=1

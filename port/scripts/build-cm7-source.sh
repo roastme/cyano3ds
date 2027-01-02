@@ -23,8 +23,8 @@
 #      fakeroot with the tree root-owned and xbin/su setuid (04755 via
 #      chmod 06755 by fakeroot before mke2fs - the tree on disk is not
 #      changed),
-#   5. stages out/cm7-init/ (init, init.rc, default.prop copied unchanged
-#      from the build's root/) for mkinitramfs.sh ANDROID_FLAVOR=cm7,
+#   5. stages out/cm7-init/ (init, init.rc, default.prop, adbd copied
+#      unchanged from the build's root/) for mkinitramfs.sh ANDROID_FLAVOR=cm7,
 #   6. runs port/scripts/verify-system-img.py on the packed system image.
 #
 # Usage:
@@ -128,6 +128,21 @@ for marker in /dev/ctr_cam N3DS_CAMERA_HAL rgb565; do
 		exit 1; }
 done
 echo "    libcameraservice.so carries the in-tree camera HAL markers"
+# Wireless ADB: the stock adbd is replaced at source time by
+# fix-cm-adbd.py (TCP-only, root when enabled).  Fail closed like the
+# camera service above: a stock adbd without the markers would serve
+# USB/shell-only adb and drop privileges under ro.secure=1.
+[ -f "$RAMDISK/sbin/adbd" ] || {
+	echo "error: build ramdisk lacks sbin/adbd (wireless ADB not built?)" >&2
+	apply_hint
+	exit 1; }
+for marker in N3DS_ADBD_TCP_READY sys.adb.tcp.ready; do
+	grep -a -q -F "$marker" "$RAMDISK/sbin/adbd" || {
+		echo "error: sbin/adbd lacks the '$marker' marker (fix-cm-adbd.py not applied/rebuilt?)" >&2
+		apply_hint
+		exit 1; }
+done
+echo "    sbin/adbd carries the wireless-ADB (TCP) markers"
 
 grep -q '^key 15[[:space:]]\+TAB' "$SYSDIR/usr/keylayout/qwerty.kl" \
 	&& grep -q '^key 217[[:space:]]\+SEARCH' "$SYSDIR/usr/keylayout/qwerty.kl" || {
@@ -215,7 +230,7 @@ mke2fs -q -t ext4 -O ^has_journal -b 4096 -L data -F \
 printf '%-40s %s\n' "data.img" "$(du -h "$OUT/android/data.img" | cut -f1)"
 
 # ---------------------------------------------------------------------------
-say "5/6  CM7 boot stage (init + init.rc + default.prop, copied unchanged)"
+say "5/6  CM7 boot stage (init + init.rc + default.prop + adbd, copied unchanged)"
 # ---------------------------------------------------------------------------
 STAGE="$OUT/cm7-init"
 rm -rf "$STAGE"
@@ -223,11 +238,13 @@ mkdir -p "$STAGE"
 cp "$RAMDISK/init" "$STAGE/init"
 cp "$RAMDISK/init.rc" "$STAGE/init.rc"
 cp "$RAMDISK/default.prop" "$STAGE/default.prop"
+cp "$RAMDISK/sbin/adbd" "$STAGE/adbd"
 # Copied unchanged: the staged boot files must be byte-identical to the
 # build's root/ (no binary or text patching at packaging time).
 cmp "$RAMDISK/init" "$STAGE/init"
 cmp "$RAMDISK/init.rc" "$STAGE/init.rc"
 cmp "$RAMDISK/default.prop" "$STAGE/default.prop"
+cmp "$RAMDISK/sbin/adbd" "$STAGE/adbd"
 file "$STAGE/init" | sed 's/^/    /'
 ls -l "$STAGE" | sed 's/^/    /'
 

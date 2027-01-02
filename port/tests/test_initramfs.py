@@ -66,6 +66,18 @@ check(b"service vold /bin/fakevold" in rc.encode(), "initramfs init.rc still sta
 # program directly, so calling /system/bin/am without sh fails with ENOEXEC).
 check("on property:sys.boot_completed=1\n    start media_mounted" in rc,
       "initramfs init.rc lacks the boot-completed media_mounted trigger")
+if flavor == "cm7":
+    # Wireless ADB: mkinitramfs.sh hard-requires $AD/adbd for CM7 and packs
+    # it at /sbin/adbd; init.rc enables it only on service.adb.tcp.port=5555.
+    check("sbin/adbd" in files, "initramfs lacks /sbin/adbd (wireless ADB)")
+    if "sbin/adbd" in files:
+        check(files["sbin/adbd"][0] & 0o111, "/sbin/adbd is not executable")
+    for needle in ("service adbd /sbin/adbd",
+                   "on property:service.adb.tcp.port=5555",
+                   "on property:service.adb.tcp.port=0",
+                   "on property:service.adb.tcp.port=-1",
+                   "start adbd", "stop adbd"):
+        check(needle in rc, f"initramfs init.rc lacks {needle!r}")
 check("service media_mounted /system/bin/sh /system/bin/am broadcast "
       "-a android.intent.action.MEDIA_MOUNTED -d file:///mnt/sdcard" in rc,
       "initramfs init.rc lacks the sh-wrapped MEDIA_MOUNTED broadcast service")

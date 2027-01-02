@@ -21,7 +21,9 @@
 #   cm7: ANDROID_CACHE=/data; comment yaffs2/yfs2/ext4/squashfs/rootfs
 #        mounts, apanic, hung_task and lowmemorykiller writes; drop
 #        ueventd/dbus/bluetooth*/flash_recovery/setup_fs services and
-#        their starts; servicemanager/media run as root; drop actions
+#        their starts; servicemanager/media run as root; comment the
+#        stock adbd service and adb property triggers (replaced by the
+#        [3ds] Wireless ADB TCP-only block in the additions); drop actions
 #        left empty; append the CM7.2 3DS sections (incl. media_mounted).
 #   cm9: mechanical subset only (CM9 is parked): comment
 #        yaffs2/yfs2/ext4/squashfs/rootfs mounts, apanic, hung_task and
@@ -218,6 +220,21 @@ service media_mounted /system/bin/sh /system/bin/am broadcast -a android.intent.
     group root
     oneshot
     disabled
+
+# [3ds] Wireless ADB (TCP-only, disabled by default; root shell when enabled)
+service adbd /sbin/adbd
+    disabled
+    user root
+    group shell log input inet graphics sdcard_rw
+
+on property:service.adb.tcp.port=5555
+    start adbd
+
+on property:service.adb.tcp.port=0
+    stop adbd
+
+on property:service.adb.tcp.port=-1
+    stop adbd
 '''
 
 CM9_ADDITIONS = '''
@@ -386,6 +403,61 @@ def drop_empty_actions(s):
     return '\n'.join(out), dropped
 
 
+def comment_adbd_blocks(s, flavor_marker):
+    """Comment CM7's stock adbd service + adb property triggers.
+
+    Stock CM7 (system/core/rootdir/init.rc, gb-release-7.2) ships
+    ``service adbd /sbin/adbd`` (disabled) plus triggers that would
+    auto-start it (ro.kernel.qemu=1, persist.service.adb.enable=1) or
+    ``restart adbd`` it on service.adb.tcp.port=5555/-1.  On this
+    USB-less device adbd is TCP-only and off by default, so the stock
+    declarations are commented out and replaced by the
+    ``[3ds] Wireless ADB`` block in CM7_ADDITIONS (start on 5555,
+    stop on 0/-1, never restart).  Skipped entirely when the additions
+    header is already present: our own replacement block would
+    otherwise match these patterns on a re-run.  Only the matched
+    header/service lines and their indented option/command lines are
+    commented; blank lines end a block, so surrounding lines (the
+    next service, comments) are untouched.
+    """
+    if flavor_marker in s:
+        return s, []
+    on_headers = (
+        'on property:ro.kernel.qemu=1',
+        'on property:persist.service.adb.enable=1',
+        'on property:persist.service.adb.enable=0',
+        'on property:service.adb.tcp.port=5555',
+        'on property:service.adb.tcp.port=-1',
+    )
+    lines = s.splitlines(keepends=True)
+    out, dropped = [], []
+    in_block = False
+    for ln in lines:
+        parts = ln.split()
+        if len(parts) >= 2 and parts[0] == 'service' and parts[1] == 'adbd':
+            out.append('# [3ds] ' + ln)
+            dropped.append('adbd: stock service commented (replaced)')
+            in_block = True
+            continue
+        hdr = ln.rstrip('\n').rstrip()
+        if hdr in on_headers:
+            out.append('# [3ds] ' + ln)
+            dropped.append('adbd: stock trigger commented: ' + hdr)
+            in_block = True
+            continue
+        if in_block:
+            if ln.strip() == '':
+                in_block = False
+                out.append(ln)
+                continue
+            if ln and ln[0].isspace():
+                out.append('# [3ds] ' + ln)
+                continue
+            in_block = False
+        out.append(ln)
+    return ''.join(out), dropped
+
+
 def transform_cm6(s):
     s = s.replace('export ANDROID_CACHE /cache',
                   'export ANDROID_CACHE /data')
@@ -425,6 +497,8 @@ def transform_cm7(s):
     drop_services = {"ueventd", "dbus", "bluetoothd", "hfag", "hsag",
                      "opush", "pbap", "map", "flash_recovery", "setup_fs"}
     s, dropped = fix_servicemanager(s, drop_services, fix_media=True)
+    s, dropped_adbd = comment_adbd_blocks(s, HEADERS["cm7"])
+    dropped += dropped_adbd
     s = re.sub(r'(?m)^[ \t]*start[ \t]+(ueventd|dbus|bluetoothd)[ \t]*$',
                comment, s)
     s, dropped2 = drop_empty_actions(s)

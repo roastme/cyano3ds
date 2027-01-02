@@ -358,6 +358,22 @@ AD="$PORT/../out/$ADIR"
 if [ -x "$AD/init" ] && [ -f "$AD/init.rc" ]; then
 	install -m 755 "$AD/init" "$ROOT/bin/android-init"
 	install -m 644 "$AD/init.rc" "$ROOT/init.rc"
+	# Wireless ADB: /sbin/adbd (TCP-only; root when explicitly enabled via
+	# service.adb.tcp.port -- see port/scripts/fix-cm-adbd.py and the
+	# [3ds] Wireless ADB block fix-cm-init-rc.py appends to init.rc).
+	# Fail closed for CM7: a stale cm7-init/ staged before adbd was packed
+	# must not silently produce an initramfs whose init.rc starts a
+	# missing daemon.
+	if [ "$ANDROID_FLAVOR" = cm7 ]; then
+		[ -f "$AD/adbd" ] || {
+			echo "mkinitramfs.sh: $AD/adbd missing (stale cm7-init/?)" >&2
+			echo "                Rebuild CM7: bash port/scripts/build-cm7-source.sh" >&2
+			echo "                (stages sbin/adbd -> cm7-init/adbd)." >&2
+			exit 1; }
+		mkdir -p "$ROOT/sbin"
+		install -m 755 "$AD/adbd" "$ROOT/sbin/adbd"
+		echo "    Android boot stage: /sbin/adbd (wireless ADB, TCP-only)"
+	fi
 	# Bring-up service tweaks:
 	#   * servicemanager: drop 'critical' (its crash-loop made init reboot
 	#     into recovery) and run as root (needed to become binder context
@@ -589,6 +605,11 @@ file "$V/bin/busybox" | grep -q "ELF" || {
 	exit 1; }
 [ -x "$V/bin/fbsay" ] && [ -x "$V/bin/fbtest" ] && [ -x "$V/bin/powerkey" ] || {
 	echo "FAIL: test tools missing" >&2; exit 1; }
+if [ "$ANDROID_FLAVOR" = cm7 ] && [ -f "$V/init.rc" ]; then
+	[ -x "$V/sbin/adbd" ] || {
+		echo "FAIL: /sbin/adbd missing from the cm7 image" >&2; exit 1; }
+	echo "    /sbin/adbd present (wireless ADB)"
+fi
 
 echo "    /init is a real $(stat -c%s "$V/init") byte script, busybox is an ELF, tools present"
 sz=$(stat -c%s "$OUT/initramfs.cpio.gz")

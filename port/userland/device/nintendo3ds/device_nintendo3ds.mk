@@ -115,7 +115,8 @@ PRODUCT_PROPERTY_OVERRIDES += \
     dalvik.vm.heapgrowthlimit=64m \
     dalvik.vm.stack-trace-file=/data/anr/traces.txt \
     dalvik.vm.dexopt-data-only=1 \
-    wifi.interface=wlan0
+    wifi.interface=wlan0 \
+    service.adb.tcp.port=0
 
 # /default.prop is loaded before build.prop, so these early values must be
 # right from the first process.  Product config is parsed before

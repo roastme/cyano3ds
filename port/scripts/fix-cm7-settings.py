@@ -6,6 +6,10 @@
 # PreferenceActivity that reads and writes Settings.System keys.  The port's boot
 # init reads those keys on the next restart; CYANO3DS/ card flags still win.
 #
+# The Cyano3DS screen also links to WirelessAdbSettings, an Octoblimp-style
+# PreferenceActivity that toggles TCP adbd (port 5555) via the
+# service.adb.tcp.port system property; init owns the daemon lifetime.
+#
 # Everything is a source patch applied by apply-cm7-device.sh before `make`;
 # no post-build jar/APK/image patching.  Gingerbread / API 10 Java 6 only.
 #
@@ -37,6 +41,8 @@ SETTINGS = CM7_DIR / "packages" / "apps" / "Settings"
 MARK = "[3ds] Cyano3DS settings"
 
 JAVA_REL = "src/com/android/settings/Cyano3DS.java"
+WIRELESS_JAVA_REL = "src/com/android/settings/WirelessAdbSettings.java"
+WIRELESS_MARK = "[3ds] Wireless ADB"
 XML_REL = "res/xml/cyano3ds_settings.xml"
 STRINGS_REL = "res/values/cyano3ds_strings.xml"
 SETTINGS_XML_REL = "res/xml/settings.xml"
@@ -351,6 +357,168 @@ public class Cyano3DS extends PreferenceActivity
 }
 '''
 
+JAVA_WIRELESS = '''/*
+ * [3ds] Wireless ADB
+ *
+ * Copyright (C) 2026 Cyano3DS port
+ * Licensed under the Apache License, Version 2.0.
+ *
+ * [3ds] Wireless ADB: manual, disabled-by-default wireless (TCP) ADB for a
+ * device with no USB.  Settings only publishes the requested TCP port via
+ * the service.adb.tcp.port system property; init owns the adbd lifetime
+ * (start on 5555, stop on 0) and adbd stays root while enabled, so anyone
+ * who can reach TCP 5555 on the same Wi-Fi network gets a root shell.
+ * Java 6 / API 10 only.
+ */
+package com.android.settings;
+
+import android.net.wifi.WifiInfo;
+import android.net.wifi.WifiManager;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.SystemProperties;
+import android.preference.CheckBoxPreference;
+import android.preference.Preference;
+import android.preference.PreferenceActivity;
+import android.preference.PreferenceScreen;
+
+/** [3ds] Wireless ADB: enable/disable TCP adbd (port 5555) on demand. */
+public final class WirelessAdbSettings extends PreferenceActivity implements
+        Preference.OnPreferenceChangeListener {
+
+    // [3ds] Wireless ADB: TCP port published in service.adb.tcp.port.
+    private static final int ADB_PORT = 5555;
+
+    private CheckBoxPreference mEnabled;
+    private Preference mAddress;
+    private Preference mInstructions;
+
+    private final Handler mHandler = new Handler();
+    private final Runnable mRefresh = new Runnable() {
+        public void run() {
+            // [3ds] Wireless ADB: poll once a second while visible so the
+            // verified listener state and Wi-Fi address stay current.
+            refreshState();
+            mHandler.postDelayed(this, 1000);
+        }
+    };
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setTitle("Wireless ADB");
+
+        PreferenceScreen screen = getPreferenceManager().createPreferenceScreen(this);
+        setPreferenceScreen(screen);
+
+        // [3ds] Wireless ADB: enabling this grants a root shell to anyone
+        // who can reach the device on the same Wi-Fi network.
+        Preference warning = new Preference(this);
+        warning.setTitle("Security warning");
+        warning.setSummary("Anyone on the same Wi-Fi network can obtain a root shell "
+                + "while wireless ADB is enabled. Enable it only on a trusted "
+                + "network and turn it off when finished.");
+        warning.setSelectable(false);
+        screen.addPreference(warning);
+
+        mEnabled = new CheckBoxPreference(this);
+        mEnabled.setKey("n3ds_wireless_adb_enabled");
+        mEnabled.setPersistent(false);
+        mEnabled.setTitle("Enable wireless ADB");
+        mEnabled.setOnPreferenceChangeListener(this);
+        screen.addPreference(mEnabled);
+
+        mAddress = new Preference(this);
+        mAddress.setKey("n3ds_wireless_adb_address");
+        mAddress.setTitle("Connection address");
+        mAddress.setSelectable(false);
+        mAddress.setPersistent(false);
+        screen.addPreference(mAddress);
+
+        mInstructions = new Preference(this);
+        mInstructions.setKey("n3ds_wireless_adb_instructions");
+        mInstructions.setTitle("How to connect");
+        mInstructions.setSelectable(false);
+        mInstructions.setPersistent(false);
+        screen.addPreference(mInstructions);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        mHandler.removeCallbacks(mRefresh);
+        mHandler.post(mRefresh);
+    }
+
+    @Override
+    protected void onPause() {
+        mHandler.removeCallbacks(mRefresh);
+        super.onPause();
+    }
+
+    public boolean onPreferenceChange(Preference preference, Object newValue) {
+        if (preference != mEnabled) {
+            return false;
+        }
+        boolean enabled = Boolean.TRUE.equals(newValue);
+        // [3ds] Wireless ADB: init owns the adbd lifetime; Settings only
+        // publishes the requested TCP port (5555 = on, anything else = off).
+        SystemProperties.set("service.adb.tcp.port", enabled ? "5555" : "0");
+        refreshState();
+        return true;
+    }
+
+    private void refreshState() {
+        boolean enabled = "5555".equals(
+                SystemProperties.get("service.adb.tcp.port", "0"));
+        // [3ds] Wireless ADB: a request is not a listener.  init reports
+        // the daemon lifetime; adbd reports readiness only after its TCP
+        // listener is actually bound and listening.
+        boolean running = "running".equals(
+                SystemProperties.get("init.svc.adbd", ""));
+        boolean ready = running && "5555".equals(
+                SystemProperties.get("sys.adb.tcp.ready", ""));
+        String ip = getWifiAddress();
+        mEnabled.setChecked(enabled);
+        if (!enabled) {
+            mEnabled.setSummary("Off (recommended when not actively debugging)");
+        } else if (ready) {
+            mEnabled.setSummary("Listening on TCP port 5555");
+        } else if (running) {
+            mEnabled.setSummary("Starting; waiting for TCP listener");
+        } else {
+            mEnabled.setSummary("Requested, but daemon is not running; check logs");
+        }
+        mAddress.setSummary(ip == null
+                ? "Connect to Wi-Fi to obtain an IP address"
+                : ip + ":" + ADB_PORT);
+        String target = ip == null ? "<3ds-ip>" : ip;
+        String nl = String.valueOf((char) 10);
+        mInstructions.setSummary(
+                "adb connect " + target + ":" + ADB_PORT + nl
+                + "adb devices" + nl
+                + "adb shell" + nl
+                + "adb disconnect " + target + ":" + ADB_PORT);
+    }
+
+    private String getWifiAddress() {
+        try {
+            WifiManager wifi = (WifiManager) getSystemService(WIFI_SERVICE);
+            WifiInfo info = wifi == null ? null : wifi.getConnectionInfo();
+            int address = info == null ? 0 : info.getIpAddress();
+            if (address == 0) {
+                return null;
+            }
+            // WifiInfo reports the IPv4 address little-endian.
+            return (address & 0xff) + "." + ((address >> 8) & 0xff) + "."
+                    + ((address >> 16) & 0xff) + "." + ((address >> 24) & 0xff);
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+}
+'''
+
 XML = '''<?xml version="1.0" encoding="utf-8"?>
 <!-- [3ds] Cyano3DS settings -->
 <PreferenceScreen xmlns:android="http://schemas.android.com/apk/res/android"
@@ -475,6 +643,15 @@ XML = '''<?xml version="1.0" encoding="utf-8"?>
             android:summary="@string/cyano3ds_selftest_summary"
             android:defaultValue="true"
             android:persistent="false" />
+        <!-- [3ds] Wireless ADB -->
+        <PreferenceScreen
+            android:title="@string/cyano3ds_wireless_adb_title"
+            android:summary="@string/cyano3ds_wireless_adb_summary">
+            <intent
+                android:action="android.intent.action.MAIN"
+                android:targetPackage="com.android.settings"
+                android:targetClass="com.android.settings.WirelessAdbSettings" />
+        </PreferenceScreen>
     </PreferenceCategory>
 
     <PreferenceCategory android:title="@string/cyano3ds_category_actions">
@@ -544,6 +721,19 @@ STRINGS = '''<?xml version="1.0" encoding="utf-8"?>
     <string name="cyano3ds_diag_summary">Run extra boot probes</string>
     <string name="cyano3ds_selftest_title">Run self-test at boot</string>
     <string name="cyano3ds_selftest_summary">Write CYANO3DS/selftest.txt after boot</string>
+
+    <string name="cyano3ds_wireless_adb_title">Wireless ADB</string>
+    <string name="cyano3ds_wireless_adb_summary">Root shell over Wi-Fi (TCP port 5555) for debugging</string>
+    <string name="cyano3ds_wireless_adb_warning_title">Security warning</string>
+    <string name="cyano3ds_wireless_adb_warning_summary">Anyone on the same Wi-Fi network gets a root shell while this is on</string>
+    <string name="cyano3ds_wireless_adb_enable_title">Enable wireless ADB</string>
+    <string name="cyano3ds_wireless_adb_off">Off (recommended when not actively debugging)</string>
+    <string name="cyano3ds_wireless_adb_listening">Listening on TCP port 5555</string>
+    <string name="cyano3ds_wireless_adb_starting">Starting; waiting for TCP listener</string>
+    <string name="cyano3ds_wireless_adb_not_running">Requested, but daemon is not running; check logs</string>
+    <string name="cyano3ds_wireless_adb_address_title">Connection address</string>
+    <string name="cyano3ds_wireless_adb_no_ip">Connect to Wi-Fi to obtain an IP address</string>
+    <string name="cyano3ds_wireless_adb_how_title">How to connect</string>
 
     <string name="cyano3ds_calibrate_title">Calibrate touch screen</string>
     <string name="cyano3ds_calibrate_summary">Run touch calibration on next restart</string>
@@ -654,6 +844,11 @@ MANIFEST_ENTRY = '''        <!-- [3ds] Cyano3DS settings activity -->
                 android:label="@string/cyano3ds_settings_title" />
 '''
 
+WIRELESS_MANIFEST_ENTRY = '''        <!-- [3ds] Wireless ADB activity -->
+        <activity android:name="WirelessAdbSettings"
+                android:label="@string/cyano3ds_wireless_adb_title" />
+'''
+
 
 def fail(message):
     raise SystemExit("fix-cm7-settings: %s" % message)
@@ -676,7 +871,8 @@ def insert_before_sole_tag(text, tag, block, rel):
 
 
 def main():
-    for rel in (JAVA_REL, XML_REL, STRINGS_REL, SETTINGS_XML_REL, MANIFEST_REL):
+    for rel in (JAVA_REL, WIRELESS_JAVA_REL, XML_REL, STRINGS_REL,
+                SETTINGS_XML_REL, MANIFEST_REL):
         if not (SETTINGS / rel).parent.is_dir():
             fail("missing directory %s (wrong CM7_DIR?)"
                  % (SETTINGS / rel).parent)
@@ -690,11 +886,13 @@ def main():
              % SETTINGS)
 
     for rel, content in ((JAVA_REL, JAVA), (XML_REL, XML),
-                         (STRINGS_REL, STRINGS)):
+                         (STRINGS_REL, STRINGS),
+                         (WIRELESS_JAVA_REL, JAVA_WIRELESS)):
         target = SETTINGS / rel
-        if target.exists() and MARK not in target.read_text(errors="replace"):
+        marker = WIRELESS_MARK if rel == WIRELESS_JAVA_REL else MARK
+        if target.exists() and marker not in target.read_text(errors="replace"):
             fail("%s already exists without the %r marker - refusing to "
-                 "overwrite" % (target, MARK))
+                 "overwrite" % (target, marker))
         if rel.endswith(".xml"):
             try:
                 ET.fromstring(content)
@@ -718,14 +916,22 @@ def main():
         planned[settings_xml] = insert_before_sole_tag(
             s_text, "</PreferenceScreen>", SETTINGS_ENTRY, SETTINGS_XML_REL)
 
-    if "<!-- [3ds] Cyano3DS settings activity -->" in m_text:
-        print("    Settings/AndroidManifest.xml: already patched")
+    manifest_planned = m_text
+    if "<!-- [3ds] Cyano3DS settings activity -->" not in m_text:
+        manifest_planned = insert_before_sole_tag(
+            manifest_planned, "</application>", MANIFEST_ENTRY, MANIFEST_REL)
+    if "<!-- [3ds] Wireless ADB activity -->" not in m_text:
+        manifest_planned = insert_before_sole_tag(
+            manifest_planned, "</application>", WIRELESS_MANIFEST_ENTRY,
+            MANIFEST_REL)
+    if manifest_planned != m_text:
+        planned[manifest] = manifest_planned
     else:
-        planned[manifest] = insert_before_sole_tag(
-            m_text, "</application>", MANIFEST_ENTRY, MANIFEST_REL)
+        print("    Settings/AndroidManifest.xml: already patched")
 
     for rel, content in ((JAVA_REL, JAVA), (XML_REL, XML),
-                         (STRINGS_REL, STRINGS)):
+                         (STRINGS_REL, STRINGS),
+                         (WIRELESS_JAVA_REL, JAVA_WIRELESS)):
         target = SETTINGS / rel
         if not target.exists() or target.read_text() != content:
             planned[target] = content

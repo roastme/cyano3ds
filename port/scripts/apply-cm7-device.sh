@@ -69,7 +69,7 @@ else:
     print("    common.mk: already patched")
 PY
 
-say "3/5  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid, su, init, camera, settings UI, display)"
+say "3/5  source patches (Wi-Fi HAL/wpa_supplicant, IME, installd, ThrottleService, theme gid, su, init, camera, settings UI, display, wireless adbd)"
 # --- Wi-Fi HAL -------------------------------------------------------------
 # The 3DS driver is built into zImage, so the stock HAL's insmod() always fails
 # and WifiService reports "Failed to load Wi-Fi driver" (Settings -> "Error").
@@ -134,6 +134,9 @@ python3 "$REPO/port/scripts/fix-cm7-settings.py" "$CM7_DIR"
 python3 "$REPO/port/scripts/fix-cm-brightness.py" "$CM7_DIR" cm7
 # per-package display orientation override (Sonic Unleashed 180-degree flip)
 python3 "$REPO/port/scripts/fix-cm-display.py" "$CM7_DIR" cm7
+# Wireless ADB: TCP-only, fail-closed adbd (root shell when explicitly
+# enabled; publishes sys.adb.tcp.ready).  Source-only: applied before `make`.
+python3 "$REPO/port/scripts/fix-cm-adbd.py" "$CM7_DIR"
 
 say "4/5  register the lunch combo"
 VS="$CM7_DIR/vendor/cyanogen/vendorsetup.sh"

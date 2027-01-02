@@ -244,7 +244,7 @@ jobs:
           cp -v out/android/system.img packaged/android/system.img 2>/dev/null || true
           cp -v out/android/data.img packaged/android/data.img 2>/dev/null || true
           cp -v out/cm7-init/init out/cm7-init/init.rc out/cm7-init/default.prop \
-            packaged/cm7-init/ 2>/dev/null || true
+            out/cm7-init/adbd packaged/cm7-init/ 2>/dev/null || true
           cp -v verification.log packaged/verification.log 2>/dev/null || true
           ( cd packaged && find . -type f ! -name SHA256SUMS -print0 \
               | sort -z | xargs -0 -r sha256sum > SHA256SUMS )

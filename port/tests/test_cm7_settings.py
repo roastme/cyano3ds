@@ -264,8 +264,8 @@ scan = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(scan)
 cm7_checks = [c for c in scan.CHECKS["cm7"]
               if c[0].startswith(SETTINGS_REL + "/")]
-check(len(cm7_checks) == 4,
-      f"expected 4 new CM7 Settings scan checks, found {len(cm7_checks)}")
+check(len(cm7_checks) == 5,
+      f"expected 5 CM7 Settings scan checks, found {len(cm7_checks)}")
 
 with tempfile.TemporaryDirectory() as td:
     root = pathlib.Path(td)

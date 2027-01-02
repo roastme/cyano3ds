@@ -102,7 +102,10 @@ INIT_RC = {
                  all_of=("Android-3DS port additions (CyanogenMod 7.2, "
                          "source build)",
                          "export ANDROID_CACHE /data",
-                         "service media_mounted") + PANIC_SYSCTLS),
+                         "service media_mounted",
+                         "service adbd /sbin/adbd",
+                         "on property:service.adb.tcp.port=5555",
+                         "on property:service.adb.tcp.port=0") + PANIC_SYSCTLS),
     "cm9": _check("system/core/rootdir/init.rc",
                  all_of=("Android-3DS port additions (CyanogenMod 9.1 / "
                          "ICS, source build)",) + PANIC_SYSCTLS),
@@ -170,11 +173,21 @@ CHECKS_CM7 = [
     _check("packages/apps/Settings/res/xml/cyano3ds_settings.xml",
            all_of=("[3ds] Cyano3DS settings", "cyano3ds_brightness_top",
                    "cyano3ds_power_mode", "cyano3ds_suspend_mode",
-                   "cyano3ds_power_key")),
+                   "cyano3ds_power_key", "WirelessAdbSettings")),
     _check("packages/apps/Settings/res/xml/settings.xml",
            all_of=("[3ds] Cyano3DS settings", "com.android.settings.Cyano3DS")),
     _check("packages/apps/Settings/AndroidManifest.xml",
-           all_of=("[3ds] Cyano3DS settings", 'android:name="Cyano3DS"')),
+           all_of=("[3ds] Cyano3DS settings", 'android:name="Cyano3DS"',
+                   "WirelessAdbSettings")),
+    _check("packages/apps/Settings/src/com/android/settings/"
+           "WirelessAdbSettings.java",
+           all_of=("[3ds] Wireless ADB", "sys.adb.tcp.ready",
+                   "service.adb.tcp.port")),
+    _check("system/core/adb/adb.c",
+           all_of=("[3ds] N3DS_ADBD_TCP_FAIL_CLOSED",
+                   "[3ds] N3DS_ADBD_ROOT")),
+    _check("system/core/adb/transport_local.c",
+           all_of=("[3ds] N3DS_ADBD_TCP_READY", "sys.adb.tcp.ready")),
 ] + SLEEP_CM7 + [DISPLAY_WMS, BRIGHTNESS_PMS]
 
 # CM9 is parked: mechanical cleanup only - the init source patches.

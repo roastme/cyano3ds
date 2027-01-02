@@ -144,7 +144,7 @@ for f in zImage nintendo3ds_ktr.dtb nintendo3ds_ctr.dtb \
 	[ -s "$ARTK/$f" ] || die "kernel artifact missing or empty: $ARTK/$f"
 done
 for f in android/system.img android/data.img \
-         cm7-init/init cm7-init/init.rc cm7-init/default.prop; do
+         cm7-init/init cm7-init/init.rc cm7-init/default.prop cm7-init/adbd; do
 	[ -s "$ART7/$f" ] || die "CM7 package artifact missing or empty: $ART7/$f"
 done
 for f in android/system.img android/data.img \
@@ -185,13 +185,13 @@ mkdir -p "$OUT_BUILD/android" "$OUT_BUILD/cm7-init" \
          "$OUT_BUILD/cm6/android" "$OUT_BUILD/cm6-init" "$OUT_BUILD/cm6-dist"
 cp "$ART7/android/system.img" "$ART7/android/data.img" "$OUT_BUILD/android/"
 cp "$ART7/cm7-init/init" "$ART7/cm7-init/init.rc" "$ART7/cm7-init/default.prop" \
-   "$OUT_BUILD/cm7-init/"
+   "$ART7/cm7-init/adbd" "$OUT_BUILD/cm7-init/"
 cp "$ART6/android/system.img" "$ART6/android/data.img" "$OUT_BUILD/cm6/android/"
 cp "$ART6/cm6-init/init" "$ART6/cm6-init/init.rc" "$ART6/cm6-init/default.prop" \
    "$OUT_BUILD/cm6-init/"
 # actions/download-artifact@v4 does not preserve Unix execute bits, so the
-# Android init binaries arrive 0644 and mkinitramfs.sh refuses them (-x).
-chmod 0755 "$OUT_BUILD/cm7-init/init" "$OUT_BUILD/cm6-init/init"
+# Android init/adbd arrive 0644 and mkinitramfs.sh refuses them (-x).
+chmod 0755 "$OUT_BUILD/cm7-init/init" "$OUT_BUILD/cm7-init/adbd" "$OUT_BUILD/cm6-init/init"
 cp "$ARTK"/*.dtb "$ARTK/zImage" "$ARTK/arm9linuxfw.bin" \
    "$ARTK/Cyano3DS.firm" "$ARTK/Cyano3DS-CM6.firm" "$OUT_BUILD/"
 
