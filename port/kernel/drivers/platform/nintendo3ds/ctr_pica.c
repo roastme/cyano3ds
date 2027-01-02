@@ -66,7 +66,7 @@
 #include <linux/uaccess.h>
 #include <linux/wait.h>
 
-#include "ctr_pica.h"
+#include <linux/ctr_pica.h>
 
 #define DRV_NAME	"ctr_pica"
 
