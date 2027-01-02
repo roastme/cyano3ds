@@ -22,8 +22,7 @@ pica-bringup/               the standalone "GPU stuff before Android" FIRM sourc
 
 ## Provenance
 
-Tree: `/media/adminn/4c94fb88-…/linux-3ds/linux` (the `linux/pica/` bring-up tree
-from `work/2026-11-11b-pica-linux3ds-firm.md`).
+Recovered from the original `linux/pica/` bring-up checkout git objects.
 
 | file | source | md5 |
 | --- | --- | --- |
@@ -50,10 +49,10 @@ Validation — three independent agreements:
 3. The 512 KiB hunk is character-identical to the session edit logged at
    `2026-11-15T04:57:32Z`.
 
-Restore the whole ported tree from the same git if it is ever needed:
+Restore the whole ported tree from that git checkout if it is ever needed:
 
 ```bash
-cd /media/adminn/4c94fb88-735b-4f58-a1c8-27409a4311b2/linux-3ds/linux
+cd <linux-3ds-checkout>
 git checkout -- drivers/platform/nintendo3ds    # 28 files, incl. ctr_pxi/gpio/i2c/spi/tsc + mcu/
 ```
 
@@ -65,7 +64,7 @@ The recovered dtsi says 16 MiB:
 pica_arena: pica-arena@25000000 { reg = <0x25000000 0x01000000>; no-map; };
 ```
 
-`AGENTS.md` remembers the "16 MiB vs 32 MiB PICA arena" that caused white
+Historical bring-up notes recorded the "16 MiB vs 32 MiB PICA arena" that caused white
 textures in Angry Birds. The driver's own probe line in the card logs pins it
 down — both values were run, and the switch happened on 2026-11-15:
 
@@ -110,8 +109,8 @@ dtbs, initramfs, pica-smoke, firm) are left where they are.
 
 ## Still missing (not recoverable from here)
 
-* `emu-test2/sd.img` — the "live GPU card" per `AGENTS.md`, deleted from
-  gpu-overnight's worktree; git only has the Nov 12 snapshot.
+* `emu-test2/sd.img` — the live GPU card image, deleted from
+  the bring-up worktree; git only has the Nov 12 snapshot.
 * `~/p3ds/src/linux-3ds` — gone; but everything it held came from the repo or
   from the tree recovered above.
 * The 32 MiB arena dtsi edit (see above).

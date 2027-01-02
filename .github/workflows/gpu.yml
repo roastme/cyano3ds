@@ -2,7 +2,7 @@ name: GPU (CitroGX Host Tests & ARM Cross-Build)
 
 on:
   push:
-    branches: [citrogx-gpu]
+    branches: [gpu]
     paths:
       - 'port/gpu/**'
       - 'port/kernel/drivers/platform/nintendo3ds/ctr_pica.c'
@@ -49,8 +49,7 @@ jobs:
       - name: Configure and build citrogx_host + gles1_host_test
         run: |
           cmake -S port/gpu -B build-host -G Ninja \
-            -DCITROGX_PICASSO=/tmp/picasso-install/bin/picasso \
-            -DCITROGX_HOST_TESTS=ON
+            -DPICASSO_EXECUTABLE=/tmp/picasso-install/bin/picasso
           cmake --build build-host -j"$(nproc)"
 
       - name: Run host PICA200 test suite (ctest)
@@ -100,6 +99,7 @@ jobs:
           cat <<'EOF' > /tmp/andstubs/stubs.c
           int __android_log_print(int p, const char *t, const char *f, ...) { (void)p;(void)t;(void)f; return 0; }
           int __android_log_vprint(int p, const char *t, const char *f, void *a) { (void)p;(void)t;(void)f;(void)a; return 0; }
+          int __android_log_write(int p, const char *t, const char *m) { (void)p;(void)t;(void)m; return 0; }
           EOF
           arm-linux-gnueabi-gcc -shared -fPIC -Wl,-soname,liblog.so /tmp/andstubs/stubs.c -o /tmp/andstubs/liblog.so
           arm-linux-gnueabi-gcc -shared -fPIC -Wl,-soname,libandroid.so -xc /dev/null -o /tmp/andstubs/libandroid.so

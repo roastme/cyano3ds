@@ -14,7 +14,7 @@ import sys
 import time
 
 # Phase 0 (2027-01-02): the original hardcoded a personal mount point
-# (/media/adminn/...) plus gpu-overnight-internal paths; derive the repo
+# plus scratch-internal paths; derive the repo
 # root from this file instead so the tool works from any checkout.  The
 # push helper itself was NOT imported in Phase 0 (it lives only in the
 # gpu-overnight scratch tree) - see README-PHASE0.md.

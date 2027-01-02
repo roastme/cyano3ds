@@ -71,7 +71,7 @@ CitroGX `gles1::GpuBackend` + `citrogx::linuxDevice` (`/dev/pica`).
   present (CitroGX/`/dev/pica`/`PICA200` markers required,
   Adreno/cooper/q3dtools rejected), cfg-without-lib rejected,
   software-only images unchanged. Fabricated 6 synthetic cm7
-  images (`../work/tmp/phase5/make_verify_fixtures.py`): base &
+  images (base, good, badmarker, badcfg, cfgonly, libonly): base &
   good pass, badmarker/badcfg/cfgonly/libonly fail as expected,
   images byte-identical after verification.
 
@@ -79,7 +79,8 @@ CitroGX `gles1::GpuBackend` + `citrogx::linuxDevice` (`/dev/pica`).
 
 - ARM cross build: no `arm-linux-gnueabi-g++` on this host and
   `/tmp/andlibs` (bionic `-landroid -llog` stubs) absent — the ARM
-  link is unproven locally; use GitHub Actions per AGENTS.md §3.
+  link is unproven locally; build via GitHub Actions
+  (`.github/workflows/gpu.yml`).
 - On-device / 3Beans: no window-present or draw test run yet
   (emulator ≠ hardware; verify on console). Next step: ARM build
   via CI, install `.so`+`egl.cfg` on card, boot an app and check
