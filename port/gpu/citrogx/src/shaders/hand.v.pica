@@ -1,0 +1,112 @@
+; Use this program for unlit batches and screen copies.
+; Keep the uniform locations in sync with scene.v.pica.
+
+.fvec palette[60]        ; The first three rows transform positions to view space.
+.fvec projection[4]
+.fvec texture[9]         ; Each unit uses two UV rows and one row for offset (xy) and fog scale (zw).
+                         ; For screen copies, row 0 gives scale and offset.
+                         ; Row 1 gives the UV scale and the image limits.
+.fvec fog
+.fvec low
+.fvec slope
+.fvec materialFixed
+.fvec materialVertex
+.fvec ambient
+.fvec lightPlace0
+.fvec lightColor0
+.fvec lightPlace1
+.fvec lightColor1
+.fvec pick[4]
+.fvec movement
+
+.alias behind b0         ; Sample the screen copy on unit 0.
+.alias more b1           ; Calculate fog and the UVs for units 1 and 2.
+
+.constf k(0.0, 1.0, 16.0, 0.00006103515625)
+
+.in place v0
+.in normal v1            ; Vertex displacement for this step.
+.in first v2
+.in second v3
+.in tint v4
+
+.out outPlace position
+.out outColor color
+.out outFirst texcoord0.xy
+.out - texcoord0w outFirst.z
+.out outSecond texcoord1.xy
+.out outThird texcoord2.xy
+
+.entry hand
+.proc hand
+    mov r0, k.xxxy
+    mov r0.xyz, place
+    mad r0.xyz, normal, movement.x, r0
+    dp4 r1.x, palette[0], r0
+    dp4 r1.y, palette[1], r0
+    dp4 r1.z, palette[2], r0
+    mov r1.w, k.y
+    dp4 r8.x, projection[0], r1
+    dp4 r8.y, projection[1], r1
+    dp4 r8.z, projection[2], r1
+    dp4 r8.w, projection[3], r1
+
+    mul r7, materialVertex, tint
+    add r7, materialFixed, r7
+    mul r9, slope, r7
+    add r9, low, r9
+    max r9, k.x, r9
+    min r9, k.y, r9
+
+    mov r2.xy, first
+    mov r2.zw, second.xxxy
+    mov r10, k.xxxy
+    mov r12, r10
+    mov r13, r10
+    ifu more
+        max r11.x, r1.x, -r1.x
+        mul r11.x, fog.z, r11.x
+        mad r11.x, r1.z, fog.w, r11.x
+        mul r10.x, fog.x, r1.z
+        max r10.x, r11.x, r10.x
+        add r10.x, fog.y, r10.x
+        max r10.x, -k.z, r10.x
+        min r10.x, k.z, r10.x
+        dp4 r12.x, texture[3], r2
+        dp4 r12.y, texture[4], r2
+        mad r12.xy, r10.xxxx, texture[5].zwww, r12
+        add r12.xy, texture[5], r12
+        dp4 r13.x, texture[6], r2
+        dp4 r13.y, texture[7], r2
+        mad r13.xy, r10.xxxx, texture[8].zwww, r13
+        add r13.xy, texture[8], r13
+    .end
+    ifu behind
+        ; Keep the coordinates scaled by w until the texture unit divides them.
+        ; Limit the displacement at the edge of the copy.
+        mul r11.xy, texture[0].xyyy, r8
+        mad r11.xy, r8.wwww, texture[0].zwww, r11
+        mul r14.xy, texture[1].zwww, r8.wwww
+        max r14.x, r14.x, r11.x
+        min r14.y, r14.y, r11.y
+        mul r15.xy, texture[1].xyyy, first.yxxx
+        mad r11.xy, r8.wwww, r15, r11
+        min r11.x, r14.x, r11.x
+        max r11.y, r14.y, r11.y
+        mov r11.z, r8.w
+    .else
+        dp4 r11.x, texture[0], r2
+        dp4 r11.y, texture[1], r2
+        mad r11.xy, r10.xxxx, texture[2].zwww, r11
+        add r11.xy, texture[2], r11
+        mov r11.z, k.y
+    .end
+    mov r11.w, k.y
+
+    mov outPlace, r8
+    mov outColor, r9
+    mov outFirst, r11
+    mov outSecond, r12
+    mov outThird, r13
+    end
+.end

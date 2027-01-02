@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Source of truth for the manifest.  tools/mkmanifest.py turns this into the
+  binary AXML that goes into the APK (there is no aapt on this host).  Only the
+  attributes listed in axml.ATTR_IDS are given android resource IDs, so keep
+  new attributes limited to that set or add them there first.
+
+  minSdk 8 / targetSdk 10 = the API level Cyano3DS (CM7) is, and the same
+  level the pica GLES1 driver targets.  landscape because the panel is 320x240.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.cyano3ds.gltest"
+    android:versionCode="1"
+    android:versionName="1.0">
+
+    <uses-sdk android:minSdkVersion="8" android:targetSdkVersion="10" />
+    <uses-feature android:glEsVersion="0x00010001" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" />
+
+    <application android:label="GLTest" android:debuggable="true">
+        <activity android:name=".GLTest"
+            android:label="GLTest"
+            android:screenOrientation="landscape"
+            android:configChanges="keyboardHidden|orientation"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

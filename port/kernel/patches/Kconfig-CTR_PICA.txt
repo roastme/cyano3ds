@@ -1,0 +1,17 @@
+Insert into drivers/platform/nintendo3ds/Kconfig, inside the
+`if NINTENDO3DS_PLATFORM_DEVICES` block (recovered verbatim from the tree's
+HEAD; note it ends with a blank line before `endif # NINTENDO3DS_PLATFORM_DEVICES`):
+
+config CTR_PICA
+	tristate "Nintendo 3DS PICA200 GPU bring-up"
+	default y
+	help
+	  Minimal character driver for the PICA200 (/dev/pica): power checks,
+	  a reserved physically contiguous GPU arena, memory fill, display
+	  transfer and command list submission, each with a bounded timeout.
+	  This is the bring-up skeleton for GPU acceleration, not a graphics
+	  driver yet.  The driver never touches the GPU at probe time because a
+	  bad access locks up the whole console; all risky work happens from
+	  userspace through the pica-smoke tool.
+
+End of snippet. ---------------------------------------------------------------

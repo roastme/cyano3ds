@@ -88,3 +88,9 @@ desktop.ini
 # --- local build output of port/userland/camera/build-camera-hal.sh
 /port/userland/camera/out/
 /port/tests/out/
+
+# --- CitroGX / PICA200 GPU (port/gpu) build products -----------------------
+/port/gpu/out/
+port/gpu/build*/
+*.shbin
+*.shbin.h

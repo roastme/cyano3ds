@@ -78,6 +78,21 @@ LINUX_TARBALL_SHA256="11027c6114eb916edbcc37897226fb6263b2931911d2d5093550473ce1
 LINUX_BASE_COMMIT="b12253cf37981fd8e9c5bbd787683debc5070d4d"
 
 # ---------------------------------------------------------------------------
+# CitroGX / picasso (port/gpu/ PICA200 GPU stack; vendored vs fetched)
+# ---------------------------------------------------------------------------
+# CitroGX is vendored under port/gpu/citrogx/ (see VENDORED.md there, which
+# records the same pins); it is not fetched at build time.  PICASSO_REPO is
+# the shader assembler CitroGX's CMake needs on PATH / via DEVKITPRO; pin it
+# here so the version used to assemble port/gpu/**/*.v.pica is reproducible.
+# CITROGX_COMMIT is the commit v1.0 points at, not the annotated tag object.
+CITROGX_REPO="https://github.com/EstebanPdN/CitroGX.git"
+CITROGX_REF="v1.0"
+CITROGX_COMMIT="7fe604e20014d342bad83ae118968ac162aaa2c0"
+
+PICASSO_REPO="https://github.com/devkitPro/picasso.git"
+PICASSO_COMMIT="d522455ea59cd5cb9219c699b93eb7750039233c"
+
+# ---------------------------------------------------------------------------
 # Verify a downloaded file against a pinned SHA-256 (bash; used via `|| die`).
 # ---------------------------------------------------------------------------
 verify_sha256() {

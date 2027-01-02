@@ -1,0 +1,265 @@
+; Use view space for lighting and fog. The camera looks along -z.
+; Write each complete output once. Missing or repeated writes can stall the GPU.
+
+.fvec palette[60]        ; 20 model-to-view matrices of three rows each.
+.fvec projection[4]      ; Includes the screen rotation for the main target.
+.fvec texture[9]         ; 3 rows for each texture unit
+.fvec fog                ; max(z * fog.x, z * fog.w + abs(x) * fog.z) + fog.y
+.fvec low                ; Output color = low + slope * raster.
+.fvec slope
+.fvec materialFixed      ; Fixed color components. Use zero for vertex components.
+.fvec materialVertex     ; Use 1/255 for vertex components and zero for fixed components.
+.fvec ambient
+.fvec lightPlace0        ; Attenuation = 1 / (1 + w * distance squared).
+.fvec lightColor0
+.fvec lightPlace1
+.fvec lightColor1
+.fvec pick[4]            ; Channel selection includes the slope.
+.fvec movement           ; Scale for vertex displacement. Use zero for models.
+
+.bool lit
+.bool secondLight
+.bool picks
+.bool fogInAlpha
+.bool normals            ; Calculate the view-space normal.
+.bool stretched          ; Apply the inverse transpose for nonuniform scale or shear.
+.bool unit0a             ; The three bits select the coordinate source. Bit a is the low bit.
+.bool unit0b             ; 0 light, 1 first UV, 2 local position, 3 second UV.
+.bool unit0c             ; 4 fog, 5 view normal, 6 local normal, 7 view position.
+.bool unit1a
+.bool unit1b
+.bool unit1c
+.bool unit2a
+.bool unit2b
+.bool unit2c
+.bool thirdUV            ; Use second.zw for the third UV pair.
+
+.constf k(0.0, 1.0, 16.0, 0.00006103515625)
+
+.in place v0
+.in normal v1            ; xyz holds the normal scaled by 16384 or the displacement. w selects the first palette row.
+.in first v2
+.in second v3
+.in tint v4
+
+.out outPlace position
+.out outColor color
+.out outFirst texcoord0.xy
+.out - texcoord0w outFirst.z
+.out outSecond texcoord1.xy
+.out outThird texcoord2.xy
+
+.proc main
+    mov r0, k.xxxy
+    mov r0.xyz, place
+    mad r0.xyz, normal, movement.x, r0
+    mova a0.x, normal.w
+    dp4 r1.x, palette[a0.x + 0], r0
+    dp4 r1.y, palette[a0.x + 1], r0
+    dp4 r1.z, palette[a0.x + 2], r0
+    mov r1.w, k.y
+    dp4 r8.x, projection[0], r1
+    dp4 r8.y, projection[1], r1
+    dp4 r8.z, projection[2], r1
+    dp4 r8.w, projection[3], r1
+
+    ; Normalize the normal in view space.
+    mov r2, k.xxxy
+    ifu normals
+        mul r3.xyz, k.w, normal
+        ifu stretched
+            mov r9, palette[a0.x + 0]
+            mov r10, palette[a0.x + 1]
+            mov r11, palette[a0.x + 2]
+            mul r12.xyz, r10.yzxx, r11.zxyy
+            mad r12.xyz, -r10.zxyy, r11.yzxx, r12
+            mul r13.xyz, r11.yzxx, r9.zxyy
+            mad r13.xyz, -r11.zxyy, r9.yzxx, r13
+            mul r14.xyz, r9.yzxx, r10.zxyy
+            mad r14.xyz, -r9.zxyy, r10.yzxx, r14
+            dp3 r4.x, r9, r12           ; Divide the cofactor matrix by the determinant.
+            rcp r4.x, r4.x
+            mul r3.xyz, r3, r4.x
+            dp3 r2.x, r12, r3
+            dp3 r2.y, r13, r3
+            dp3 r2.z, r14, r3
+        .else
+            dp3 r2.x, palette[a0.x + 0], r3
+            dp3 r2.y, palette[a0.x + 1], r3
+            dp3 r2.z, palette[a0.x + 2], r3
+        .end
+        dp3 r3.x, r2, r2
+        rsq r3.x, r3.x
+        mul r2.xyz, r2, r3.x
+    .end
+
+    ; Apply lighting to the material color.
+    mul r7, materialVertex, tint
+    add r7, materialFixed, r7
+    ifu lit
+        mov r5, ambient
+        add r6.xyz, lightPlace0, -r1
+        dp3 r3.x, r6, r6
+        mad r3.y, r3.x, lightPlace0.w, r1.w    ; r1.w is 1
+        rsq r3.x, r3.x
+        rcp r3.y, r3.y
+        mul r3.x, r3.x, r3.y
+        mul r6.xyz, r6, r3.x
+        dp3 r6.x, r6, r2
+        max r6.x, k.x, r6.x
+        mad r5, r6.xxxx, lightColor0, r5
+        ifu secondLight
+            add r6.xyz, lightPlace1, -r1
+            dp3 r3.x, r6, r6
+            mad r3.y, r3.x, lightPlace1.w, r1.w    ; r1.w is 1
+            rsq r3.x, r3.x
+            rcp r3.y, r3.y
+            mul r3.x, r3.x, r3.y
+            mul r6.xyz, r6, r3.x
+            dp3 r6.x, r6, r2
+            max r6.x, k.x, r6.x
+            mad r5, r6.xxxx, lightColor1, r5
+        .end
+        min r5, k.y, r5
+        mul r7, r7, r5
+    .end
+
+    ; Limit the fog coordinate before interpolation. The ramp clamps each pixel.
+    mov r10, k.xxxy
+    max r11.x, r1.x, -r1.x
+    mul r11.x, fog.z, r11.x
+    mad r11.x, r1.z, fog.w, r11.x
+    mul r10.x, fog.x, r1.z
+    max r10.x, r11.x, r10.x
+    add r10.x, fog.y, r10.x
+    max r10.x, -k.z, r10.x
+    min r10.x, k.z, r10.x
+
+    ; Select the output channels.
+    ifu picks
+        dp4 r9.x, pick[0], r7
+        dp4 r9.y, pick[1], r7
+        dp4 r9.z, pick[2], r7
+        dp4 r9.w, pick[3], r7
+    .else
+        mul r9, slope, r7
+    .end
+    add r9, low, r9
+    ifu fogInAlpha
+        mov r9.w, r10.x
+    .end
+    max r9, k.x, r9             ; Clamp negative values to prevent color wrap.
+
+    ; Texture coordinates.
+    mov r12, k.xxxy
+    ifu unit0a
+        mov r12.xy, first
+        ifu unit0b
+            mov r12.xy, second
+        .end
+        ifu unit0c
+            mov r12.xyz, r2
+            ifu unit0b
+                mov r12.xyz, r1
+            .end
+            nop
+        .end
+        nop
+    .else
+        ifu unit0b
+            mov r12.xyz, r0
+            ifu unit0c
+                mul r12.xyz, k.w, normal
+            .end
+            nop
+        .else
+            mov r12.xy, r7
+            ifu unit0c
+                mov r12.x, r10.x
+            .end
+            nop
+        .end
+        nop
+    .end
+    mov r13, k.xxxy
+    ifu unit1a
+        mov r13.xy, first
+        ifu unit1b
+            mov r13.xy, second
+        .end
+        ifu unit1c
+            mov r13.xyz, r2
+            ifu unit1b
+                mov r13.xyz, r1
+            .end
+            nop
+        .end
+        nop
+    .else
+        ifu unit1b
+            mov r13.xyz, r0
+            ifu unit1c
+                mul r13.xyz, k.w, normal
+            .end
+            nop
+        .else
+            mov r13.xy, r7
+            ifu unit1c
+                mov r13.x, r10.x
+            .end
+            nop
+        .end
+        nop
+    .end
+    mov r14, k.xxxy
+    ifu unit2a
+        mov r14.xy, first
+        ifu unit2b
+            mov r14.xy, second
+            ifu thirdUV
+                mov r14.xy, second.zw
+            .end
+            nop
+        .end
+        ifu unit2c
+            mov r14.xyz, r2
+            ifu unit2b
+                mov r14.xyz, r1
+            .end
+            nop
+        .end
+        nop
+    .else
+        ifu unit2b
+            mov r14.xyz, r0
+            ifu unit2c
+                mul r14.xyz, k.w, normal
+            .end
+            nop
+        .else
+            mov r14.xy, r7
+            ifu unit2c
+                mov r14.x, r10.x
+            .end
+            nop
+        .end
+        nop
+    .end
+    dp4 r11.x, texture[0], r12
+    dp4 r11.y, texture[1], r12
+    dp4 r11.z, texture[2], r12
+    mov r11.w, k.y
+    dp4 r12.x, texture[3], r13
+    dp4 r12.y, texture[4], r13
+    mov r12.zw, k.xy
+    dp4 r13.x, texture[6], r14
+    dp4 r13.y, texture[7], r14
+    mov r13.zw, k.xy
+
+    mov outPlace, r8
+    mov outColor, r9
+    mov outFirst, r11
+    mov outSecond, r12
+    mov outThird, r13
+    end
+.end

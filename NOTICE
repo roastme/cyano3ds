@@ -28,6 +28,11 @@ Third-party code keeps its upstream license:
 
   linux-3ds (kernel, firm_linux_loader, arm9linuxfw)   GPL-2.0
   CyanogenMod and the Android Open Source Project      Apache-2.0
+  CitroGX (port/gpu/citrogx/, EstebanPdN - see the     MIT (see
+  vendored LICENSE/THIRD_PARTY.md there)               port/gpu/citrogx/LICENSE)
+  PVRTC reference decoder (Imagination Technologies,   MIT (see the file
+  port/gpu/tools/pvrtc-verify/PVRTDecompress.* and     headers)
+  the C port port/gpu/codecs/pvrtc.c)                  
   drivers/staging/ath6k_legacy/ (fetched at build      Atheros permissive
   time, see docs/WIFI.md)                              license (see the file
                                                        headers)
@@ -56,6 +61,17 @@ Credits
   touch bring-up started from that project's work.
 
 * CyanogenMod and the Android Open Source Project — the userspace.
+
+* CitroGX (https://github.com/EstebanPdN/CitroGX) — the MIT-licensed
+  PICA200 renderer vendored under port/gpu/citrogx/ at tag v1.0
+  (see port/gpu/citrogx/VENDORED.md for the pinned commit).  The
+  upstream docs/book/img/ game screenshots are not vendored (they are
+  excluded from the MIT licence; see port/gpu/citrogx/THIRD_PARTY.md).
+
+* Imagination Technologies (PowerVR Native SDK) — the MIT-licensed
+  reference PVRTC decoder (PVRTDecompress.*) and, through the C port
+  in port/gpu/codecs/pvrtc.c, the PVRTC1 decompression used by the
+  Android GLES path.
 
 * The AR6014G Wi-Fi firmware is not shipped.  Each builder dumps it from their
   own console's NWM and carves it with port/scripts/nwm-extract.py; see the
