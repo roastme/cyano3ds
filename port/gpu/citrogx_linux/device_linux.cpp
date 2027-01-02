@@ -839,9 +839,12 @@ bool dumpStalledLists(const char* path) {
         return false;
     }
     // Header record: magic "CGXD", ring snapshot, then list records.
-    std::uint32_t hdr[4] = {0x44584743u /*"CGXD"*/, tail, head, gListsDone.load()};
+    // submitterMain advances gTail before runJob(), so start at tail-1
+    // to include the currently-stalled job in the dump.
+    const unsigned first = tail > 0 ? tail - 1 : 0;
+    std::uint32_t hdr[4] = {0x44584743u /*"CGXD"*/, first, head, gListsDone.load()};
     (void)!(::write(fd, hdr, sizeof hdr) == -1);
-    for (unsigned n = tail; n <= head && n < tail + kJobs; ++n) {
+    for (unsigned n = first; n < head && n < first + kJobs; ++n) {
         const Job& j = gJobs[n % kJobs];
         if (j.kind == JobKind::List && j.words) {
             writeListRecord(fd, j.picture, 0, j.words, j.count);

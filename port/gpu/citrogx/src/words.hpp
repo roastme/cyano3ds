@@ -150,6 +150,21 @@ public:
             *at_++ = 0;
         }
     }
+    // Write multiple values to the same register (fixed-register burst).
+    void burst(unsigned r, const u32* v, unsigned count) {
+        if (!count) {
+            return;
+        }
+        at_[0] = v[0];
+        at_[1] = commandHead(r, 15, count - 1, false);
+        for (unsigned i = 1; i < count; ++i) {
+            at_[1 + i] = v[i];
+        }
+        at_ += count + 1;
+        if (!(count & 1)) {
+            *at_++ = 0;
+        }
+    }
     void copy(const u32* v, std::size_t count) {
         if (!count) {
             return;

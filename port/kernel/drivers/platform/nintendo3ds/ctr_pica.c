@@ -958,6 +958,11 @@ static long pica_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (!r)
 			return -ENOMEM;
 		mutex_lock(&p->lock);
+		if (atomic_read(&p->wedged)) {
+			mutex_unlock(&p->lock);
+			kfree(r);
+			return -EIO;
+		}
 		pica_regs_locked(p, r);
 		mutex_unlock(&p->lock);
 		ret = copy_to_user(uarg, r, sizeof(*r)) ? -EFAULT : 0;

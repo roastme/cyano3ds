@@ -1822,7 +1822,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		# log_main/log_events/log_radio (the 2009 ABI), mapped to
 		# /dev/log/main etc. below. A "log/main" name matches no Android
 		# init special case and would create /dev/main instead.
-		for m in binder ashmem alarm ctr_cam log_main log_events log_radio; do
+		for m in binder ashmem alarm ctr_cam pica log_main log_events log_radio; do
 			case "$m" in
 				log_*) dev="/dev/log/${m#log_}" ;;
 				*)     dev="/dev/$m" ;;
@@ -1841,6 +1841,8 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 		chmod 0666 /dev/binder /dev/ashmem /dev/alarm 2>/dev/null
 		# /dev/ctr_cam: the camera HAL runs in mediaserver (uid media)
 		chmod 0666 /dev/ctr_cam 2>/dev/null
+		# /dev/pica: PICA200 GPU driver (libGLES_pica.so in app processes)
+		chmod 0666 /dev/pica 2>/dev/null
 		chmod 0666 /dev/log/main /dev/log/events /dev/log/radio 2>/dev/null
 		# system_server (uid 1000) must be able to read/write /dev/urandom and
 		# open /dev/tty0; SurfaceFlinger also opens it.
@@ -1854,7 +1856,7 @@ if [ -x /bin/android-init ] && [ -f /init.rc ] && [ -n "$SDDEV" ]; then
 				# device node returns EACCES even for root (may_open_dev()).
 				mount -o remount,dev /dev 2>/dev/null
 				chmod 0755 /dev 2>/dev/null
-				chmod 0666 /dev/ashmem /dev/binder 2>/dev/null
+				chmod 0666 /dev/ashmem /dev/binder /dev/pica 2>/dev/null
 				chmod 0666 /dev/log/main /dev/log/events /dev/log/radio 2>/dev/null
 				chmod 0666 /dev/urandom /dev/random /dev/tty0 /dev/fb0 /dev/fb1 2>/dev/null
 				chmod 0666 /dev/snd/* 2>/dev/null

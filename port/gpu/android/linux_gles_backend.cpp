@@ -52,9 +52,12 @@ using citrogx::Words;
 
 namespace {
 
-// Register numbers for the DVLB upload (citrogx_smoke vsh table).
+// Register numbers for the DVLB upload (libctru shaderProgram.c).
 enum : unsigned {
-    kOutputCount = 0x04F, kOutputMap = 0x050, kCodeEnd = 0x2BF, kBools = 0x2B0,
+    kOutputCount = 0x04F, kOutputMap = 0x050, kOutAttrMode = 0x064, kOutAttrClock = 0x06F,
+    kGeostageCfg = 0x229, kVshComMode = 0x244, kVshOutTotal1 = 0x24A, kVshOutTotal2 = 0x251,
+    kGshMisc0 = 0x252, kGeostageCfg2 = 0x253, kGshMisc1 = 0x254, kPrimCfg = 0x25E,
+    kGshInputCfg = 0x289, kCodeEnd = 0x2BF, kBools = 0x2B0,
     kIntegers = 0x2B1, kEntry = 0x2BA, kOutputMask = 0x2BD, kUniformIndex = 0x2C0,
     kUniformData = 0x2C1, kCodeIndex = 0x2CB, kCodeData = 0x2CC,
     kDescriptorIndex = 0x2D5, kDescriptorData = 0x2D6,
@@ -68,16 +71,16 @@ std::uint32_t wordAt(const unsigned char* p) {
     return v;
 }
 
-// Multi-value command (register-increment mode).
-void commandRun(Words& w, unsigned number, const std::uint32_t* values, unsigned count) {
-    w.run(number, values, count);
+// Multi-value command to a single register (fixed-register burst, bit 31 = 0).
+void commandBurst(Words& w, unsigned number, const std::uint32_t* values, unsigned count) {
+    w.burst(number, values, count);
 }
 void table(Words& w, unsigned index, unsigned data, const std::uint32_t* values, unsigned count) {
     constexpr unsigned kMost = 128;
     w.one(index, 0);
     for (unsigned i = 0; i < count; i += kMost) {
         const unsigned n = count - i < kMost ? count - i : kMost;
-        commandRun(w, data, values + i, n);
+        commandBurst(w, data, values + i, n);
     }
 }
 
@@ -507,8 +510,13 @@ unsigned LinuxGlesBackend::loadVertexProgram(const void* dvlb, std::size_t bytes
 
     Words w(outWords, outWords + roomWords);
 
-    std::uint32_t codeWords[64];
-    if (codeSize > 64) {
+    // Initialize geometry engine (libctru shaderProgramConfigure).
+    w.one(kGeostageCfg, 0, 0x3);
+    w.one(kGeostageCfg2, 0, 0x3);
+    w.one(kVshComMode, 0, 0x1);
+
+    std::uint32_t codeWords[512];
+    if (codeSize > 512) {
         return 0;
     }
     for (std::uint32_t i = 0; i < codeSize; ++i) {
@@ -517,8 +525,8 @@ unsigned LinuxGlesBackend::loadVertexProgram(const void* dvlb, std::size_t bytes
     table(w, kCodeIndex, kCodeData, codeWords, codeSize);
     w.one(kCodeEnd, 1);
 
-    std::uint32_t descs[64];
-    if (descSize > 64) {
+    std::uint32_t descs[128];
+    if (descSize > 128) {
         return 0;
     }
     for (std::uint32_t i = 0; i < descSize; ++i) {
@@ -541,7 +549,7 @@ unsigned LinuxGlesBackend::loadVertexProgram(const void* dvlb, std::size_t bytes
                                           data[2] << 16 | (data[1] >> 8 & 0xFFFF),
                                           data[1] << 24 | (data[0] & 0xFFFFFF)};
             w.one(kUniformIndex, id);
-            commandRun(w, kUniformData, packed, 3);
+            commandBurst(w, kUniformData, packed, 3);
         }
     }
     w.one(kBools, 0x7FFF0000u | on);
@@ -550,7 +558,7 @@ unsigned LinuxGlesBackend::loadVertexProgram(const void* dvlb, std::size_t bytes
     for (auto& m : map) {
         m = kNoSlot * 0x01010101u;
     }
-    std::uint32_t mask = 0;
+    std::uint32_t mask = 0, outClock = 0, outMode = 0;
     for (std::uint32_t i = 0; i < outSize; ++i) {
         const unsigned char* o = b + dvleOff + outOff + 8 * i;
         const std::uint16_t type = std::uint16_t(o[0] | o[1] << 8);
@@ -560,6 +568,17 @@ unsigned LinuxGlesBackend::loadVertexProgram(const void* dvlb, std::size_t bytes
             continue;
         }
         mask |= 1u << regID;
+        switch (type) {
+        case 0: if (omask & 4) outClock |= 1u << 0; break;
+        case 1: outClock |= 1u << 24; break;
+        case 2: outClock |= 1u << 1; break;
+        case 3: outClock |= 1u << 8; outMode = 1; break;
+        case 4: outClock |= 1u << 16; outMode = 1; break;
+        case 5: outClock |= 1u << 9; outMode = 1; break;
+        case 6: outClock |= 1u << 10; outMode = 1; break;
+        case 8: outClock |= 1u << 24; break;
+        default: break;
+        }
         std::uint32_t slot = kSlot[type];
         for (unsigned c = 0; c < 4; ++c) {
             if (omask >> c & 1) {
@@ -573,9 +592,19 @@ unsigned LinuxGlesBackend::loadVertexProgram(const void* dvlb, std::size_t bytes
             w.one(kOutputMap + used++, map[r]);
         }
     }
-    w.one(kOutputCount, used);
-    w.one(kOutputMask, mask);
+    const std::uint32_t totalM1 = used ? used - 1 : 0;
     w.one(kEntry, 0x7FFF0000u | (mainOff & 0xFFFF));
+    w.one(kOutputMask, mask);
+    w.one(kVshOutTotal1, totalM1);
+    w.one(kVshOutTotal2, totalM1);
+    w.one(kPrimCfg, totalM1, 0x1);
+    w.one(kOutputCount, used);
+    w.one(kOutAttrMode, outMode);
+    w.one(kOutAttrClock, outClock);
+    w.one(kGeostageCfg, 0, 0xA);
+    w.one(kGshMisc0, 0);
+    w.one(kGshMisc1, 0);
+    w.one(kGshInputCfg, 0xA0000000u);
     *entry = 0x7FFF0000u | (mainOff & 0xFFFF);
 
     if (!w.room(0) || w.size() > roomWords) {

@@ -508,6 +508,7 @@ bool Emitter::uploadVertexBuffer(const EmitVertex* verts, unsigned n, u32* outAd
 }
 void Emitter::setupVertexFormat(citrogx::Words& w) {
     w.one(reg::VertexBase, 0x18000000u >> 3);
+    w.one(reg::VertexInput, 0xA0000000u | 4u, 0xB);
     // format low/high: attr0 float3, attr1 byte4, attr2 float2, attr3 float2, attr4 float3
     u32 formats = 3 | (2 << 2); // attr0: type3(float) size3
     formats |= (3 | (3 << 2)) << 4;   // attr1: type3? no: byte=1 size4 -> (1|3<<2)<<4

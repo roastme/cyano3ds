@@ -35,7 +35,10 @@ namespace dev = citrogx::device;
 
 namespace vsh {
 enum : unsigned {
-    OutputCount = 0x04F, OutputMap = 0x050, CodeEnd = 0x2BF, Bools = 0x2B0,
+    OutputCount = 0x04F, OutputMap = 0x050, OutAttrMode = 0x064, OutAttrClock = 0x06F,
+    GeostageCfg = 0x229, VshComMode = 0x244, VshOutTotal1 = 0x24A, VshOutTotal2 = 0x251,
+    GshMisc0 = 0x252, GeostageCfg2 = 0x253, GshMisc1 = 0x254, PrimCfg = 0x25E,
+    GshInputCfg = 0x289, CodeEnd = 0x2BF, Bools = 0x2B0,
     Integers = 0x2B1, Entry = 0x2BA, OutputMask = 0x2BD, UniformIndex = 0x2C0,
     UniformData = 0x2C1, CodeIndex = 0x2CB, CodeData = 0x2CC,
     DescriptorIndex = 0x2D5, DescriptorData = 0x2D6,
@@ -49,16 +52,16 @@ std::uint32_t wordAt(const unsigned char* p) {
     return v;
 }
 
-// Multi-value command via Words::run (register-increment mode).
-void commandRun(Words& w, unsigned number, const std::uint32_t* values, unsigned count) {
-    w.run(number, values, count);
+// Multi-value command to a single register (fixed-register burst, bit 31 = 0).
+void commandBurst(Words& w, unsigned number, const std::uint32_t* values, unsigned count) {
+    w.burst(number, values, count);
 }
 void table(Words& w, unsigned index, unsigned data, const std::uint32_t* values, unsigned count) {
     constexpr unsigned kMost = 128;
     w.one(index, 0);
     for (unsigned i = 0; i < count; i += kMost) {
         const unsigned n = count - i < kMost ? count - i : kMost;
-        commandRun(w, data, values + i, n);
+        commandBurst(w, data, values + i, n);
     }
 }
 
@@ -95,9 +98,13 @@ bool uploadClipspace(Words& w) {
     if (constOff + constSize * 20 > size || outOff + outSize * 8 > size) {
         return false;
     }
+    // Initialize geometry engine (libctru shaderProgramConfigure).
+    w.one(vsh::GeostageCfg, 0, 0x3);
+    w.one(vsh::GeostageCfg2, 0, 0x3);
+    w.one(vsh::VshComMode, 0, 0x1);
     // Code + descriptors (every other word).
-    std::uint32_t codeWords[64];
-    if (codeSize > 64) {
+    std::uint32_t codeWords[512];
+    if (codeSize > 512) {
         return false;
     }
     for (std::uint32_t i = 0; i < codeSize; ++i) {
@@ -105,8 +112,8 @@ bool uploadClipspace(Words& w) {
     }
     table(w, vsh::CodeIndex, vsh::CodeData, codeWords, codeSize);
     w.one(vsh::CodeEnd, 1);
-    std::uint32_t descs[64];
-    if (descSize > 64) {
+    std::uint32_t descs[128];
+    if (descSize > 128) {
         return false;
     }
     for (std::uint32_t i = 0; i < descSize; ++i) {
@@ -129,16 +136,16 @@ bool uploadClipspace(Words& w) {
                                           data[2] << 16 | (data[1] >> 8 & 0xFFFF),
                                           data[1] << 24 | (data[0] & 0xFFFFFF)};
             w.one(vsh::UniformIndex, id);
-            commandRun(w, vsh::UniformData, packed, 3);
+            commandBurst(w, vsh::UniformData, packed, 3);
         }
     }
     w.one(vsh::Bools, 0x7FFF0000u | on);
-    // Outputs.
+    // Outputs + outmapClock/outmapMode (libctru shbin.c).
     std::uint32_t map[16];
     for (auto& m : map) {
         m = kNoSlot * 0x01010101u;
     }
-    std::uint32_t mask = 0;
+    std::uint32_t mask = 0, outClock = 0, outMode = 0;
     for (std::uint32_t i = 0; i < outSize; ++i) {
         const unsigned char* o = b + dvleOff + outOff + 8 * i;
         const std::uint16_t type = std::uint16_t(o[0] | o[1] << 8);
@@ -148,6 +155,17 @@ bool uploadClipspace(Words& w) {
             continue;
         }
         mask |= 1u << regID;
+        switch (type) {
+        case 0: if (omask & 4) outClock |= 1u << 0; break;
+        case 1: outClock |= 1u << 24; break;
+        case 2: outClock |= 1u << 1; break;
+        case 3: outClock |= 1u << 8; outMode = 1; break;
+        case 4: outClock |= 1u << 16; outMode = 1; break;
+        case 5: outClock |= 1u << 9; outMode = 1; break;
+        case 6: outClock |= 1u << 10; outMode = 1; break;
+        case 8: outClock |= 1u << 24; break;
+        default: break;
+        }
         std::uint32_t slot = kSlot[type];
         for (unsigned c = 0; c < 4; ++c) {
             if (omask >> c & 1) {
@@ -161,9 +179,20 @@ bool uploadClipspace(Words& w) {
             w.one(vsh::OutputMap + used++, map[r]);
         }
     }
-    w.one(vsh::OutputCount, used);
-    w.one(vsh::OutputMask, mask);
+    const std::uint32_t totalM1 = used ? used - 1 : 0;
     w.one(vsh::Entry, 0x7FFF0000u | (mainOff & 0xFFFF));
+    w.one(vsh::OutputMask, mask);
+    w.one(vsh::VshOutTotal1, totalM1);
+    w.one(vsh::VshOutTotal2, totalM1);
+    w.one(vsh::PrimCfg, totalM1, 0x1);
+    w.one(vsh::OutputCount, used);
+    w.one(vsh::OutAttrMode, outMode);
+    w.one(vsh::OutAttrClock, outClock);
+    // Geostage disabled defaults.
+    w.one(vsh::GeostageCfg, 0, 0xA);
+    w.one(vsh::GshMisc0, 0);
+    w.one(vsh::GshMisc1, 0);
+    w.one(vsh::GshInputCfg, 0xA0000000u);
     return true;
 }
 
@@ -171,8 +200,8 @@ bool uploadClipspace(Words& w) {
 
 void reportLine(const char* line) {
     std::fprintf(stderr, "[citrogx-smoke] %s", line);
-    if (line[0] && line[std::strlen(line) - 1] != 'n') {
-        std::fprintf(stderr, "n");
+    if (line[0] && line[std::strlen(line) - 1] != '\n') {
+        std::fprintf(stderr, "\n");
     }
     std::fflush(stderr);
 }
@@ -354,6 +383,14 @@ bool buildList(std::uint32_t* words, std::size_t room, float ang, Vert* cube, st
         const float tilt[4][4] = {{0, 1, 0, 0}, {-1, 0, 0, 0}, {0, 0, 1, 0}, {0, 0, 0, 1}};
         w.rows(16, 4, tilt);
     }
+    // Vertex input config + base (VRAM base 0x18000000 >> 3).
+    static constexpr std::uint32_t none[36]{};
+    w.one(reg::VertexBase, 0x18000000u >> 3);
+    w.run(reg::VertexBuffer0, none, 36);
+    w.one(reg::VertexInput, 0xA0000000u | 4u, 0xB);
+    w.one(reg::AttributeCount, 4);
+    const std::uint32_t perm[2]{0x43210u, 0};
+    w.run(reg::VertexPermutation, perm, 2);
     // Vertex format: slot0 float4 position, slot4 byte4 color.
     // formats word: slot0 = Float(3)|(4-1)<<2 = 0xF; slot4 = Byte(1)|(3<<2)=0xD <<16.
     // fixedMask bit2=4: texcoord slot2 takes the fixed (0,1,0,1) below.
@@ -365,7 +402,6 @@ bool buildList(std::uint32_t* words, std::size_t room, float ang, Vert* cube, st
     const std::uint32_t order = 0x40u; // nibble0=0, nibble1=4
     const std::uint32_t buf[3]{dev::physical(cube) - 0x18000000u, order, (20u << 16) | (2u << 28)};
     w.run(reg::VertexBuffer0, buf, 3);
-    w.one(0x200, dev::physical(cube) >> 3); // VertexBase (bytes>>3 of first buffer addr)
     // Fixed attribute slot2 = (0, 1, 0, 1) via FixedIndex/Data (painter constants()).
     {
         const std::uint32_t x = float24(0), a = float24(1);
@@ -373,22 +409,25 @@ bool buildList(std::uint32_t* words, std::size_t room, float ang, Vert* cube, st
         w.one(reg::FixedIndex, 2);
         w.run(reg::FixedData, v, 3);
     }
-    // Primitive (triangles), indexed draw.
-    const std::uint32_t prim[2]{0x100u, 1};
-    w.run(reg::PrimitiveConfig, prim, 2);
-    w.one(reg::PrimitiveRestart, 0);
+    // Primitive (indexed triangles: GPU_GEOMETRY_PRIM=0x300, mask 2 preserves outmap count).
+    w.one(reg::PrimitiveConfig, 0x300u, 2);
+    w.one(reg::PrimitiveRestart, 1);
     {
         const std::uint32_t idx[1] = {0x80000000u | (dev::physical(indices) - 0x18000000u)};
         w.run(reg::IndexBuffer, idx, 1);
     }
     w.one(reg::VertexCount, 36);
     w.one(reg::FirstVertex, 0);
-    w.one(reg::GeometryConfig2, 0x100);
-    w.one(reg::StartDraw, 0);
+    w.one(reg::GeometryConfig, 0x100u, 2);
+    w.one(reg::GeometryConfig2, 0x100u, 2);
+    w.one(reg::StartDraw, 0, 1);
     w.one(reg::DrawElements, 1);
-    w.one(reg::StartDraw, 1);
-    w.one(reg::GeometryConfig2, 0);
+    w.one(reg::StartDraw, 1, 1);
+    w.one(reg::GeometryConfig, 0, 2);
+    w.one(reg::GeometryConfig2, 0, 2);
     w.one(reg::VertexFunction, 1);
+    w.one(reg::PrimitiveConfig, 0, 8);
+    w.one(reg::PrimitiveConfig, 0, 8);
     w.one(reg::PictureFlush, 1);
     w.one(reg::PictureInvalidate, 1);
     w.finish();
@@ -409,15 +448,15 @@ int main() {
 
     // Skip (not fail) when the device node is absent (host build check).
     if (::access(cfg.devicePath, R_OK | W_OK) != 0) {
-        std::printf("SKIP: %s not accessible (host check only)n", cfg.devicePath);
+        std::printf("SKIP: %s not accessible (host check only)\n", cfg.devicePath);
         return 2;
     }
     if (!dev::start(reportLine, false)) {
-        std::printf("FAIL: device::start() failedn");
+        std::printf("FAIL: device::start() failed\n");
         return 1;
     }
     const dev::Target& scr = dev::screen();
-    std::printf("target color=0x%08x depth=0x%08x w=%u h=%u fmt=%u vramFree=%zun", scr.color,
+    std::printf("target color=0x%08x depth=0x%08x w=%u h=%u fmt=%u vramFree=%zu\n", scr.color,
                 scr.depth, scr.width, scr.height, scr.format, linuxDevice::vramFreeBytes());
 
     // Clear + cube buffers in VRAM (vertex data must be in VRAM).
@@ -426,7 +465,7 @@ int main() {
         linuxDevice::vramAlloc(sizeof kIndices, 128, false));
     std::uint32_t* list = static_cast<std::uint32_t*>(dev::linear(8192 * sizeof(std::uint32_t), 16));
     if (!cube || !indices || !list) {
-        std::printf("FAIL: allocations cube=%p idx=%p list=%pn", (void*)cube, (void*)indices,
+        std::printf("FAIL: allocations cube=%p idx=%p list=%p\n", (void*)cube, (void*)indices,
                     (void*)list);
         dev::stop();
         return 1;
@@ -445,7 +484,7 @@ int main() {
     clock_gettime(CLOCK_MONOTONIC, &b1);
     const double buildMs = (b1.tv_sec - b0.tv_sec) * 1000.0 + (b1.tv_nsec - b0.tv_nsec) / 1e6;
     if (!built) {
-        std::printf("FAIL: buildList overflow/parsen");
+        std::printf("FAIL: buildList overflow/parse\n");
         dev::stop();
         return 1;
     }
@@ -459,7 +498,7 @@ int main() {
     // an internal Words; simplest: rescan for FINALIZE pair count.
     // (buildList returns size through list length; use a sentinel scan.)
     if (!listCount || (listCount & 3)) {
-        std::printf("FAIL: bad list count %zun", listCount);
+        std::printf("FAIL: bad list count %zu\n", listCount);
         dev::stop();
         return 1;
     }
@@ -469,7 +508,7 @@ int main() {
     clock_gettime(CLOCK_MONOTONIC, &g1);
     const double gpuMs = (g1.tv_sec - g0.tv_sec) * 1000.0 + (g1.tv_nsec - g0.tv_nsec) / 1e6;
     if (dev::stalled()) {
-        std::printf("FAIL: GPU stalled (buildMs=%.2f gpuMs=%.2f)n", buildMs, gpuMs);
+        std::printf("FAIL: GPU stalled (buildMs=%.2f gpuMs=%.2f)\n", buildMs, gpuMs);
         dev::stop();
         return 1;
     }
@@ -487,24 +526,24 @@ int main() {
         std::memcpy(center, rows + (120u * 320u + 160u) * 3, 3);
     }
     const dev::Times times = dev::times(false);
-    std::printf("buildMs=%.2f gpuMs=%.2f vramFree=%zu capture=%d nonzero=%u center=%u,%u,%u shown=%un",
+    std::printf("buildMs=%.2f gpuMs=%.2f vramFree=%zu capture=%d nonzero=%u center=%u,%u,%u shown=%u\n",
                 buildMs, gpuMs, linuxDevice::vramFreeBytes(), cap ? 1 : 0, nonzero, center[0],
                 center[1], center[2], times.shown);
     // Optional PPM dump.
     if (const char* ppm = std::getenv("CITROGX_SMOKE_PPM")) {
         if (cap) {
             if (FILE* f = std::fopen(ppm, "wb")) {
-                std::fprintf(f, "P6n320 240n255n");
+                std::fprintf(f, "P6\n320 240\n255\n");
                 for (int y = 239; y >= 0; --y) {
                     std::fwrite(rows + y * 320 * 3, 1, 320 * 3, f);
                 }
                 std::fclose(f);
-                std::printf("wrote %sn", ppm);
+                std::printf("wrote %s\n", ppm);
             }
         }
     }
     const bool pass = cap && nonzero > 1000;
-    std::printf("%sn", pass ? "PASS" : "FAIL");
+    std::printf("%s\n", pass ? "PASS" : "FAIL");
     dev::stop();
     return pass ? 0 : 1;
 }
