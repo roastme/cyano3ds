@@ -52,6 +52,8 @@ static int silent_console;
 static uint8_t *arena;
 static size_t arena_map;
 static uint64_t arena_phys;
+static uint8_t *vram;
+static size_t vram_map;
 static struct pica_info info;
 
 /* PPF flags, libctru gx.h numbering */
@@ -240,6 +242,25 @@ static int map_arena(void)
 	return 0;
 }
 
+static int map_vram(void)
+{
+	if (vram)
+		return 0;
+	vram_map = info.vram_size;
+	step("map vram: mmap 0x%zx write-combined bytes at 0x%llx (off 0x%x)",
+	     vram_map, (unsigned long long)info.vram_phys, info.arena_size);
+	vram = mmap(NULL, vram_map, PROT_READ | PROT_WRITE, MAP_SHARED, dev,
+		    info.arena_size);
+	if (vram == MAP_FAILED) {
+		vram = NULL;
+		result("FAIL mmap vram: %s", strerror(errno));
+		return -1;
+	}
+	result("OK vram mapped at %p (phys 0x%llx)", vram,
+	       (unsigned long long)info.vram_phys);
+	return 0;
+}
+
 static int stage_arena(void)
 {
 	size_t i, n;
@@ -270,18 +291,29 @@ static int stage_fill(int bits)
 {
 	uint32_t size = bits == 32 ? 0x10000 : 0x8000;
 	uint32_t value = bits == 32 ? 0x11223344u : 0xA5A5u;
+	/* PSC0/PSC1 hardware memory fill engines only target VRAM on real 3DS
+	 * hardware (FCRAM targets finish silently without writing).  Use the
+	 * same 0x18300000 scratch region as stage_tile/stage_texcopy. */
+	uint32_t vram_off = 0x300000;
+	uint8_t *dst;
+	uint64_t dst_phys;
 	struct pica_fill f;
 	double t0;
 	uint32_t i, bad = 0;
 
-	step("stage %d fill%d: PSC%d fill of 0x%x bytes at 0x%llx with %08x",
+	if (map_vram() < 0)
+		return -1;
+	dst = vram + vram_off;
+	dst_phys = info.vram_phys + vram_off;
+
+	step("stage %d fill%d: PSC%d fill of 0x%x bytes at VRAM 0x%llx with %08x",
 	     bits == 32 ? 5 : 4, bits, bits == 32, size,
-	     (unsigned long long)phys_of(arena), value);
+	     (unsigned long long)dst_phys, value);
 
 	/* make sure it is not already the pattern, or the test proves nothing */
-	memset(arena, 0x00, size);
+	memset(dst, 0x00, size);
 
-	f.dst_phys = phys_of(arena);
+	f.dst_phys = dst_phys;
 	f.size = size;
 	f.value = value;
 	f.bits = bits;
@@ -294,14 +326,14 @@ static int stage_fill(int bits)
 	}
 	if (bits == 16) {
 		for (i = 0; i < size / 2; i++) {
-			uint16_t got = ((uint16_t *)arena)[i];
+			uint16_t got = ((uint16_t *)dst)[i];
 
 			if (got != (uint16_t)value)
 				bad++;
 		}
 	} else {
 		for (i = 0; i < size / 4; i++) {
-			uint32_t got = ((uint32_t *)arena)[i];
+			uint32_t got = ((uint32_t *)dst)[i];
 
 			if (got != value)
 				bad++;
@@ -310,7 +342,7 @@ static int stage_fill(int bits)
 	if (bad) {
 		result("FAIL %u/%u units differ (first %08x)", bad,
 		       bits == 16 ? size / 2 : size / 4,
-		       ((uint32_t *)arena)[0]);
+		       ((uint32_t *)dst)[0]);
 		return -1;
 	}
 	result("OK verified in %.2f ms (%.1f MB/s)", now_ms() - t0,

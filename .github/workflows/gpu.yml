@@ -107,6 +107,25 @@ jobs:
           file port/gpu/out/libGLES_pica.so
           cp port/gpu/out/libGLES_pica.so port/gpu/android/egl.cfg dist-gpu/
 
+      - name: Build PicaSmoke.apk and GLTest.apk (Gingerbread-signed)
+        run: |
+          set -euo pipefail
+          chmod +x port/gpu/android/picasmoke/build.sh port/gpu/android/testapp/build.sh
+          D8_JAR="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" \
+            \( -name 'd8.jar' -o -name 'r8.jar' \) 2>/dev/null | head -n 1 || true)"
+          if [ -z "$D8_JAR" ]; then
+            echo "error: no d8.jar/r8.jar found in Android SDK" >&2
+            exit 1
+          fi
+          echo "Found D8_JAR=$D8_JAR"
+          D8_JAR="$D8_JAR" ./port/gpu/android/picasmoke/build.sh \
+            -o dist-gpu/PicaSmoke.apk \
+            --pica-smoke dist-gpu/pica-smoke \
+            --citrogx-smoke dist-gpu/citrogx-smoke
+          python3 port/gpu/android/testapp/tools/mkres.py /tmp/gltest.arsc com.cyano3ds.gltest
+          D8_JAR="$D8_JAR" RES_ARSC=/tmp/gltest.arsc ./port/gpu/android/testapp/build.sh \
+            -o dist-gpu/GLTest.apk
+
       - name: Upload ARMv6K GPU artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -116,5 +135,7 @@ jobs:
             dist-gpu/citrogx-smoke
             dist-gpu/libGLES_pica.so
             dist-gpu/egl.cfg
+            dist-gpu/PicaSmoke.apk
+            dist-gpu/GLTest.apk
           retention-days: 14
           if-no-files-found: error
