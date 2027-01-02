@@ -73,35 +73,48 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             g++-arm-linux-gnueabi gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
 
-      - name: Cross-compile pica-smoke (ARMv6K)
+      - name: Cross-compile pica-smoke (ARMv6K static)
         run: |
-          arm-linux-gnueabi-gcc -O2 -march=armv6k -mtune=mpcore -mfloat-abi=softfp -mfpu=vfp \
+          mkdir -p dist-gpu
+          arm-linux-gnueabi-gcc -O2 -static -march=armv6k -mtune=mpcore -mfloat-abi=softfp -mfpu=vfp \
             -Wall -Wextra -Iport/kernel/include/uapi -Iport/kernel/include/uapi/linux \
-            port/gpu/tools/pica-smoke/pica-smoke.c -o /tmp/pica-smoke
-          file /tmp/pica-smoke
+            port/gpu/tools/pica-smoke/pica-smoke.c -o dist-gpu/pica-smoke
+          file dist-gpu/pica-smoke
 
-      - name: Cross-compile citrogx-smoke (ARMv6K C++20)
+      - name: Cross-compile citrogx-smoke (ARMv6K C++20 static)
         run: |
-          arm-linux-gnueabi-g++ -O2 -std=c++20 -march=armv6k -mtune=mpcore \
+          arm-linux-gnueabi-g++ -O2 -static -std=c++20 -march=armv6k -mtune=mpcore \
             -mfloat-abi=softfp -mfpu=vfp -fno-rtti -fno-exceptions -Wall -Wextra -pthread \
             -Iport/gpu/citrogx/src -Iport/gpu/citrogx/include \
             -Iport/gpu/citrogx_linux -Iport/kernel/include/uapi \
             port/gpu/citrogx_linux/citrogx_smoke.cpp \
             port/gpu/citrogx_linux/device_linux.cpp \
-            -o /tmp/citrogx-smoke
-          file /tmp/citrogx-smoke
+            -o dist-gpu/citrogx-smoke
+          file dist-gpu/citrogx-smoke
 
-      - name: Cross-compile libGLES_pica.so objects & ABI check (ARMv6K C++20)
+      - name: Cross-compile libGLES_pica.so (ARMv6K C++20, Bionic ABI) & audit
         run: |
           set -euo pipefail
           mkdir -p /tmp/andstubs
-          # Minimal bionic/Android link stubs for CI ABI audit (symbols only)
-          cat <<'EOF' > /tmp/andstubs/stubs.c
-          int __android_log_print(int p, const char *t, const char *f, ...) { (void)p;(void)t;(void)f; return 0; }
-          int __android_log_vprint(int p, const char *t, const char *f, void *a) { (void)p;(void)t;(void)f;(void)a; return 0; }
-          int __android_log_write(int p, const char *t, const char *m) { (void)p;(void)t;(void)m; return 0; }
-          EOF
-          arm-linux-gnueabi-gcc -shared -fPIC -Wl,-soname,liblog.so /tmp/andstubs/stubs.c -o /tmp/andstubs/liblog.so
-          arm-linux-gnueabi-gcc -shared -fPIC -Wl,-soname,libandroid.so -xc /dev/null -o /tmp/andstubs/libandroid.so
-          ANDLIBS=/tmp/andstubs ./port/gpu/android/build.sh
+          # Bionic soname stubs so DT_NEEDED records Bionic libs (libc.so,
+          # libm.so, libdl.so, liblog.so, libandroid.so) instead of glibc's
+          # libc.so.6/libm.so.6. build.sh's audit enforces clean Bionic ABI.
+          for lib in libc libm libdl liblog libandroid; do
+            arm-linux-gnueabi-gcc -shared -nodefaultlibs -fPIC \
+              -Wl,-soname,${lib}.so -xc /dev/null -o /tmp/andstubs/${lib}.so
+          done
+          ANDLIBS=/tmp/andstubs BIONIC_STUB_LINK=1 ./port/gpu/android/build.sh
           file port/gpu/out/libGLES_pica.so
+          cp port/gpu/out/libGLES_pica.so port/gpu/android/egl.cfg dist-gpu/
+
+      - name: Upload ARMv6K GPU artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gpu-armv6k-${{ github.run_number }}
+          path: |
+            dist-gpu/pica-smoke
+            dist-gpu/citrogx-smoke
+            dist-gpu/libGLES_pica.so
+            dist-gpu/egl.cfg
+          retention-days: 14
+          if-no-files-found: error

@@ -38,17 +38,25 @@ extern int fileno(FILE *stream);
 extern int vsnprintf(char *str, size_t size, const char *format, va_list ap);
 extern int snprintf(char *str, size_t size, const char *format, ...);
 
-/* __errno_location: bionic exposes this; glibc threads use a
- * thread-local int reached via __errno_location() itself. Return a
- * real TLS int (same address for the whole thread) rather than
- * calling glibc's __errno(), which is not a public dynamic symbol
- * on modern glibc and fails to load on the host. */
+/* __errno_location: on ARM/Bionic, delegate to Bionic's real __errno()
+ * (CM7's Bionic linker has no __tls_get_addr and syscalls set Bionic's
+ * errno). On x86_64 --host-check (glibc), __errno() is not exported, so
+ * fall back to a host TLS int. */
+#ifdef __arm__
+extern int *__errno(void);
+
+int *__errno_location(void)
+{
+	return __errno();
+}
+#else
 static __thread int pica_errno;
 
 int *__errno_location(void)
 {
 	return &pica_errno;
 }
+#endif
 
 /* Data symbols glibc code may reference; never dereferenced. */
 FILE *stdin = (FILE *)0;

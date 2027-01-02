@@ -34,6 +34,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <dlfcn.h>
+#include <pthread.h>
 
 #include "linux_gles_backend.hpp"
 #include "gles1_context.hpp" // gles1::gles1Init/gles1Shutdown/Context
@@ -207,10 +208,25 @@ static EGLint cfg_surface_bits(EGLint id) {
     return EGL_WINDOW_BIT | EGL_PBUFFER_BIT;
 }
 
-static thread_local EGLint g_tls_error = EGL_SUCCESS;
+// CM7 Bionic's dynamic linker does not implement ELF TLS (__tls_get_addr),
+// so store the per-thread EGL error in a pthread_key_t slot instead of
+// thread_local. Value 0 means EGL_SUCCESS (0x3000).
+static pthread_key_t g_err_key;
+static pthread_once_t g_err_once = PTHREAD_ONCE_INIT;
+
+static void init_err_key(void) {
+    pthread_key_create(&g_err_key, nullptr);
+}
+
+static EGLint get_tls_error(void) {
+    pthread_once(&g_err_once, init_err_key);
+    uintptr_t v = (uintptr_t)pthread_getspecific(g_err_key);
+    return v ? (EGLint)v : EGL_SUCCESS;
+}
 
 static EGLint set_error(EGLint e) {
-    g_tls_error = e;
+    pthread_once(&g_err_once, init_err_key);
+    pthread_setspecific(g_err_key, (void *)(uintptr_t)e);
     return e;
 }
 
@@ -520,8 +536,8 @@ EGLAPI const char *eglQueryString(EGLDisplay dpy, EGLint name) {
 }
 
 EGLAPI EGLint eglGetError(void) {
-    EGLint e = g_tls_error;
-    g_tls_error = EGL_SUCCESS;
+    EGLint e = get_tls_error();
+    set_error(EGL_SUCCESS);
     return e;
 }
 
@@ -918,7 +934,7 @@ EGLAPI EGLBoolean eglMakeCurrent(EGLDisplay dpy, EGLSurface draw, EGLSurface rea
     (void)dpy;
     if (ctx == EGL_NO_CONTEXT || draw == EGL_NO_SURFACE) {
         cur_draw = cur_read = nullptr;
-        g_tls_error = EGL_SUCCESS;
+        set_error(EGL_SUCCESS);
         return EGL_TRUE;
     }
     cur_draw = (struct pica_surface *)draw;

@@ -70,9 +70,20 @@ audit() {
     # Host-check links against the system C++ runtime by design
     # (syntax/link proof only); the ARM build uses -nostdlib++ and
     # must stay clean. Enforce only there.
-    if [ "$MODE" = "arm" ] && readelf -d "$so" | grep -E "NEEDED.*(libstdc|libgcc_s|libsupc)"; then
-        echo "FAIL: $so depends on the C++ runtime (expected static/none)" >&2
-        return 1
+    if [ "$MODE" = "arm" ]; then
+        echo "ARM DT_NEEDED:"
+        readelf -d "$so" | grep NEEDED || true
+        if readelf -d "$so" | grep -E "NEEDED.*(libstdc|libgcc_s|libsupc|libc\.so\.6|libm\.so\.6|libdl\.so\.2|libpthread|ld-linux)"; then
+            echo "FAIL: $so depends on glibc or C++ runtime (expected Bionic sonames only)" >&2
+            return 1
+        fi
+        local bad_undef
+        bad_undef="$(nm -D --undefined-only "$so" | grep -E '(GLIBC_|__tls_get_addr|time64|_chk($|@)|__isoc23_|__isoc99_|_Z)' || true)"
+        if [ -n "$bad_undef" ]; then
+            echo "FAIL: $so has Bionic-incompatible undefined symbols:" >&2
+            echo "$bad_undef" >&2
+            return 1
+        fi
     fi
     if [ "$MODE" = "host" ]; then
         echo "note: host-check NEEDED (informational; ARM build forbids these):"
@@ -156,7 +167,9 @@ if ! command -v "$CXX" >/dev/null 2>&1; then
     exit 1
 fi
 ANDLIBS="${ANDLIBS:-/tmp/andlibs}"
-ARM_FLAGS=(-march=armv6k -mtune=mpcore -mfloat-abi=softfp -mfpu=vfp)
+ARM_FLAGS=(-march=armv6k -mtune=mpcore -mfloat-abi=softfp -mfpu=vfp
+           -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0
+           -D_TIME_BITS=32 -D_FILE_OFFSET_BITS=32)
 OUT_SO="${OUT_SO:-$OUT/libGLES_pica.so}"
 mkdir -p "$OUT/andobj"
 OBJ=()
@@ -180,13 +193,18 @@ for f in "${SOURCES_C[@]}"; do
 done
 
 echo "LINK $OUT_SO"
+STUB_LINK_FLAGS=()
+if [ "${BIONIC_STUB_LINK:-0}" = "1" ]; then
+    STUB_LINK_FLAGS=(-Wl,--unresolved-symbols=ignore-in-object-files)
+fi
 "$CXX" -shared -o "$OUT_SO" "${OBJ[@]}" "${ARM_FLAGS[@]}" \
-    -nostdlib++ \
+    -nodefaultlibs \
     -Wl,-Bsymbolic-functions \
     -L"$ANDLIBS" -Wl,-rpath-link,"$ANDLIBS" -Wl,--hash-style=sysv \
     -Wl,--version-script="$HERE/libGLES_pica.map" \
     -Wl,-z,max-page-size=4096 -Wl,--build-id=none \
-    -lc -lm -ldl -landroid -llog -lgcc -pthread
+    "${STUB_LINK_FLAGS[@]}" \
+    -Wl,--no-as-needed -lc -lm -ldl -landroid -llog -Wl,--as-needed -lgcc
 audit "$OUT_SO"
 echo "built $OUT_SO"
 echo "install: cp egl.cfg lib/egl/ (alongside) and libGLES_pica.so -> lib/egl/libGLES_pica.so"
