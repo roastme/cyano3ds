@@ -454,26 +454,18 @@ static int pica_fill_locked(struct ctr_pica *p, phys_addr_t dst, u32 size,
 
 	{
 		unsigned long timeout = msecs_to_jiffies(pica_timeout_ms());
-		unsigned long left = timeout;
 
-		while (!done) {
-			wait = wait_for_completion_timeout(
-				engine ? &p->psc1_done : &p->psc0_done, left);
-			if (wait) {
-				done = true;
-				break;
-			}
+		wait = wait_for_completion_timeout(
+			engine ? &p->psc1_done : &p->psc0_done, timeout);
+		if (wait) {
+			done = true;
+		} else {
 			u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
 			u32 c = pica_rd(p, base + GX_FILL_CNT);
 
 			p->last_irq_stat = st;
-			if ((st & irq_bit) || (c & PSC_FILL_DONE)) {
+			if ((st & irq_bit) || (c & PSC_FILL_DONE))
 				done = true;
-				break;
-			}
-			if (left == 0)
-				break;
-			left = timeout;
 		}
 	}
 	if (!done)
@@ -526,25 +518,17 @@ static int pica_copy_locked(struct ctr_pica *p, struct pica_copy *c)
 
 	{
 		unsigned long timeout = msecs_to_jiffies(pica_timeout_ms());
-		unsigned long left2 = timeout;
 
-		while (!done) {
-			left = wait_for_completion_timeout(&p->ppf_done, left2);
-			if (left) {
-				done = true;
-				break;
-			}
+		left = wait_for_completion_timeout(&p->ppf_done, timeout);
+		if (left) {
+			done = true;
+		} else {
 			u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
 			u32 cc = pica_rd(p, GX_PPF + GX_PPF_CNT);
 
 			p->last_irq_stat = st;
-			if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE)) {
+			if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE))
 				done = true;
-				break;
-			}
-			if (left2 == 0)
-				break;
-			left2 = timeout;
 		}
 	}
 	if (!done)
@@ -594,26 +578,16 @@ static int pica_texcopy_locked(struct ctr_pica *p, struct pica_texcopy *t)
 	{
 		unsigned long timeout = msecs_to_jiffies(pica_timeout_ms());
 
-		left = timeout;
-		while (!done) {
-			unsigned long r;
+		left = wait_for_completion_timeout(&p->ppf_done, timeout);
+		if (left) {
+			done = true;
+		} else {
+			u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
+			u32 cc = pica_rd(p, GX_PPF + GX_PPF_CNT);
 
-			r = wait_for_completion_timeout(&p->ppf_done, left);
-			if (r)
-				break;
-			{
-				u32 st = pica_rd(p, GX_PSC_IRQ_STAT);
-				u32 cc = pica_rd(p, GX_PPF + GX_PPF_CNT);
-
-				p->last_irq_stat = st;
-				if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE)) {
-					done = true;
-					break;
-				}
-			}
-			if (left == 0)
-				break;
-			left = timeout;
+			p->last_irq_stat = st;
+			if ((st & PSC_IRQ_PPF) || (cc & PPF_DONE))
+				done = true;
 		}
 	}
 	if (!done)
@@ -871,7 +845,6 @@ static void pica_fill_info(struct ctr_pica *p, struct pica_info *info)
 	info->irq_psc1 = p->irq_psc1;
 	info->n_fill = atomic64_read(&p->n_fill);
 	info->n_copy = atomic64_read(&p->n_copy);
-	info->n_texcopy = atomic64_read(&p->n_texcopy);
 	info->n_submit = atomic64_read(&p->n_submit);
 	info->n_irq = atomic64_read(&p->n_irq);
 	info->n_timeout = atomic64_read(&p->n_timeout);
