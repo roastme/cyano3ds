@@ -22,9 +22,27 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <new>
+#include <pthread.h>
 #include <unistd.h>
+
+#ifdef __arm__
+// Minimal C++ allocation runtime for -nodefaultlibs Bionic builds so
+// libGLES_pica.so has zero libstdc++ imports or exports.
+namespace std {
+const nothrow_t nothrow{};
+}
+void* operator new(std::size_t n) { return std::malloc(n ? n : 1); }
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept { return std::malloc(n ? n : 1); }
+void* operator new[](std::size_t n) { return std::malloc(n ? n : 1); }
+void* operator new[](std::size_t n, const std::nothrow_t&) noexcept { return std::malloc(n ? n : 1); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+#endif
 
 namespace pica_android {
 
@@ -74,10 +92,10 @@ std::size_t texelBytes(u32 internalFormat) {
     }
 }
 
-std::mutex gLogLock;
+pthread_mutex_t gLogLock = PTHREAD_MUTEX_INITIALIZER;
 
 void logLine(const char* tag, const char* line) {
-    std::lock_guard<std::mutex> lock(gLogLock);
+    pthread_mutex_lock(&gLogLock);
     // Deliberately NOT fprintf(stderr): android_compat.c shims
     // stderr as the fake (FILE *)2 for bionic, and on the host
     // -Bsymbolic-functions cannot redirect the fortified glibc
@@ -100,6 +118,7 @@ void logLine(const char* tag, const char* line) {
             off += w;
         }
     }
+    pthread_mutex_unlock(&gLogLock);
 }
 
 void reportThunk(const char* line) { logLine("citrogx_linux", line); }
