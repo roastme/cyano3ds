@@ -1,0 +1,204 @@
+; gles1_lit.v.pica - fixed-function lighting GLES1.1 vertex shader (Phase 3).
+;
+; Attribute map (emitter): v0 position, v1 color, v2 texcoord0, v3 texcoord1,
+; v4 normal (float3; emitter stores normalised float normals, w unused).
+; Lighting is per-vertex (GLES1.1), evaluated in eye space like scene.v.pica:
+;   MV = modelview (CPU), Nmat = upper 3x3 of MV (or inverse-transpose rows
+;   supplied by CPU when non-uniform scale — CPU picks; shader just applies).
+;
+; Uniforms:
+;   c0..c3   MVP = Proj * MV (rotated for screen target by CPU)
+;   c4..c6   MV rows 0..2 (eye position = MV * pos)
+;   c7..c9   normal matrix rows 0..2
+;   c10..c12 tex0 matrix, c13..c15 tex1 matrix
+;   c16      fog (as fast)
+;   c17      ambientTerm (RGBA ambient * ambient-material folded by CPU)
+;   c18,c19  light0: place (xyz pos/dir eye, w = const atten or 0 dir), color
+;   c20,c21  light1; c22,c23 light2; c24,c25 light3
+;   c26      materialDiffuseRGBA (0..1), c27 materialSpecularRGBA+shininess packed:
+;            c27.xyz specular color, c27.w shininess/128? CPU stores exp2 factor:
+;            spec = pow(max(dot(N,H),0), shininess) via ex2/lg2 approx below.
+;   c28      emission
+; Bool: b0 litEnabled, b1 light1On, b2 light2On, b3 light3On, b4 fogInAlpha,
+;       b5 specularOn (two-sided flip handled by CPU sign of N? keep single side)
+
+.fvec mvp[4]
+.fvec mv[3]
+.fvec nmat[3]
+.fvec tex0[3]
+.fvec tex1[3]
+.fvec fog
+.fvec amb
+.fvec lplace0
+.fvec lcol0
+.fvec lplace1
+.fvec lcol1
+.fvec lplace2
+.fvec lcol2
+.fvec lplace3
+.fvec lcol3
+.fvec matDiff
+.fvec matSpec
+.fvec matEmis
+
+.bool lit
+.bool l1on
+.bool l2on
+.bool l3on
+.bool fogInAlpha
+.bool specOn
+
+.constf k(0.0, 1.0, 16.0, 0.00006103515625)
+
+.in pos v0
+.in tint v1
+.in first v2
+.in second v3
+.in nrm v4
+
+.out outpos position
+.out outcol color
+.out outtc0 texcoord0.xy
+.out - texcoord0w outtc0.z
+.out outtc1 texcoord1.xy
+
+.proc main
+    mov r0, k.xxxy
+    mov r0.xyz, pos
+    dp4 r8.x, mvp[0], r0
+    dp4 r8.y, mvp[1], r0
+    dp4 r8.z, mvp[2], r0
+    dp4 r8.w, mvp[3], r0
+
+    ; eye position r1
+    dp4 r1.x, mv[0], r0
+    dp4 r1.y, mv[1], r0
+    dp4 r1.z, mv[2], r0
+    mov r1.w, k.y
+
+    ; eye normal r2 = normalize(nmat * nrm)
+    mov r2, k.xxxy
+    dp3 r2.x, nmat[0], nrm
+    dp3 r2.y, nmat[1], nrm
+    dp3 r2.z, nmat[2], nrm
+    dp3 r3.x, r2, r2
+    rsq r3.x, r3.x
+    mul r2.xyz, r2, r3.x
+
+    ; base color: tint * diffuse(material folded: CPU sets matDiff=1 if COLOR_MATERIAL off,
+    ; or tracks current color) — tint is 0..255, diffuse 0..1. Emitter scales:
+    ; CPU uploads linearTint rows instead? Simpler: r7 = tint/255 * matDiff.
+    ; PICA mul is componentwise; use k.w pattern from scene: materialVertex=1/255.
+    ; Here matDiff already includes 1/255 scaling on CPU. r7 = matDiff*tint + emis.
+    mul r7, matDiff, tint
+    add r7, matEmis, r7
+
+    ifu lit
+        mov r5, amb
+        ; ---- light 0 (always when lit) ----
+        add r6.xyz, lplace0, -r1
+        dp3 r3.x, r6, r6
+        mad r3.y, r3.x, lplace0.w, r1.w
+        rsq r3.x, r3.x
+        rcp r3.y, r3.y
+        mul r3.x, r3.x, r3.y
+        mul r6.xyz, r6, r3.x
+        dp3 r4.x, r6, r2
+        max r4.x, k.x, r4.x
+        mad r5, r4.xxxx, lcol0, r5
+        ifu specOn
+            ; H = normalize(L + V); V = -eyePos normalized (r3 reuse)
+            add r6.xyz, lplace0, -r1
+            dp3 r3.x, r6, r6
+            rsq r3.x, r3.x
+            mul r6.xyz, r6, r3.x
+            mov r9.xyz, -r1
+            dp3 r3.x, r9, r9
+            rsq r3.x, r3.x
+            mul r9.xyz, r9, r3.x
+            add r9.xyz, r6, r9
+            dp3 r3.x, r9, r9
+            rsq r3.x, r3.x
+            mul r9.xyz, r9, r3.x
+            dp3 r10.x, r2, r9
+            max r10.x, k.x, r10.x
+            lg2 r10.x, r10.x
+            mov r11, matSpec
+            mul r10.x, r10.x, r11.w
+            ex2 r10.x, r10.x
+            mad r5, r10.xxxx, r11, r5
+        .end
+        ifu l1on
+            add r6.xyz, lplace1, -r1
+            dp3 r3.x, r6, r6
+            mad r3.y, r3.x, lplace1.w, r1.w
+            rsq r3.x, r3.x
+            rcp r3.y, r3.y
+            mul r3.x, r3.x, r3.y
+            mul r6.xyz, r6, r3.x
+            dp3 r4.x, r6, r2
+            max r4.x, k.x, r4.x
+            mad r5, r4.xxxx, lcol1, r5
+        .end
+        ifu l2on
+            add r6.xyz, lplace2, -r1
+            dp3 r3.x, r6, r6
+            mad r3.y, r3.x, lplace2.w, r1.w
+            rsq r3.x, r3.x
+            rcp r3.y, r3.y
+            mul r3.x, r3.x, r3.y
+            mul r6.xyz, r6, r3.x
+            dp3 r4.x, r6, r2
+            max r4.x, k.x, r4.x
+            mad r5, r4.xxxx, lcol2, r5
+        .end
+        ifu l3on
+            add r6.xyz, lplace3, -r1
+            dp3 r3.x, r6, r6
+            mad r3.y, r3.x, lplace3.w, r1.w
+            rsq r3.x, r3.x
+            rcp r3.y, r3.y
+            mul r3.x, r3.x, r3.y
+            mul r6.xyz, r6, r3.x
+            dp3 r4.x, r6, r2
+            max r4.x, k.x, r4.x
+            mad r5, r4.xxxx, lcol3, r5
+        .end
+        min r5, k.y, r5
+        mul r7, r7, r5
+    .end
+
+    mov r10, k.xxxy
+    max r11.x, r1.x, -r1.x
+    mul r11.x, fog.z, r11.x
+    mad r11.x, r1.z, fog.w, r11.x
+    mul r10.x, fog.x, r1.z
+    max r10.x, r11.x, r10.x
+    add r10.x, fog.y, r10.x
+    max r10.x, -k.z, r10.x
+    min r10.x, k.z, r10.x
+
+    max r9, k.x, r7
+    ifu fogInAlpha
+        mov r9.w, r10.x
+    .end
+
+    mov r12, k.xxxy
+    mov r12.xy, first
+    dp4 r13.x, tex0[0], r12
+    dp4 r13.y, tex0[1], r12
+    dp4 r13.z, tex0[2], r12
+    mov r13.w, k.y
+
+    mov r14, k.xxxy
+    mov r14.xy, second
+    dp4 r15.x, tex1[0], r14
+    dp4 r15.y, tex1[1], r14
+    mov r15.zw, k.xy
+
+    mov outpos, r8
+    mov outcol, r9
+    mov outtc0, r13
+    mov outtc1, r15
+    end
+.end

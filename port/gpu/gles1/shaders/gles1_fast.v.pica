@@ -1,0 +1,95 @@
+; gles1_fast.v.pica - unlit/lighting-free GLES1.1 vertex shader (Phase 3).
+;
+; Attribute map (fixed by the emitter in gles1_emit.cpp, VertexPermutation):
+;   v0 position (float3)   v1 color (u8x4 -> 0..255)   v2 texcoord0 (s16x2 or float2)
+;   v3 texcoord1 (s16x2/float2)   v4 normal (unused here, fixed 0,1? see lit shader)
+; The emitter always enables attributes 0..3 (AttributeCount=3, see emit) and
+; supplies fixed defaults for absent arrays, exactly like CitroGX painter.
+;
+; Uniforms (row indices match gles1_context uniform upload):
+;   c0..c3   MVP (already rotated for the screen target by the CPU)
+;   c4..c6   tex0 matrix rows 0..2  (s,t,1,w=1 -> xy used, z = projective denom source)
+;   c7..c9   tex1 matrix rows 0..2
+;   c10      fog params (x: dz, y: bias, z: radial, w: radial-z) + clamp like scene
+;   c11      misc (x: fogInAlpha flag handled by bool, rest reserved)
+;
+; Outputs: position, color (primary), texcoord0 (+W=1), texcoord1.
+; Rotation: MVP rows 0/1 are swapped/negated on the CPU for rotated targets
+; (CitroGX sendProjection: turned[0]=proj[1], turned[1]=-proj[0]); the shader
+; itself is rotation-agnostic, identical for FBO targets with identity rotation.
+
+.fvec mvp[4]          ; c0..c3
+.fvec tex0[3]         ; c4..c6
+.fvec tex1[3]         ; c7..c9
+.fvec fog             ; c10: max(z*fog.x, z*fog.w+abs(x)*fog.z)+fog.y
+.fvec colorCfg        ; c11: x = use fog in alpha is bool; xyzw reserved (0)
+
+.bool fogInAlpha
+
+.constf k(0.0, 1.0, 16.0, 0.00006103515625)
+
+.in pos v0
+.in tint v1
+.in first v2
+.in second v3
+
+.out outpos position
+.out outcol color
+.out outtc0 texcoord0.xy
+.out - texcoord0w outtc0.z
+.out outtc1 texcoord1.xy
+
+.proc main
+    ; r0 = (pos.xyz, 1)
+    mov r0, k.xxxy
+    mov r0.xyz, pos
+    ; r8 = MVP * r0
+    dp4 r8.x, mvp[0], r0
+    dp4 r8.y, mvp[1], r0
+    dp4 r8.z, mvp[2], r0
+    dp4 r8.w, mvp[3], r0
+
+    ; r9 = tint (0..255), clamped like CitroGX scene (max 0; min 1 only if lit,
+    ; fast path leaves >1 harmless because the rasteriser truncates to u8).
+    max r9, k.x, tint
+
+    ; fog factor in r10.x (view-space z is r8 pre-projection? use clip z/w approx:
+    ; CitroGX uses view z before projection; here MVP includes projection, so the
+    ; CPU can fold fog into rows such that r0-based view z is unavailable.
+    ; Approximation used by fast path: fog from clip z (NDC-ish) — acceptable for
+    ; fragments that enable FOG; exact view-z fog is in the lit shader path via
+    ; MV. Keep computation identical in shape to scene.v.pica.
+    mov r10, k.xxxy
+    max r11.x, r8.x, -r8.x
+    mul r11.x, fog.z, r11.x
+    mad r11.x, r8.z, fog.w, r11.x
+    mul r10.x, fog.x, r8.z
+    max r10.x, r11.x, r10.x
+    add r10.x, fog.y, r10.x
+    max r10.x, -k.z, r10.x
+    min r10.x, k.z, r10.x
+    ifu fogInAlpha
+        mov r9.w, r10.x
+    .end
+
+    ; tex0: s = tex0[0].r*first.x + ... ; use full vec4 transform of (s,t,0,1)
+    mov r12, k.xxxy
+    mov r12.xy, first
+    dp4 r13.x, tex0[0], r12
+    dp4 r13.y, tex0[1], r12
+    dp4 r13.z, tex0[2], r12
+    mov r13.w, k.y
+
+    ; tex1 from second coord
+    mov r14, k.xxxy
+    mov r14.xy, second
+    dp4 r15.x, tex1[0], r14
+    dp4 r15.y, tex1[1], r14
+    mov r15.zw, k.xy
+
+    mov outpos, r8
+    mov outcol, r9
+    mov outtc0, r13
+    mov outtc1, r15
+    end
+.end
